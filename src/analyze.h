@@ -727,6 +727,8 @@ int elab_method_captured(Compiler *c, const char *name);
    the class's chain, or one the record cannot tell (method_added, singleton_method_added)? A version a body's definer makes
    would not call it where the body runs. */
 int elab_definer_hook_live(Compiler *c, int cls, int sg, const char *form);
+/* Is s a C identifier (letters, digits and _ only; a generated name, or an lvalue's text) */
+int is_c_ident(const char *s);
 /* does the load phase apply def or define_method node `def` whenever the
    body it stands in runs (lr_stmt_applied): not under a run-time
    condition there, nor in an iterator's block, except a define_method an

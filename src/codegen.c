@@ -19220,7 +19220,6 @@ static void emit_obj_cmp_dispatch(Compiler *c, Buf *b) {
     int api = arm_arg_param(c, m);
     TyKind pt = api >= 0 ? scope_param_type(m, api) : TY_POLY;
     const char *dcn = c->classes[defcls].c_name;
-    int self_vt = c->classes[defcls].is_value_type;
     int cid = k;
     char argbuf[160];
     int obj_operand = 0;
@@ -19291,7 +19290,7 @@ static void emit_obj_cmp_dispatch(Compiler *c, Buf *b) {
       buf_printf(b, "    case %s: {\n", bcase);
     }
     else {
-      snprintf(selfarg, sizeof selfarg, "%s(sp_%s *)a.v.p", self_vt ? "*" : "", dcn);
+      snprintf(selfarg, sizeof selfarg, "%s(sp_%s *)a.v.p", scope_takes_self_by_value(c, m) ? "*" : "", dcn);
       buf_printf(b, "    case %d: {\n", cid);
     }
     if (!bound) {   /* the operand does not bind: CRuby's ArgumentError in place of the call */
@@ -19696,7 +19695,6 @@ static void emit_user_op_dispatch(Compiler *c, Buf *b, const char *fname, const 
       m = &c->scopes[mi];
       if (!str_reopen && m->nparams < 1) continue;
       const char *dcn = c->classes[defcls].c_name;
-      int self_vt = c->classes[defcls].is_value_type;
       char argbuf[160], gb[96];
       int api = arm_arg_param(c, m);
       /* no parameter takes the argument: the arm raises, whatever it holds */
@@ -19725,7 +19723,7 @@ static void emit_user_op_dispatch(Compiler *c, Buf *b, const char *fname, const 
          function after the RESOLVED method, not the queried operator */
       if (boxed_self) buf_printf(&call, "%s(a%s)", mc_method(c, m), args.p);
       else if (bcase) buf_printf(&call, "%s(%s%s)", mc_method(c, m), bself, args.p);
-      else buf_printf(&call, "%s(%s(sp_%s *)a.v.p%s)", mc_method(c, m), self_vt ? "*" : "", dcn, args.p);
+      else buf_printf(&call, "%s(%s(sp_%s *)a.v.p%s)", mc_method(c, m), scope_takes_self_by_value(c, m) ? "*" : "", dcn, args.p);
       /* the operands a and b are unrooted: an arm that builds before its call roots them */
       buf_printf(b, "        %s%s*handled = TRUE; return ",
                  builds ? "SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b); " : "", pre.p ? pre.p : "");

@@ -14783,9 +14783,24 @@ else {
     if (comp_ty_value_obj(c, ty_object(cid)) || reopen_takes_boxed_self(c, defcls)) {
       /* only a value type's initialize holds self through a pointer
          (g_self_deref "->"): its methods take the object, but an initialize
-         (a version entry's arm of one) the pointer (scope_takes_self_by_value) */
-      int vptr = comp_ty_value_obj(c, ty_object(cid)) && g_self && sp_streq(selfptr, g_self) &&
-                 g_self_deref && sp_streq(g_self_deref, "->") && scope_takes_self_by_value(c, callee);
+         (a version entry's arm of one) the pointer (scope_takes_self_by_value):
+         self as it is held there, any other receiver by its address, an
+         rvalue's through a temp */
+      int vobj = comp_ty_value_obj(c, ty_object(cid)), by_ptr = vobj && !scope_takes_self_by_value(c, callee);
+      int self_ptr = vobj && g_self && sp_streq(selfptr, g_self) && g_self_deref && sp_streq(g_self_deref, "->");
+      int vptr = self_ptr && !by_ptr;
+      if (by_ptr && !self_ptr) {
+        int rt = -1;
+        if (!is_c_ident(selfptr)) {
+          rt = ++g_tmp;
+          emit_indent(g_pre, g_indent);
+          buf_printf(g_pre, "sp_%s _t%d = %s;\n", c->classes[cid].c_name, rt, selfptr);
+        }
+        buf_printf(b, "%s(", mc_method(c, callee));
+        if (defcls != cid) buf_printf(b, "(sp_%s *)", c->classes[defcls].c_name);
+        if (rt >= 0) buf_printf(b, "&_t%d", rt);
+        else buf_printf(b, "&%s", selfptr);
+      }
       /* An Array or Hash subclass instance is a typed pointer to its own
          struct, and the reopening's method takes the builtin it starts
          with, boxed: the version entry of a method the subclass and the
@@ -14794,7 +14809,7 @@ else {
          as every boxed use of the instance is (arysub_box_id). */
       /* So is a program class's instance reaching a method a reopened
          Numeric or Object defines (`class Money < Numeric` calling abs). */
-      if (!vptr && cid >= 0 && reopen_takes_boxed_self(c, defcls) &&
+      else if (!vptr && cid >= 0 && reopen_takes_boxed_self(c, defcls) &&
           (c->classes[cid].ary_root > 0 ||
            (cid != defcls && !reopen_takes_boxed_self(c, cid) && !comp_ty_value_obj(c, ty_object(cid)) &&
             !is_builtin_reopen(c->classes[cid].name)))) {

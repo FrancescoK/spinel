@@ -937,7 +937,7 @@ static void emit_poly_user_arm_call(Compiler *c, int id, const PolyUserArgs *U, 
   /* A by-value class takes a dereferenced receiver in the call (#4091).
      Its defaults also need the value form for their ivar reads. */
   buf_printf(&cb, "%s(%s%s", mc_method(c, &c->scopes[target]),
-             c->classes[defcls].is_value_type ? "*" : "", self_arg);
+             scope_takes_self_by_value(c, &c->scopes[target]) ? "*" : "", self_arg);
   /* the defaults below read ivars off this receiver, whatever the
      calling scope's own self is; a by-value class is the value form */
   CgSelfBind sv_sb = { g_self, g_self_deref, g_emitting_class_id };

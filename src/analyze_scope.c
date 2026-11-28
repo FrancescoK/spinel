@@ -2781,7 +2781,6 @@ void register_locals(Compiler *c) {
 /* `Const = Struct.new(:a, :b)` / `Const = Data.define(:a, :b)` defines a
    class named Const whose positional members are attr_accessors. Register
    it as a class with one ivar + reader + writer per member. */
-int is_c_ident(const char *s);
 
 /* The class definition readers below take a definition node: a class's
    def_node, or a node a pass found by walking the tree. They answer from the
