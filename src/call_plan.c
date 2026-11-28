@@ -6921,10 +6921,12 @@ int cplan_cmethod_presence(Compiler *c, int id, int cls, const char *name, int m
   int e = call_target(c, id, cls, name, CT_CMETHOD | CT_CAPTURE, &ml);
   return presence_target_cells(c, id, e, &ml, cls, 1, name, mask, own, out);
 }
-/* ...for any reader, a method list among them (cplan_list_cells), which respond_to_missing? does not answer for */
+/* ...for any reader, a method list among them (cplan_list_cells), which respond_to_missing? does not answer for.
+   None for initialize on a whole chain: BasicObject's is on every one, whether or not a version has run, and how a
+   reader finds it is cplan_obj_responds's (a class's own list still reads its versions' cells) */
 static int presence_cells_at(Compiler *c, int id, int cls, unsigned side, const char *name, int mask, CplanCells *out) {
   MethodLookup ml = { .def_class = -1 };
-  if (id < 0 || cls < 0 || (side & (CT_CMETHOD | CT_TOP))) return 0;
+  if (id < 0 || cls < 0 || (side & (CT_CMETHOD | CT_TOP)) || (!(side & CT_OWN) && is_initialize_name(name))) return 0;
   int e = call_target(c, id, cls, name, side | CT_REACH, &ml);
   return presence_target_cells(c, id, e, &ml, cls, 0, name, mask, (side & CT_OWN) != 0, out);
 }
@@ -16974,27 +16976,32 @@ static int ver_entry_emit(Compiler *c, int rcls, int sg, const char *name, int a
    (a variable-like call's entry, VF_VCALL) NameError, whose message names
    the receiver's class by its Ruby name, read at run time when cls has
    subclasses, is a module or is a Class.new class (which may have no name,
-   or take one only at run time) */
+   or take one only at run time). vcall VNM_SUPER: a super that reaches no
+   method; VNM_PRIVATE: a call with a receiver that finds a private method of
+   the core's (BasicObject's initialize, a definition hook), NoMethodError's
+   "private method ... called for" */
+enum { VNM_SUPER = 2, VNM_PRIVATE = 3 };
 static int ver_no_method_raise(Compiler *c, int cls, int sg, const char *name, int ar, int vcall) {
   char msg[512];
-  int super = vcall == 2;   /* (a super that reaches no method) */
-  const char *what = super ? "super: no superclass method" : vcall ? "undefined local variable or method" : "undefined method";
+  const char *what = vcall == VNM_SUPER ? "super: no superclass method" : vcall == VNM_PRIVATE ? "private method" :
+                     vcall ? "undefined local variable or method" : "undefined method";
+  const char *fr = vcall == VNM_PRIVATE ? "called for" : "for";
   vcall = vcall == 1;
   int mod = cls >= 0 && comp_class_is_module(c, &c->classes[cls]), nd = 0;
   comp_sym_intern(c, name);   /* (the error's name, a Symbol made after the literals were interned) */
   if (cls >= 0) comp_descendants(c, cls, &nd);
-  if (cls < 0) snprintf(msg, sizeof msg, "%s '%s' for main", what, name);
+  if (cls < 0) snprintf(msg, sizeof msg, "%s '%s' %s main", what, name, fr);
   else if (!sg && (cls == comp_core_class(c, CORE_OBJECT) || cls == comp_core_class(c, CORE_BASIC_OBJECT) ||
                    cls == comp_core_class(c, CORE_KERNEL))) {
-    snprintf(msg, sizeof msg, "%s '%s' for ", what, name);
+    snprintf(msg, sizeof msg, "%s '%s' %s ", what, name, fr);
     return disp_raise_no_method_recv_desc(c, name, msg, ar, vcall);
   }
   else if (nd || (mod && !sg) || comp_class_anonymous(c, cls)) {
-    snprintf(msg, sizeof msg, "%s '%s' for %s", what, name, sg ? "class " : "an instance of ");
+    snprintf(msg, sizeof msg, "%s '%s' %s %s", what, name, fr, sg ? "class " : "an instance of ");
     return disp_raise_no_method_self(c, name, msg, !sg, ar, vcall);
   }
-  else if (sg) snprintf(msg, sizeof msg, "%s '%s' for %s %s", what, name, mod ? "module" : "class", class_ruby_name(c, cls));
-  else snprintf(msg, sizeof msg, "%s '%s' for an instance of %s", what, name, class_ruby_name(c, cls));
+  else if (sg) snprintf(msg, sizeof msg, "%s '%s' %s %s %s", what, name, fr, mod ? "module" : "class", class_ruby_name(c, cls));
+  else snprintf(msg, sizeof msg, "%s '%s' %s an instance of %s", what, name, fr, class_ruby_name(c, cls));
   return disp_raise_no_method(c, name, msg, ar, vcall);
 }
 /* What an open history's entry runs when no version has run yet, decided
@@ -17173,19 +17180,26 @@ static int ver_entry_make(Compiler *c, const struct VerNamedAsks *q, int rcls, i
      Model the absence even if the call sites only name Kernel.String. */
   else if (q && nd && vis && !(mm & 1) && ver_symbol_conversion_callback(c, rcls, sg, name, ar))
     kind = VK_NOMETHOD;
-  if ((kind == VK_NOOP || kind == VK_INIT) && ver_closed_to(SP_VIS_PRIVATE, face)) kind = VK_NOMETHOD;   /* (the core's hook is private, so is BasicObject's initialize) */
+  /* (the core's hook and BasicObject's initialize are private: a face closed to that raises for it) */
+  int vraise = (kind == VK_NOOP || kind == VK_INIT) && ver_closed_to(SP_VIS_PRIVATE, face);
   /* (an else arm that runs a method or the core's no-op, or the last
      version kept (VK_KEEP), raises nothing of its own, whatever the call's
      form or its method_missing: asked with a variable-like call's face or a
      super's, the entry of no face, -2, ver_late_make) */
-  int forms = kind == VK_SUPER || kind == VK_IVAR || kind == VK_TEXT || kind == VK_BUILTIN || kind == VK_NOOP || kind == VK_KEEP;
+  int forms = !vraise && (kind == VK_SUPER || kind == VK_IVAR || kind == VK_TEXT || kind == VK_BUILTIN || kind == VK_NOOP || kind == VK_KEEP);
   if (anyform) *anyform = forms;
   if (q && ver_face_raise(face) && forms) return -2;
-  if (kind != VK_KEEP) els = ver_absent_else(c, kind, rcls, sg, name, dto, nd, ar, ver_face_raise(face), &blk, &spliced);
+  if (vraise) els = ver_no_method_raise(c, rcls, sg, name, ar, VNM_PRIVATE);
+  else if (kind != VK_KEEP) els = ver_absent_else(c, kind, rcls, sg, name, dto, nd, ar, ver_face_raise(face), &blk, &spliced);
   if (absent) *absent = els >= 0;
   *finds = ver_else_finds(c, kind, rcls, sg, name, nd > 0 ? vs[0].v->vis : SP_VIS_PUBLIC, nd ? dto[nd - 1] : -1);
   int cellv = 0;   /* (a face arm that reads a visibility cell: an entry for one version too) */
   for (int k = 0; k < na; k++) cellv |= face && avis[k].cell_face;
+  /* (a face every version of which is private raises for each, as for none run: no entry, the table's private
+     method raises as it does for one version) */
+  int allraise = vraise && !cellv;
+  for (int k = 0; allraise && k < na; k++) allraise = to[k] >= 0 && avis[k].raise == SP_VIS_PRIVATE;
+  if (allraise) return -1;
   if (els < 0 && (q || (nv < 2 && !cellv) || !nd || (same && !face))) return -1;   /* (asked for its else arm only: ver_late_make stores no scope for an entry without one) */
   for (int k = 0; k < na; k++)
     if (to[k] < 0) {
