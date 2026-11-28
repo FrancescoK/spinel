@@ -1,0 +1,10 @@
+"wrong number of arguments (given 1, expected 0)"
+nil
+"wrong number of arguments (given 1, expected 0)"
+[ArgumentError, ArgumentError]
+3
+7
+14
+nil
+"wrong number of arguments (given 0, expected 1)"
+7

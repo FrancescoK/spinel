@@ -21,12 +21,12 @@ G#y: def#3 vis#3 private end=yes
 G#w: alias#3 (y: def#3) private end=yes
 G#hi: undef#3 end=no
 const J: write#5
+J#initialize: def#5 private end=yes
+J#plain: def#5 end=yes
 H#z: reader#4 unplaced end=no
 H#y: def#4 unplaced vis#4 unplaced private end=no
 H#w: alias#4 unplaced (y: none) private end=no
 H#hi: undef#4 unplaced end=yes
-J#initialize: def#5 unplaced private end=no
-J#plain: def#5 unplaced end=no
 post: after #5
 extent def hi line 6: from=never sure=never count=zero kept=no
 extent def y line 10: from=never sure=never count=zero kept=no

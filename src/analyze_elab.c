@@ -318,10 +318,6 @@ struct LoadRecord {
      once, at the first read after it opens (lr_bform_live), against the names the walk's index read (bnames) */
   struct LrBodyForm { const char *name, *via; int node, hdr; unsigned char attr, gone; } *bform; int nbform, bform_n;
   struct LrBodyNames *bnames; int bform_pend;
-  /* the definer call lr_body_call_barred last read the names of (node + 1; 0: none), and whether one of them is
-     implicitly private: a call's entries are asked one name at a time (lr_bform_live), and each ask read every
-     name the call takes */
-  int ipn_node, ipn_any;
   struct LrPWord { int node, cls, sg, side, vis, reach; unsigned char cside; } *pword; int npword, cpword;   /* the visibility words the walk made entries of that stop short of their names (lr_call), asked again once the bodies are ordered (lr_words_refine) */
   unsigned char *bown; int nbown;   /* [nbown] by node: a body's definer call every run of which defines on one class and side (lr_body_owner_fixed, set with the forms) */
   struct LrHeader *hdr; int nhdr, chdr, *hdr_head;   /* the class and module headers, in the order the walk reaches them (elab_header_class), and the class builders' calls and writes noted ahead of the walk (elab_builder_note) */
@@ -3907,8 +3903,7 @@ static int lr_body_def_public(Compiler *c, const int *par, int n, int d, int sg)
 /* The program's entries, by name, that bar a body's version of the name
    (lr_body_def_version): the ones the call plan cannot answer as versions
    next to a body's version. Anywhere in the program, a body or the top
-   level, any class, either side: initialize and its kin
-   (lr_kin_name), a `def self.m`, an alias or an undef that lands on main
+   level, any class, either side: a `def self.m`, an alias or an undef that lands on main
    (lr_frame_main: main's singleton's method, or Object's private method,
    whatever word takes it; a `def m` there is a version of main's history), the
    names a visibility word takes (on self) that is no body's version (one
@@ -4510,29 +4505,16 @@ static int lr_body_word_barred(Compiler *c, const int *par, int n, int node, LrB
    subclass (lr_body_self_unsure: the call defines on the class it runs on; so in a define_singleton_method's block,
    lr_body_dsm_unsure), for a definer the program's own method
    of its name may answer (an_user_method_reaches: Module's may never run), for a name that is not public where it
-   runs (a section's word or a visibility word around it, lr_body_def_vis; initialize and its kin), and on the instance
+   runs (a section's word or a visibility word around it, lr_body_def_vis), and on the instance
    side where the program gives an object a singleton method or module (LrBodyNames.osg: the class the analysis
    makes of that object reads its class's methods from the start) */
 static int lr_body_call_barred(Compiler *c, const int *par, int n, int node, LrBodyNames *x) {
   int cls, sg;
-  char b[ELAB_FORM_NAME_CAP];
   lr_call_side(c, par, n, node, -1, &cls, &sg);
-  if (cls < 0 || lr_chain_open(c, cls) || comp_class_is_module(c, &c->classes[cls]) ||
-      an_user_method_reaches(c, nt_str(c->nt, node, "name"), 1) ||
-      lr_body_self_unsure(c, x, lr_body_cmethod(c->nt, par, n, node), cls) || lr_body_dsm_unsure(c, x, node) ||
-      lr_body_def_vis(c, par, n, node, sg) != BVIS_PUBLIC ||
-      (!sg && x->osg))
-    return 1;
-  if (sg) return 0;   /* (before the memo, which is of a node's instance side) */
-  LoadRecord *r = c->lrec;
-  if (r->ipn_node != node + 1) {
-    const char *cn;
-    r->ipn_any = 0;
-    for (int k = 0; !r->ipn_any && (cn = elab_call_form_name(c->nt, node, k, b, sizeof b, NULL)); k++)
-      r->ipn_any = lr_kin_name(cn, sg);
-    r->ipn_node = node + 1;
-  }
-  return r->ipn_any;
+  return cls < 0 || lr_chain_open(c, cls) || comp_class_is_module(c, &c->classes[cls]) ||
+         an_user_method_reaches(c, nt_str(c->nt, node, "name"), 1) ||
+         lr_body_self_unsure(c, x, lr_body_cmethod(c->nt, par, n, node), cls) || lr_body_dsm_unsure(c, x, node) ||
+         lr_body_def_vis(c, par, n, node, sg) != BVIS_PUBLIC || (!sg && x->osg);
 }
 /* ...does every run of a body's definer call at node define on one class and side (the owner an environment of
    the definer's blocks belongs to)? Not where the tree spells no class self is (lr_call_side: an instance method's
@@ -4576,8 +4558,7 @@ static int lr_bform_bars(Compiler *c, const int *par, int n, int id, LrBodyNames
   /* (a `def m` that lands on main is a version of main's history as a class's def is of its class's: the plan
      answers main's versions, a body's among them, as Object's; a `def self.m` there is main's singleton's, which
      still bars) */
-  return lr_kin_name(nt_str(nt, id, "name"), dr >= 0) ||
-         (dr >= 0 && nt_kind(nt, dr) == NK_SelfNode && !nt_int(nt, id, "kernel_def", 0) && lr_frame_main(nt, par, n, id)) ||
+  return (dr >= 0 && nt_kind(nt, dr) == NK_SelfNode && !nt_int(nt, id, "kernel_def", 0) && lr_frame_main(nt, par, n, id)) ||
          (lr_body_around(nt, par, n, id) >= 0 && !lr_body_def_public(c, par, n, id, dr >= 0) && lr_body_def_barred(c, par, n, id, x));
 }
 static void lr_body_forms(Compiler *c, const int *par, int n) {
@@ -4679,8 +4660,8 @@ static void lr_body_forms(Compiler *c, const int *par, int n) {
    elab_method_late, elab_method_replaced: an entry's arms, the poly arms,
    the presence readers, respond_to?, method_defined? and the list readers,
    the hooks), skipping the entries that are no version (lr_is_version).
-   So the def is one of any visibility but initialize and its kin
-   (lr_kin_name), whose version holds the visibility it has where it
+   So the def is one of any visibility, initialize and its kin
+   (lr_kin_name) among them, whose version holds the visibility it has where it
    runs (lr_body_def_vis), and the program holds no entry of the name the plan cannot answer next to it
    (lr_body_forms), in any class, on either side, in a body or at the top
    level. Otherwise every entry bodies make of the name keeps the form it
@@ -4713,7 +4694,7 @@ static int lr_body_def_version(Compiler *c, const int *par, int n, int d, int sg
   }
   const char *name = nt_str(nt, d, "name");
   int a = d < n ? par[d] : -1, w = a >= 0 && nt_kind(nt, a) == NK_ArgumentsNode ? par[a] : -1;
-  return name && !lr_kin_name(name, sg) && lr_body_name_free(c, par, n, name, w);
+  return name && lr_body_name_free(c, par, n, name, w);
 }
 /* ...is name one the program makes no entry of that bars a body's version
    of it (lr_body_forms), but node own's (a def's word: a barred
@@ -7510,14 +7491,13 @@ static int lr_chains_may_meet(Compiler *c, int a, int b, int sg) {
   LoadPoint none = { -1, -1, -1 };
   return lr_chain_may_hold(c, a, sg, b, none) || lr_chain_may_hold(c, b, sg, a, none);
 }
-/* Is a version of `name` a body in a value placed on class cls's side sg one it must hold: a kin of initialize, or a
-   name the record holds an unplaced def of on its side in a class that may share cls's chain? */
+/* Is a version of `name` a body in a value placed on class cls's side sg one it must hold: a name the record holds an
+   unplaced def of on its side in a class that may share cls's chain? */
 static int lr_unplaced_def(const LrDef *v);
 static int lr_vers_unordered(Compiler *c, LrVers *x);
 static int lr_name_held(Compiler *c, int cls, int sg, const char *name) {
   LoadRecord *r = c->lrec;
   if (!name) return 0;
-  if (lr_kin_name(name, sg)) return 1;
   LrVers *x = lr_vers(r, name);
   for (int i = x && lr_vers_unordered(c, x) ? x->first : -1; i >= 0; i = r->hist[i].nlink) {   /* (no history of the name holds one: one test per name, not a walk of its histories) */
     const LrHist *h = &r->hist[i];
