@@ -4635,22 +4635,35 @@ static struct NewSiteSlot *new_sites_slot(Compiler *c, int id, int ci, const cha
   if (m->slot[j].id < 0) m->slot[j].hash = h;
   return &m->slot[j];
 }
-/* Does call id, a construction of class ci (or a copy of an instance of
-   it, for initialize_copy), run where the record proves no `name` (initialize
-   or initialize_copy) of the program's on ci's chain: at its point
-   (elab_call_method, which also proves no code the record cannot order
-   supplies one), or at each state of its window, where it may run more than
-   once (as ct_every_span asks it), with no code the record has not seen; and
-   not where ci is not opened yet (elab_class_live_at), as a `new` there
-   cannot build it */
-static int new_init_absent(Compiler *c, int id, int ci, const char *name) {
-  const LrDef *ds[2];
-  int framed = elab_plan_enter(c, id), at = elab_call_method(c, id, ci, name, 0, 0), absent = at == ELAB_NO;
-  if (at == ELAB_UNKNOWN && !elab_runs_unseen(c))
-    absent = elab_call_span(c, id, ci, name, 0, ct_after_point(c, id), NULL, ds, 2) == 1 && !ds[0];
-  absent = absent && elab_class_live_at(c, ci, 1, elab_point_of(c, id));
+/* What a construction id of class ci (or a copy of an instance of it, for
+   initialize_copy) meets of `name` (initialize or initialize_copy) of the
+   program's on ci's chain: at its point (elab_call_method, which also
+   proves no code the record cannot order supplies one), or at each state of
+   its window, where it may run more than once (as ct_every_span asks it):
+   NI_ALL_NONE, none at any, with no code the record has not seen;
+   NI_SOME_NONE, a state with none, or one the record cannot tell
+   (ELAB_SPAN_ANY: a version that may not have run); NI_MADE, a version at
+   every one */
+enum { NI_MADE, NI_SOME_NONE, NI_ALL_NONE };
+static int new_init_meets(Compiler *c, int id, int ci, const char *name) {
+  const LrDef *ds[VER_MAX_ARMS];
+  int framed = elab_plan_enter(c, id), at = elab_call_method(c, id, ci, name, 0, 0), ans = at == ELAB_NO ? NI_ALL_NONE : NI_MADE;
+  if (at == ELAB_UNKNOWN) {
+    int n = elab_call_span(c, id, ci, name, 0, ct_after_point(c, id), NULL, ds, VER_MAX_ARMS), none = n == ELAB_SPAN_ANY;
+    for (int k = 0; k < n && k < VER_MAX_ARMS; k++) none |= !ds[k];
+    ans = n == 1 && !ds[0] && !elab_runs_unseen(c) ? NI_ALL_NONE : none ? NI_SOME_NONE : NI_MADE;
+  }
   if (framed) elab_plan_leave(c);
-  return absent;
+  return ans;
+}
+/* Does call id run where the record proves no `name` of the program's on
+   ci's chain (new_init_meets), and not where ci is not opened yet
+   (elab_class_live_at), as a `new` there cannot build it */
+static int new_init_absent(Compiler *c, int id, int ci, const char *name) {
+  if (new_init_meets(c, id, ci, name) != NI_ALL_NONE) return 0;
+  int framed = elab_plan_enter(c, id), live = elab_class_live_at(c, ci, 1, elab_point_of(c, id));
+  if (framed) elab_plan_leave(c);
+  return live;
 }
 /* ...and may a construction of class ci at call id (a `new`, a raise:
    ver_ctor_count) run where no initialize of the program's on ci's chain
@@ -4663,10 +4676,10 @@ static int new_init_absent(Compiler *c, int id, int ci, const char *name) {
    the entries' demand to make (ver_late_make) where the entries' build
    made the entry (ver_entries_build: some construction spans two versions
    or more); where it made none, each construction takes its own answer
-   (cplan_hook_target, new_init_absent). An entry every construction of
+   (cplan_hook_target, new_init_meets). An entry every construction of
    which meets a version keeps the table's answer in its else arm, which
    never runs. 1 where the entry is made and the construction may meet
-   none (*pmi, *par: the table's initialize and the count, for the note). */
+   none (mi: the table's initialize; *par: the count, for the note). */
 static void ver_absent_note(Compiler *c, int rcls, int sg, const char *name, int mi, int ar, int mm, int span, int face);
 static int ver_ctor_may_build(Compiler *c, int id, int ci);
 static int ct_version(Compiler *c, int id, int cls, const char *name, unsigned flags, int mi, MethodLookup *ml);
@@ -4686,18 +4699,6 @@ static int ver_ctor_note_wanted(Compiler *c, int id, int ci, const char *name, i
 static int ver_entry_spliced_only(Compiler *c, int id, int es) {
   return id >= 0 && c->scopes[es].yields && nt_kind(c->nt, id) == NK_CallNode && !is_new_name(nt_str(c->nt, id, "name"));
 }
-/* (the window's part: may construction id of class ci run where no initialize of the program's is made yet) */
-static int new_init_meets_none(Compiler *c, int id, int ci) {
-  const LrDef *ds[VER_MAX_ARMS];
-  int framed = elab_plan_enter(c, id), at = elab_call_method(c, id, ci, "initialize", 0, 0), none = at == ELAB_NO;
-  if (at == ELAB_UNKNOWN) {
-    int n = elab_call_span(c, id, ci, "initialize", 0, ct_after_point(c, id), NULL, ds, VER_MAX_ARMS);
-    none = n == ELAB_SPAN_ANY;
-    for (int k = 0; k < n && k < VER_MAX_ARMS; k++) none |= !ds[k];
-  }
-  if (framed) elab_plan_leave(c);
-  return none;
-}
 /* (the initialize class ci's chain holds in the tables, which a caller
    asks once per class, not once per construction) */
 static int new_init_method(Compiler *c, int ci) {
@@ -4713,7 +4714,7 @@ static int new_init_entry_none(Compiler *c, int id, int ci, int mi, int *par) {
      entries' build made one for) */
   int ar = ver_call_arity(c, id, ci, 0, "initialize", mi);
   *par = ar;
-  return ver_entry_ix(c, VER_ENTRY_CHAIN, 0, ci, 0, "initialize", ar, VF_NONE) >= 0 && new_init_meets_none(c, id, ci);
+  return ver_entry_ix(c, VER_ENTRY_CHAIN, 0, ci, 0, "initialize", ar, VF_NONE) >= 0 && new_init_meets(c, id, ci, "initialize") != NI_MADE;
 }
 /* (noted where so: the entries' demand makes that entry again with its
    else kind) */
@@ -4747,8 +4748,9 @@ static void hook_none_held(Compiler *c, int ci, const char *name, MethodLookup *
    clone runs on the copy (name): none where the record proves
    none there (new_init_absent: BasicObject's runs, or the builtin
    exception's or record's own), else the window's version (the steps of
-   cplan_implied_target past its row); an entry is not taken, as none is
-   made for initialize (ver_named_one). A site in a block whose run time
+   cplan_implied_target past its row); for initialize, the entry the calls
+   of `new` asked over its versions (ver_entries_build), where the
+   constructor's count is the entry's. A site in a block whose run time
    the record does not place keeps the table's (elab_in_unplaced_block).
    The question's own reads are the plan's (--method-table-check), whatever
    node is the frame where a reader asks it of site id; an answer that
@@ -4829,7 +4831,7 @@ int cplan_hook_target(Compiler *c, int id, int ci, const char *name, MethodLooku
         ver_ctor_may_build(c, id, ci) && ver_ctor_note_wanted(c, id, ci, name, tm)) {
       int ar = ver_call_arity(c, id, ci, 0, name, tm);
       if (ver_entry_ix(c, VER_ENTRY_CHAIN, 0, ci, 0, name, ar, VF_NONE) < 0)
-        ver_absent_note(c, ci, 0, name, tm, ar, 0, !new_init_meets_none(c, id, ci), VF_NONE);
+        ver_absent_note(c, ci, 0, name, tm, ar, 0, new_init_meets(c, id, ci, name) == NI_MADE, VF_NONE);
     }
   }
   /* (the class that holds the method the answer is: the table's, or the version's own) */
