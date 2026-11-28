@@ -145,8 +145,7 @@ statement, so the statement's loop facts (`fmay`, `rep`) are the form's own
 facts, not a special rule: a form in a `while` runs again with its statement.
 A placed body is held when one of the versions it recorded (`LrNbody.h`: every form that
 makes a method, a def, an alias, an attr, a definer call, an undef or a copy,
-with each name it defines) is of `initialize` or a kin of it, which the plan
-answers no body version of, or of a name that has an unplaced def on its side
+with each name it defines) is of a name that has an unplaced def on its side
 in a class that may share the version's chain. A body held makes unplaced
 defs of its own versions, so the holds close over the names they reach in one
 worklist (`lr_nested_hold_close`); the record is then made again with the held
@@ -596,7 +595,7 @@ the poly arms, the presence readers, `respond_to?`, `method_defined?` and
 the list readers, the hooks: "Readers of a body's versions" below) ask the record's by-name index, which holds
 every history of the name in every class on both sides, and read them as
 versions only. The entries that bar it are, anywhere in the program,
-`initialize` and its kin, a `def self.m`, an alias or an undef that lands
+a `def self.m`, an alias or an undef that lands
 on main (main's singleton's method, or Object's private method whatever
 word takes it, which the plan answers over main's own path, not as a
 version; a `module Kernel` def hoisted to the top level is Kernel's and
