@@ -18188,7 +18188,7 @@ static void emit_super_value(Compiler *c, int id, Buf *b) {
     if (is_builtin_reopen(c->classes[cid].name)) {
       /* (a reopened Array, Hash or String: the builtin's value, named by its class) */
       buf_puts(b, "sp_obj_to_s_fallback(");
-      emit_boxed_text(c, infer_builtin_self(c, cid), g_self, b);
+      emit_boxed_text_h(c, infer_builtin_self(c, cid), s && repr_self_handle(c, (int)(s - c->scopes)), g_self, b);
       buf_puts(b, ")");
       if (eb.p) buf_puts(b, "; })");
       free(eb.p);
