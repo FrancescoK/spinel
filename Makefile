@@ -2822,6 +2822,13 @@ ANSWER_CALL_CHAIN_LIMIT ?= 2.0
 # path explodes by 8^N across the depth cap; with vo_walk_run the ratio stays
 # linear.
 NIL_ELEM_MARK_LIMIT ?= 2.2
+# A chain of N methods, each answering one of sixteen calls of the one below,
+# down to a boxed Array[Integer] / Integer union under an inline Array[Integer]
+# return signature (test/scale/arr_box_seed_dag.sh), compiled to C at N=2 and
+# N=4. Without VoWalk memoization in arr_box_other_form, revisiting each callee
+# per path explodes by 16^N across the depth cap; with vo_walk_run the ratio
+# stays linear.
+ARR_BOX_SEED_DAG_LIMIT ?= 2.2
 # N receiver uses of a constant that aliases a class, among N classes of other
 # code (test/scale/alias_receivers.sh), compiled at 400 and 800 uses. Each use
 # asks the load record for the class its node names (const_node_class_index).
@@ -3159,6 +3166,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	gen nil_elem_mark_chain 4 nem4.rb; gen nil_elem_mark_chain 8 nem8.rb; \
 	nema=$$(sw -c -o "$$tmp/nem4.c" "$$tmp/nem4.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	nemb=$$(sw -c -o "$$tmp/nem8.c" "$$tmp/nem8.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	gen arr_box_seed_dag 2 abs2.rb; gen arr_box_seed_dag 4 abs4.rb; \
+	absa=$$(sw -c -o "$$tmp/abs2.c" "$$tmp/abs2.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	absb=$$(sw -c -o "$$tmp/abs4.c" "$$tmp/abs4.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	gen ie_forward_chain 2 f2.rb; gen ie_forward_chain 4 f4.rb; \
 	fa=$$(sw -c -o "$$tmp/f2.c" "$$tmp/f2.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	fb=$$(sw -c -o "$$tmp/f4.c" "$$tmp/f4.rb") || { rm -rf "$$tmp"; exit 1; }; \
@@ -3289,7 +3299,7 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	   [ -z "$$sea" ] || [ -z "$$seb" ] || [ -z "$$spa" ] || [ -z "$$spb" ] || \
 	   [ -z "$$ica" ] || [ -z "$$icb" ] || [ -z "$$ipa" ] || [ -z "$$ipb" ] || \
 	   [ -z "$$bca" ] || [ -z "$$bcb" ] || [ -z "$$bpa" ] || [ -z "$$bpb" ] || [ -z "$$cya" ] || [ -z "$$cyb" ] || \
-	   [ -z "$$bfa" ] || [ -z "$$bfb" ] || [ -z "$$baa" ] || [ -z "$$bab" ] || [ -z "$$bea" ] || [ -z "$$beb" ] || [ -z "$$nema" ] || [ -z "$$nemb" ]; then \
+	   [ -z "$$bfa" ] || [ -z "$$bfb" ] || [ -z "$$baa" ] || [ -z "$$bab" ] || [ -z "$$bea" ] || [ -z "$$beb" ] || [ -z "$$nema" ] || [ -z "$$nemb" ] || [ -z "$$absa" ] || [ -z "$$absb" ]; then \
 	  echo "scale-test: FAIL (the counting compiler reported no work count)"; exit 1; fi; \
 	awk -v a="$$ha" -v b="$$hb" 'BEGIN { r = b / a; \
 	  printf "scale-test: boxed Hash store work at 2x the methods is %.2fx (limit 2.20)\n", r; exit (r > 2.20) }' || \
@@ -3327,6 +3337,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	awk -v a="$$nema" -v b="$$nemb" -v lim="$(NIL_ELEM_MARK_LIMIT)" 'BEGIN { r = b / a; \
 	  printf "scale-test: the nil-element back-mark walk through 2x the methods is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (nf_elem_mark_back revisited nodes exponentially across paths: see vo_walk_run)"; exit 1; }; \
+	awk -v a="$$absa" -v b="$$absb" -v lim="$(ARR_BOX_SEED_DAG_LIMIT)" 'BEGIN { r = b / a; \
+	  printf "scale-test: the array-seed box-source walk through 2x the methods is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
+	  { echo "scale-test: FAIL (arr_box_other_form revisited nodes exponentially across paths: see vo_walk_run)"; exit 1; }; \
 	awk -v a="$$xa" -v b="$$xb" -v lim="$(SPLICES_LIMIT)" 'BEGIN { r = b / a; \
 	  printf "scale-test: splice work at 2x the splices is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (a splice or a class_eval graft rescanned the program: see host_splice, lower_span and SceConsts)"; exit 1; }; \
