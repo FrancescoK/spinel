@@ -1,0 +1,55 @@
+=== lowered funcs (27) ===
+func sp_Counter_initialize(base, label) -> void
+func sp_Counter_add_and_tag(delta, suffix) -> int
+func sp_Counter_total() -> int
+func sp_Counter_label() -> string
+func sp_Counter_total_set(v) -> int
+func sp_Counter_secret_val() -> int
+func sp_PrivNew_initialize(x) -> void
+func sp_PrivNew_x() -> int
+func sp_MaybeArr_initialize(fill) -> void
+func sp_MaybeArr_safe_nav_and_sc(flag) -> poly_array
+func sp_MaybeArr_raw_size() -> int
+func sp_arith_and_flow(n) -> int
+func sp_unless_until_and_ops(flag, x) -> poly
+func sp_expr_hash_set_order(h, x) -> int_array
+func sp_rb_hash_or_and_write_order(h, x) -> int_array
+func sp_rb_hash_lit_side_effect_key() -> int_array
+func sp_rb_array_index_or_write(a, idx) -> int_array
+func sp_object_and_direct_call(seed) -> poly_array
+func sp_and_write_miss_and_nil_store(h, a) -> poly_array
+func sp_post_test_loop_once() -> int
+func sp_rb_float_assign_returns_rhs(f) -> poly_array
+func sp_rb_unbox_across_live_gc(flag, x) -> string
+func sp_eq_miss(a) -> poly_array
+func sp_opt_add_miss(a) -> int
+func sp_rb_float_inf_and_int_min() -> poly_array
+func sp_setter_returns_rhs(c) -> int_array
+func sp_shift_checked(x, n) -> int_array
+has_computed_roots=true
+compile_ok=true
+=== runtime output ===
+[:arith, 44]
+[:ops_t, [24, true, -1]]
+[:ops_f, -6]
+[:sc_t, [25, 31, 30, 3, false]]
+[:sc_f, [false, true, 10, nil, true]]
+[:hset, [3, 3, 0, 2]]
+[:hiow, [3, 10, 4, 4, 3, 2]]
+[:hlit, [3, 5, 2]]
+[:aiow, [42, 5, 42, 9]]
+[:obj, [108, 116, 112, "hi!?"]]
+[:and_nil, [nil, nil, nil, nil, 4, nil, 10, nil, 20]]
+[:post_loop, 1]
+[:flt_rhs, true, [3, 3]]
+[:unbox_gc, "keep_me_yes", "keep_me_no"]
+[:eq_miss, [false, true, false, true, true, true], :caught_opt_nomethod]
+[:nil_recv, 3, :caught_nil]
+[:edge_lit, [Infinity, -9223372036854775808, -0.0, -Infinity], [64, 4], [4, 64]]
+[:setter_vis, [77, 77], [:priv_err, :new_err, 5]]
+[:edge_fb, [false, true, false, true], 10]
+[:edge_hk, [10], [nil]]
+[:fb, 5, -1]
+fzl_lowered=true
+fzl_compile_ok=true
+[:fzl, "hello", true, true]

@@ -31,6 +31,7 @@
 #include "decide.h"
 #include "method_table_check.h"
 #include "order_plan.h"
+#include "lir.h"
 #include "pre_const.h"
 
 #include <stdio.h>
@@ -616,6 +617,7 @@ static int analysis_dump_flag(const char *a) {
   if (sp_streq(a, "--dump-repr")) return g_dump_repr = 1;
   if (sp_streq(a, "--dump-order")) return g_dump_order = 1;
   if (sp_streq(a, "--dump-order=all")) return g_dump_order = 2;
+  if (sp_streq(a, "--dump-lir")) return g_dump_lir = 1;
   if (sp_streq(a, "--dump-implicit")) return g_dump_implicit = 1;
   return sp_streq(a, "--dump-load-record") ? (g_dump_load_record = 1) : 0;
 }
@@ -1211,6 +1213,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* keep every GC root, so a suspected miscompile can be bisected against
        the same binary rather than against a different build. */
     else if (sp_streq(a, "--no-root-elision")) { g_no_root_elision = 1; i++; }
+    else if (sp_streq(a, "--lir"))            { g_opt_lir = 1; i++; }
     /* keep the per-root registration (one cleanup-attribute root per local)
        instead of the per-function root frame: the same bisecting hatch. */
     else if (sp_streq(a, "--no-root-frame")) { g_no_root_frame = 1; i++; }

@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include "codegen_internal.h"
 #include "order_plan.h"
+#include "lir.h"
 #include "call_plan.h"
 #include "method_table_check.h"
 #include "implied_calls.h"
@@ -8929,7 +8930,20 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     g_result_ty = g_ret_type; g_result_handle = g_ret_handle; g_result_oint = method_ret_is_oint(s);
   }
 
-  if (is_void) {
+  int lir_done = 0;
+  if (g_opt_lir && !pr_frame && !method_ret_is_oint(s)) {
+    LirFunc *lfn = lir_lower_method(c, s);
+    if (lfn) {
+      lir_compute_gc_roots(lfn);
+      lir_emit_c(c, lfn, b);
+      lir_func_free(lfn);
+      lir_done = 1;
+    }
+  }
+  if (lir_done) {
+    /* LIR emitted the complete body and return(s). */
+  }
+  else if (is_void) {
     emit_stmts(c, s->body, b, 1);
     if (pr_frame) { buf_puts(b, "    }\n  _pr_done: ;\n  sp_proc_ret_head = _h.prev;\n"); }
   }
@@ -28400,6 +28414,7 @@ char *codegen_program(const NodeTable *nt) {
   if (g_spliced) memset(g_spliced, 0, (size_t)g_spliced_n);
   mc_number_versions(c);
   mc_resolve_clashes(c);   /* two methods spelling one C name get two */
+  char *lir_text = g_dump_lir ? lir_dump_program(c) : NULL;
   /* From here on a yield reads the type of the block spliced at THIS site,
      not the union the node cache holds across sites (#3784). Installed after
      analysis so the fixpoint keeps seeing the cache unchanged. */
@@ -29362,9 +29377,10 @@ char *codegen_program(const NodeTable *nt) {
     if (types_out) fprintf(stderr, "Wrote %s\n", types_out);
     exit(1);
   }
-  if (repr_text || order_text) {
+  if (repr_text || order_text || lir_text) {
     if (repr_text) fputs(repr_text, stdout);
     if (order_text) fputs(order_text, stdout);
+    if (lir_text) fputs(lir_text, stdout);
     exit(0);
   }
   if (g_plan_check) ucall_report(c);

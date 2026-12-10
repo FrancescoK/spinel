@@ -357,6 +357,9 @@ SPINEL_OBJ  += build/csrc/method_table_check.o
 # The operand-order record (order_plan.c; --dump-order).
 SPINEL_HDRS += src/order_plan.h
 SPINEL_OBJ  += build/csrc/order_plan.o
+# Flat typed CFG LIR prototype (--lir, --dump-lir; docs/internals/lir-design.md).
+SPINEL_HDRS += src/lir.h
+SPINEL_OBJ  += build/csrc/lir.o build/csrc/lir_lower.o build/csrc/lir_emit.o
 # --incremental: the hashes that name a unit and key its cached object.
 SPINEL_HDRS += src/sha256.h
 SPINEL_OBJ  += build/csrc/sha256.o
