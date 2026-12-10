@@ -21098,6 +21098,10 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
     const char *nm = key_name(c, id);
     int isg = ty_k == NK_GlobalVariableWriteNode;
     const char *pfx = isg ? "gv" : "cst";
+    if (!isg) {
+      int dcls = (int)nt_int(nt, id, "cr_dead_cw_cls", 0) - 1;
+      if (dcls >= 0 && dcls < c->nclasses && c->classes[dcls].no_instance) return 1;
+    }
     HolderRef h;
     LocalVar *lv = holder_of_node_in(c, id, g_class_body_id, &h) ? h.lv : NULL;
     const char *key = lv ? lv->name : NULL;

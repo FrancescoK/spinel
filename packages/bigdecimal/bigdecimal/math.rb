@@ -236,7 +236,7 @@ module BigMath
     low = big.exponent - d if big.exponent - d < low
     cut = low - 2
     if small.exponent < cut
-      small = BigDecimal.new(small.sign < 0 ? -1 : 1, [1], cut - 1)
+      small = BigDecimal.__make(small.sign < 0 ? -1 : 1, [1], cut - 1)
       a = flip ? small : big
       b = flip ? big : small
     end
@@ -392,7 +392,7 @@ module BigMath
   # could not compute it.
   def self.__exp_square_overflows(x)
     xf = x.to_f
-    xf * xf * 0.4342944819032518 > BigDecimal::EXP_MAX.to_f
+    xf * xf * 0.4342944819032518 > BigDecimal.__exp_max.to_f
   end
 
   # erf(a + x) from erf(a) by its Taylor series around a

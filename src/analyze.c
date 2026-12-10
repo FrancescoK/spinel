@@ -770,6 +770,11 @@ typedef struct {
   int typed;                    /* the node types are settled */
   int *kid_first, *kid_next;    /* class -> its first subclass (parent link), class -> the next */
   int *desc, *desc_seen, kid_n, desc_stamp;  /* cr_live_desc's answer and its visit stamps */
+  int no_def_cw;                /* program may hook/mutate constants or undef/redefine initialize */
+  ANameHash top_const_reads;    /* constant names read in top-level scopes (outside defs) */
+  ANameHash top_const_seen;     /* constant names written at top level */
+  ANameHash top_const_multi;    /* constant names written more than once at top level */
+  int *def_cw_nodes, *def_cw_cls, ndef_cw, cdef_cw;
 } CrLive;
 
 /* A builtin exception class the runtime builds whether or not the program writes a `new` of it: the errors
@@ -913,7 +918,182 @@ static int cr_live_slot_read(CrLive *lv, int r) {
   return nm && anh_find(&lv->seg, nm) < 0 && const_node_class_index(lv->c, r) < 0;
 }
 
-static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist);
+static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist, int top_stmt);
+
+static int cr_pure_lit(const NodeTable *nt, int id) {
+  if (id < 0) return 0;
+  switch (nt_kind(nt, id)) {
+    case NK_IntegerNode:
+      return !nt_str(nt, id, "bigval");
+    case NK_FloatNode: case NK_TrueNode: case NK_FalseNode:
+    case NK_NilNode: case NK_SymbolNode: case NK_StringNode:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int cr_pure_const_arg(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (cr_pure_lit(nt, id)) return 1;
+  NodeKind k = id >= 0 ? nt_kind(nt, id) : NK_NONE;
+  if (k == NK_ArrayNode) {
+    int n = 0; const int *el = nt_arr(nt, id, "elements", &n);
+    for (int i = 0; i < n; i++) if (!cr_pure_lit(nt, el[i])) return 0;
+    return 1;
+  }
+  if (k == NK_CallNode) {
+    const char *nm = nt_str(nt, id, "name");
+    if (!nm || !is_new_name(nm) || nt_ref(nt, id, "block") >= 0) return 0;
+    int r = nt_ref(nt, id, "receiver");
+    if (r < 0) return 0;
+    NodeKind rk = nt_kind(nt, r);
+    const char *rn = NULL;
+    if (rk == NK_ConstantReadNode) rn = nt_str(nt, r, "name");
+    else if (rk == NK_ConstantPathNode && nt_ref(nt, r, "parent") < 0) rn = nt_str(nt, r, "name");
+    if (!rn || !is_array_class_name(rn)) return 0;
+    int aci = comp_core_class(c, CORE_ARRAY);
+    if (aci >= 0 && (comp_cmethod_in_chain(c, aci, "new", NULL) >= 0 ||
+                     comp_method_in_chain(c, aci, "initialize", NULL) >= 0)) return 0;
+    if (class_reopen_cmethod(c, -1, -1, "new") >= 0) return 0;
+    int args = nt_ref(nt, id, "arguments"), an = 0;
+    const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
+    if (an < 1 || an > 2 || !av) return 0;
+    if (nt_kind(nt, av[0]) != NK_IntegerNode || nt_str(nt, av[0], "bigval")) return 0;
+    long long sz = nt_int(nt, av[0], "value", -1);
+    if (sz < 0 || sz > 1024) return 0;
+    return an == 1 || cr_pure_lit(nt, av[1]);
+  }
+  return 0;
+}
+
+static int cr_pure_init_scope(CrLive *lv, int k, int argc) {
+  Compiler *c = lv->c;
+  const NodeTable *nt = c->nt;
+  if (comp_cmethod_in_chain(c, k, "new", NULL) >= 0 || comp_cmethod_in_chain(c, k, "allocate", NULL) >= 0) return 0;
+  if (class_reopen_cmethod(c, -1, -1, "new") >= 0 || class_reopen_cmethod(c, -1, -1, "allocate") >= 0) return 0;
+  const ClassInfo *ci = &c->classes[k];
+  if (ci->nprepended_mods > 0) return 0;
+  for (int i = 0; i < ci->naliases; i++)
+    if (ci->alias_new[i] && is_initialize_name(ci->alias_new[i])) return 0;
+  int init_s = comp_method_in_chain(c, k, "initialize", NULL);
+  if (init_s < 0) return 0;
+  const Scope *sc = &c->scopes[init_s];
+  if (sc->class_id != k || sc->is_cmethod || sc->replaced || sc->entry != ENTRY_NONE ||
+      sc->def_node < 0 || sc->yields) return 0;
+  for (int s = lv->cls_first[k]; s >= 0; s = lv->cls_next[s])
+    if (s != init_s && !c->scopes[s].is_cmethod && c->scopes[s].name && is_initialize_name(c->scopes[s].name))
+      return 0;
+  int pn = nt_ref(nt, sc->def_node, "parameters");
+  const char *pnames[32];
+  int np = 0, rn = 0, on = 0;
+  if (pn >= 0) {
+    if (nt_kind(nt, pn) != NK_ParametersNode) return 0;
+    int pon = 0, kn = 0;
+    nt_arr(nt, pn, "posts", &pon);
+    nt_arr(nt, pn, "keywords", &kn);
+    if (pon > 0 || kn > 0 || nt_ref(nt, pn, "rest") >= 0 ||
+        nt_ref(nt, pn, "keyword_rest") >= 0 || nt_ref(nt, pn, "block") >= 0) return 0;
+    const int *rq = nt_arr(nt, pn, "requireds", &rn);
+    const int *op = nt_arr(nt, pn, "optionals", &on);
+    if (rn + on > 32) return 0;
+    for (int i = 0; i < rn; i++) {
+      if (nt_kind(nt, rq[i]) != NK_RequiredParameterNode) return 0;
+      const char *nm = nt_str(nt, rq[i], "name");
+      if (!nm) return 0;
+      pnames[np++] = nm;
+    }
+    for (int i = 0; i < on; i++) {
+      if (nt_kind(nt, op[i]) != NK_OptionalParameterNode) return 0;
+      const char *nm = nt_str(nt, op[i], "name");
+      if (!nm || !cr_pure_lit(nt, nt_ref(nt, op[i], "value"))) return 0;
+      pnames[np++] = nm;
+    }
+  }
+  if (argc < rn || argc > rn + on) return 0;
+  if (sc->body < 0) return 1;
+  int single = sc->body;
+  int bn = 1;
+  const int *body = &single;
+  if (nt_kind(nt, sc->body) == NK_StatementsNode)
+    body = nt_arr(nt, sc->body, "body", &bn);
+  for (int i = 0; i < bn; i++) {
+    int st = body[i];
+    if (st < 0 || nt_kind(nt, st) != NK_InstanceVariableWriteNode) return 0;
+    int val = nt_ref(nt, st, "value");
+    if (cr_pure_lit(nt, val)) continue;
+    if (val < 0 || nt_kind(nt, val) != NK_LocalVariableReadNode) return 0;
+    const char *vn = nt_str(nt, val, "name");
+    int found = 0;
+    for (int j = 0; vn && j < np; j++) if (sp_streq(vn, pnames[j])) { found = 1; break; }
+    if (!found) return 0;
+  }
+  return 1;
+}
+
+static int cr_pure_self_const_write(CrLive *lv, int cw_id, int cls) {
+  Compiler *c = lv->c;
+  const NodeTable *nt = c->nt;
+  if (lv->all || lv->no_def_cw || cls < 0 || cls >= c->nclasses ||
+      lv->pend_c[cls] == -2 || !lv->held_i[cls]) return 0;
+  if (cw_id < 0 || nt_kind(nt, cw_id) != NK_ConstantWriteNode) return 0;
+  const char *cname = nt_str(nt, cw_id, "name");
+  if (!cname || anh_has(&lv->top_const_reads, cname) || anh_has(&lv->top_const_multi, cname)) return 0;
+  int v = nt_ref(nt, cw_id, "value");
+  if (v < 0 || nt_kind(nt, v) != NK_CallNode) return 0;
+  const char *mn = nt_str(nt, v, "name");
+  if (!mn || !is_new_name(mn) || nt_ref(nt, v, "block") >= 0) return 0;
+  int r = nt_ref(nt, v, "receiver");
+  if (r >= 0 && nt_kind(nt, r) != NK_SelfNode) {
+    if (!nt_is_const_ref_kind(nt_kind(nt, r)) || const_node_class_index(c, r) != cls) return 0;
+  }
+  int args = nt_ref(nt, v, "arguments"), an = 0;
+  const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
+  for (int i = 0; i < an; i++) if (!cr_pure_const_arg(c, av[i])) return 0;
+  return cr_pure_init_scope(lv, cls, an);
+}
+
+static void cr_top_const_scan(CrLive *lv, int id) {
+  const NodeTable *nt = lv->c->nt;
+  if (id < 0) return;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_DefNode) return;
+  if (k == NK_ClassNode || k == NK_ModuleNode) {
+    if (k == NK_ClassNode) cr_top_const_scan(lv, nt_ref(nt, id, "superclass"));
+    cr_top_const_scan(lv, nt_ref(nt, id, "body"));
+    return;
+  }
+  if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
+    const char *nm = nt_str(nt, id, "name");
+    if (nm && !anh_has(&lv->top_const_reads, nm)) anh_add(&lv->top_const_reads, nm);
+  }
+  else if (k == NK_ConstantWriteNode || k == NK_ConstantOrWriteNode || k == NK_ConstantAndWriteNode ||
+           k == NK_ConstantOperatorWriteNode || k == NK_ConstantTargetNode || k == NK_ConstantPathTargetNode) {
+    const char *nm = nt_str(nt, id, "name");
+    if (nm) {
+      if (anh_has(&lv->top_const_seen, nm)) {
+        if (!anh_has(&lv->top_const_multi, nm)) anh_add(&lv->top_const_multi, nm);
+      } else anh_add(&lv->top_const_seen, nm);
+    }
+  }
+  else if (k == NK_ConstantPathWriteNode || k == NK_ConstantPathOrWriteNode ||
+           k == NK_ConstantPathAndWriteNode || k == NK_ConstantPathOperatorWriteNode) {
+    int t = nt_ref(nt, id, "target");
+    const char *nm = t >= 0 ? nt_str(nt, t, "name") : NULL;
+    if (nm) {
+      if (anh_has(&lv->top_const_seen, nm)) {
+        if (!anh_has(&lv->top_const_multi, nm)) anh_add(&lv->top_const_multi, nm);
+      } else anh_add(&lv->top_const_seen, nm);
+    }
+  }
+  int nr = nt_num_refs(nt, id);
+  for (int i = 0; i < nr; i++) cr_top_const_scan(lv, nt_ref_at(nt, id, i));
+  int na = nt_num_arrs(nt, id);
+  for (int i = 0; i < na; i++) {
+    int nn = 0; const int *ids = nt_arr_at(nt, id, i, &nn);
+    for (int j = 0; j < nn; j++) cr_top_const_scan(lv, ids[j]);
+  }
+}
 /* On the settled types (the typed pass), does call `id`'s receiver hold no
    Class object that answers `call` (cr_recv_holds_no_answering_class) -- so
    its call reaches an instance method, never a class's singleton method of
@@ -944,7 +1124,7 @@ static int cr_live_call_event(CrLive *lv, int s, int id, const char *call, int c
     if (cr_live_slot_read(lv, r) && !cr_live_recv_instance(lv, id, call)) cr_live_add(lv, s, CR_DYN_CALL, NULL, call, -1, 0);
     int p = rk == NK_ConstantPathNode ? nt_ref(nt, r, "parent") : -1;
     if (p >= 0 && !nt_is_const_ref_kind(nt_kind(nt, p)))
-      cr_live_collect(lv, s, p, cls, persist);
+      cr_live_collect(lv, s, p, cls, persist, 0);
     skip = r;
   }
   else if (rk == NK_SelfNode && cls >= 0 && !nt_pass_flag(nt, r, NT_PF_SCLASS_VALUE)) {
@@ -970,7 +1150,7 @@ static int cr_live_call_event(CrLive *lv, int s, int id, const char *call, int c
    class whose body the code is in, where self is that class, or -1.
    `persist`: the code's value goes into a slot that outlives the method (a
    write of one, or an argument of a call on one: `@list << K.new`). */
-static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist) {
+static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist, int top_stmt) {
   Compiler *c = lv->c;
   const NodeTable *nt = c->nt;
   if (id < 0) return;
@@ -980,14 +1160,40 @@ static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist) {
     cr_live_add(lv, s, CR_VALUE, cr_live_read_name(c, id), NULL, -1, persist);
     int p = k == NK_ConstantPathNode ? nt_ref(nt, id, "parent") : -1;
     if (p >= 0 && !nt_is_const_ref_kind(nt_kind(nt, p)))
-      cr_live_collect(lv, s, p, cls, persist);
+      cr_live_collect(lv, s, p, cls, persist, 0);
     return;
   }
   /* a definition's body (a header's, a class builder's block) runs with
      self the class it defines; a module's has no class side to open */
   if (class_def_opens_frame(nt, id)) {
     int cp = class_def_is_class(nt, id) ? class_def_path(nt, id) : -1;
-    cr_live_collect(lv, s, class_def_body(nt, id), cp >= 0 ? const_node_class_index(c, cp) : -1, 0);
+    int kcls = cp >= 0 ? const_node_class_index(c, cp) : -1;
+    int body = class_def_body(nt, id);
+    if (top_stmt && k == NK_ClassNode && body >= 0 && kcls >= 0) {
+      int single = body, bn = 1;
+      const int *stmts = &single;
+      if (nt_kind(nt, body) == NK_StatementsNode) stmts = nt_arr(nt, body, "body", &bn);
+      for (int i = 0; i < bn; i++) {
+        int st = stmts[i];
+        if (cr_pure_self_const_write(lv, st, kcls)) {
+          if (lv->ndef_cw == lv->cdef_cw) {
+            lv->cdef_cw = lv->cdef_cw ? lv->cdef_cw * 2 : 16;
+            lv->def_cw_nodes = sp_xrealloc(lv->def_cw_nodes, sizeof(int) * (size_t)lv->cdef_cw);
+            lv->def_cw_cls = sp_xrealloc(lv->def_cw_cls, sizeof(int) * (size_t)lv->cdef_cw);
+          }
+          lv->def_cw_nodes[lv->ndef_cw] = st;
+          lv->def_cw_cls[lv->ndef_cw] = kcls;
+          lv->ndef_cw++;
+          nt_node_set_int((NodeTable *)c->nt, st, "cr_dead_cw_cls", kcls + 1);
+          { int val = nt_ref(nt, st, "value");
+            if (val >= 0) nt_node_set_int((NodeTable *)c->nt, val, "cr_dead_cw_cls", kcls + 1); }
+          continue;
+        }
+        cr_live_collect(lv, s, st, kcls, 0, 1);
+      }
+      return;
+    }
+    cr_live_collect(lv, s, body, kcls, 0, top_stmt && k == NK_ModuleNode);
     return;
   }
   int skip = -1;
@@ -1008,10 +1214,11 @@ static void cr_live_collect(CrLive *lv, int s, int id, int cls, int persist) {
      receiver's as it was */
   int recv = k == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
   int arg_persist = persist || (recv >= 0 && cr_live_slot_read(lv, recv));
+  int child_top = top_stmt && (k == NK_ProgramNode || k == NK_StatementsNode);
   int nr = nt_num_refs(nt, id);
-  for (int i = 0; i < nr; i++) { int ch = nt_ref_at(nt, id, i); if (ch != skip) cr_live_collect(lv, s, ch, cls, ch == recv ? persist : arg_persist); }
+  for (int i = 0; i < nr; i++) { int ch = nt_ref_at(nt, id, i); if (ch != skip) cr_live_collect(lv, s, ch, cls, ch == recv ? persist : arg_persist, child_top); }
   int na = nt_num_arrs(nt, id);
-  for (int i = 0; i < na; i++) { int nn = 0; const int *ids = nt_arr_at(nt, id, i, &nn); for (int j = 0; j < nn; j++) cr_live_collect(lv, s, ids[j], cls, arg_persist); }
+  for (int i = 0; i < na; i++) { int nn = 0; const int *ids = nt_arr_at(nt, id, i, &nn); for (int j = 0; j < nn; j++) cr_live_collect(lv, s, ids[j], cls, arg_persist, child_top); }
 }
 
 /* Does the code at `id`, run with self a class, build an instance of it or
@@ -1269,6 +1476,8 @@ static void cr_live_typed(CrLive *lv, int id) {
   Compiler *c = lv->c;
   const NodeTable *nt = c->nt;
   if (id < 0 || lv->all || nt_kind(nt, id) == NK_DefNode) return;
+  { int dcls = (int)nt_int(nt, id, "cr_dead_cw_cls", 0) - 1;
+    if (dcls >= 0 && dcls < c->nclasses && lv->held_i[dcls]) return; }
   TyKind t = comp_ntype(c, id);
   int k = ty_is_object(t) ? ty_object_class(t) : ty_is_obj_array(t) ? ty_obj_array_class(t) : -1;
   if (k >= 0 && k < c->nclasses && lv->held_i[k]) cr_live_instance(lv, k);
@@ -1387,6 +1596,33 @@ static void cr_live_begin(CrLive *lv, Compiler *c, int *queue, int *qtail) {
     if (!nm || c->scopes[s].def_node < 0 || nt_int(c->nt, c->scopes[s].def_node, "node_bi", 0)) continue;
     if (sp_streq(nm, "included") || sp_streq(nm, "extended") || sp_streq(nm, "prepended") ||
         sp_streq(nm, "const_missing")) all = 1;
+    if (is_const_added_name(nm)) lv->no_def_cw = 1;
+  }
+  if (all || c->writes_hook_name || c->names_by_value) lv->no_def_cw = 1;
+  if (!lv->no_def_cw) {
+    NT_FOREACH_KIND(c->nt, NK_UndefNode, uid) { (void)uid; lv->no_def_cw = 1; break; }
+  }
+  if (!lv->no_def_cw) {
+    NT_FOREACH_KIND(c->nt, NK_CallNode, cid) {
+      const char *mn = nt_str(c->nt, cid, "name");
+      if (!mn) continue;
+      if (is_const_set_name(mn) || is_remove_const_name(mn) || is_const_visibility_name(mn) ||
+          is_const_query_name(mn) || is_undef_method_name(mn) || is_remove_method_name(mn)) {
+        lv->no_def_cw = 1; break;
+      }
+      if (is_define_method_name(mn)) {
+        int args = nt_ref(c->nt, cid, "arguments"), an = 0;
+        const int *av = args >= 0 ? nt_arr(c->nt, args, "arguments", &an) : NULL;
+        const char *dn = (an >= 1 && av && nt_is_str_or_sym_kind(nt_kind(c->nt, av[0])))
+                         ? nt_str(c->nt, av[0], "value") : NULL;
+        if (!dn || is_initialize_name(dn)) { lv->no_def_cw = 1; break; }
+      }
+    }
+  }
+  if (!lv->no_def_cw) {
+    for (int s = 0; s < c->nscopes; s++)
+      if (prog_is_top_scope(c, &c->scopes[s]) && c->scopes[s].body >= 0)
+        cr_top_const_scan(lv, c->scopes[s].body);
   }
   for (int k = 0; k < c->nclasses; k++) {
     /* an ungated class reaches each method by name, as before */
@@ -1459,9 +1695,18 @@ static void cr_live_end(CrLive *lv) {
       comp_touch_class(c->classes[k].idx);
     }
   }
+  for (int i = 0; i < lv->ndef_cw; i++) {
+    int cw = lv->def_cw_nodes[i], k = lv->def_cw_cls[i];
+    int dead = !lv->all && lv->held_i[k];
+    int val = nt_ref(c->nt, cw, "value");
+    nt_node_set_int((NodeTable *)c->nt, cw, "cr_dead_cw_cls", dead ? k + 1 : 0);
+    if (val >= 0) nt_node_set_int((NodeTable *)c->nt, val, "cr_dead_cw_cls", dead ? k + 1 : 0);
+  }
   for (int s = 0; s < c->nscopes; s++) free(lv->reads[s]);
   free(lv->reads); free(lv->nreads); free(lv->creads); free(lv->rh_s); free(lv->rh_i);
   free(lv->held_c); free(lv->held_i); free(lv->builds);
+  free(lv->def_cw_nodes); free(lv->def_cw_cls);
+  anh_free(&lv->top_const_reads); anh_free(&lv->top_const_seen); anh_free(&lv->top_const_multi);
   free(lv->pend_c); free(lv->pend_i); free(lv->pend_next); free(lv->pend_mark);
   free(lv->open_next); free(lv->cls_first); free(lv->cls_next); free(lv->weak_done);
   free(lv->seg_first); free(lv->seg_next); anh_free(&lv->seg);
@@ -1662,7 +1907,7 @@ void compute_reachable(Compiler *c, int typed) {
     if (c->scopes[s].body >= 0)
       cr_collect_calls(c, c->nt, c->scopes[s].body, &scope_calls[s], &sc_n[s], &sc_cap[s], instance_self);
     if (c->scopes[s].body >= 0)
-      cr_live_collect(&lv, s, c->scopes[s].body, -1, 0);
+      cr_live_collect(&lv, s, c->scopes[s].body, -1, 0, prog_is_top_scope(c, sc));
     /* Also scan parameter defaults (e.g. def foo(opt = bar)) -- these emit calls
        within the method scope but live in the DefNode parameters subtree. */
     if (c->scopes[s].def_node >= 0) {
@@ -1670,8 +1915,26 @@ void compute_reachable(Compiler *c, int typed) {
       if (pn >= 0)
         cr_collect_calls(c, c->nt, pn, &scope_calls[s], &sc_n[s], &sc_cap[s], instance_self);
       if (pn >= 0)
-        cr_live_collect(&lv, s, pn, -1, 0);
+        cr_live_collect(&lv, s, pn, -1, 0, 0);
     }
+  }
+  if (lv.ndef_cw > 0) {
+    ANameHash dcw; memset(&dcw, 0, sizeof dcw);
+    int *dcw_cls = sp_xmalloc(sizeof(int) * (size_t)lv.ndef_cw);
+    for (int i = 0; i < lv.ndef_cw; i++) {
+      const char *cn = nt_str(c->nt, lv.def_cw_nodes[i], "name");
+      if (cn && !anh_has(&dcw, cn)) { anh_add(&dcw, cn); dcw_cls[dcw.n - 1] = lv.def_cw_cls[i]; }
+    }
+    NT_FOREACH_KIND(c->nt, NK_ConstantReadNode, rid) {
+      const char *nm = nt_str(c->nt, rid, "name");
+      int di = nm ? anh_find(&dcw, nm) : -1;
+      if (di < 0) continue;
+      int dcls = dcw_cls[di];
+      Scope *rsc = comp_scope_of(c, rid);
+      if (rsc && !prog_is_top_scope(c, rsc) && (rsc->class_id != dcls || rsc->is_cmethod))
+        cr_live_add(&lv, (int)(rsc - c->scopes), CR_VALUE, c->classes[dcls].name, NULL, -1, 0);
+    }
+    anh_free(&dcw); free(dcw_cls);
   }
   free(ext_copied);
   ic_scope(c, 0);
@@ -2192,6 +2455,8 @@ void compute_instantiated(Compiler *c, int early) {
       continue;
     }
     if (nt_kind(nt, id) != NK_CallNode) continue;
+    { int dcls = (int)nt_int(nt, id, "cr_dead_cw_cls", 0) - 1;
+      if (dcls >= 0 && dcls < c->nclasses && c->classes[dcls].no_instance) continue; }
     const char *name = nt_str(nt, id, "name");
     if (!name) continue;
     int recv = nt_ref(nt, id, "receiver");
