@@ -16199,7 +16199,7 @@ static int tp_enclosing_stmt(Compiler *c, int id, int *out_st, int *out_idx) {
 static void fwd_wrap_call(Compiler *c, int id, int *stm, int n);
 static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix, int *ex, TyKind ty, int order,
                                int ahead_all, int **ahead, int *nahead);
-static int fwd_arg_acts(Compiler *c, int a);
+static int fwd_call_arg_acts(Compiler *c, const int *av, int ac, int k);
 /* Whether call r, a block argument's call's receiver, may make the Enumerator the call iterates, whose yield shape
    it gives (`a.each_with_index.map(&f)`): a `to_a` the call is routed through (enum_hop, enum_recv), a blockless
    call typed an Enumerator, or one the builtin answers with an Enumerator (a pair source, map or a selecting call:
@@ -16225,7 +16225,7 @@ static int fwd_iter_hop(Compiler *c, int r) {
   int ac = 0;
   const int *av = nt_safe_nav(nt, r) ? call_args(nt, r, &ac) : NULL;
   for (int k = 0; k < ac; k++)
-    if (fwd_arg_acts(c, av[k])) return 0;
+    if (fwd_call_arg_acts(c, av, ac, k)) return 0;
   return 1;
 }
 /* The calls a block argument's call `id` runs as one, outermost first: id, then each call it iterates through
@@ -16252,7 +16252,7 @@ static int fwd_operands_act(Compiler *c, int id) {
   for (int q = 0; q < n && !acts; q++) {
     int ac = 0;
     const int *av = call_args(c->nt, calls[q], &ac);
-    for (int k = 0; k < ac && !acts; k++) acts = fwd_arg_acts(c, av[k]);
+    for (int k = 0; k < ac && !acts; k++) acts = fwd_call_arg_acts(c, av, ac, k);
   }
   free(calls);
   return acts;
@@ -17048,6 +17048,24 @@ static int fwd_arg_acts(Compiler *c, int a) {
   if (k == NK_SplatNode) return bo_may_act(c, nt_ref(nt, a, "expression"));
   return k == NK_KeywordHashNode ? fwd_kw_last_acting(c, a) >= 0 : bo_may_act(c, a);
 }
+/* Is argument k of a call's arguments av a splat CRuby expands where it is
+   evaluated: one another positional argument follows, or one joined to an
+   earlier splat? A last, lone one passes its Array, which the call reads. */
+static int fwd_splat_expands(const NodeTable *nt, const int *av, int ac, int k) {
+  if (nt_kind(nt, av[k]) != NK_SplatNode) return 0;
+  if (k + 1 < ac && nt_kind(nt, av[k + 1]) != NK_KeywordHashNode) return 1;
+  for (int j = 0; j < k; j++)
+    if (nt_kind(nt, av[j]) == NK_SplatNode) return 1;
+  return 0;
+}
+/* Does evaluating argument k of a call's arguments av act (fwd_arg_acts), or,
+   a splat expanded there (fwd_splat_expands), run its operand's to_a: an
+   object of the program's class, whose to_a or method_missing the expansion
+   calls (desugar_splat_to_a)? */
+static int fwd_call_arg_acts(Compiler *c, const int *av, int ac, int k) {
+  return fwd_arg_acts(c, av[k]) ||
+         (fwd_splat_expands(c->nt, av, ac, k) && ty_is_object(infer_type(c, nt_ref(c->nt, av[k], "expression"))));
+}
 /* Does part x of an argument go into a temp: when it acts, or when what it
    reads may change before the call reads it (`read`)? Read ahead of a later
    part that acts (2), anything but a literal, self or a constant: that part
@@ -17065,9 +17083,11 @@ static int fwd_part_hoists(Compiler *c, int x, int read) {
    splat's hash (`**tmp`), in order; the argument now. A part ahead of the
    first `early` elements (all of a plain or splat argument for early > 0)
    is read ahead of a later part that acts, the others as `late` says
-   (fwd_part_hoists). A splat another positional argument
-   follows (`expands`) is expanded where it is read, `tmp = [*e]`, as CRuby
-   expands it there (a last one passes its Array, which the call reads).
+   (fwd_part_hoists). A splat another positional argument follows, or one
+   that an earlier splat is joined to (`expands`), is expanded in its turn,
+   `tmp = [*e]`, as CRuby expands it there, whatever reads it: the
+   conversion may change its Array through another name. A last, lone one
+   passes its Array, which the call reads.
    stm has room for the writes (fwd_arg_slots). */
 static int fwd_arg_slots(const NodeTable *nt, int a) {
   int en = 0;
@@ -17079,7 +17099,7 @@ static int fwd_arg_hoist(Compiler *c, int id, int k, int a, int early, int late,
   NodeKind ak = nt_kind(nt, a);
   if (ak == NK_SplatNode) {
     int ex = nt_ref(nt, a, "expression");
-    if (!fwd_part_hoists(c, ex, early > 0 ? 2 : late)) return a;
+    if (!expands && !fwd_part_hoists(c, ex, early > 0 ? 2 : late)) return a;
     if (expands) {
       int sp = nt_new_node(nt, "SplatNode");
       nt_node_set_ref(nt, sp, "expression", ex);
@@ -17149,8 +17169,14 @@ static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix,
      writes the local itself: `a.each_with_object(a = [2], ...)`) */
   int arg_acts = 0, recv_written = 0;
   const char *rn = nt_kind(nt, recv) == NK_LocalVariableReadNode ? nt_str(nt, recv, "name") : NULL;
+  /* (each argument within its own call's: fwd_call_arg_acts, fwd_splat_expands) */
+  int *acts = ac ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL, *expands = ac ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
   for (int k = 0; k < ac; k++) {
-    arg_acts |= fwd_arg_acts(c, av[k]);
+    int qn = 0;
+    const int *qv = call_args(nt, acall[k], &qn);
+    acts[k] = fwd_call_arg_acts(c, qv, qn, aidx[k]);
+    expands[k] = fwd_splat_expands(nt, qv, qn, aidx[k]);
+    arg_acts |= acts[k];
     recv_written |= rn && fwd_subtree_writes(nt, av[k], rn, 0, 0);
   }
   int last = recv, late = arg_acts || bo_may_act(c, recv);
@@ -17164,11 +17190,10 @@ static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix,
      acts (late, fwd_part_hoists) */
   int lk = -1, le = -1;
   for (int k = 0; k < ac; k++)
-    if (fwd_arg_acts(c, av[k])) { lk = k; le = nt_kind(nt, av[k]) == NK_KeywordHashNode ? fwd_kw_last_acting(c, av[k]) : 0; }
-  for (int k = 0; k < ac; k++) {
-    int expands = k + 1 < ac && acall[k + 1] == acall[k] && nt_kind(nt, av[k + 1]) != NK_KeywordHashNode;
-    nav[k] = fwd_arg_hoist(c, acall[k], aidx[k] + 1, av[k], k < lk ? INT_MAX : k == lk ? le : 0, late, expands, stm, &ns);
-  }
+    if (acts[k]) { lk = k; le = nt_kind(nt, av[k]) == NK_KeywordHashNode ? fwd_kw_last_acting(c, av[k]) : 0; }
+  for (int k = 0; k < ac; k++)
+    nav[k] = fwd_arg_hoist(c, acall[k], aidx[k] + 1, av[k], k < lk ? INT_MAX : k == lk ? le : 0, late, expands[k], stm, &ns);
+  free(acts); free(expands);
   for (int k = 0; k < ac; k++)
     if (aidx[k] == 0) {   /* (a call's arguments sit together) */
       int qn = 0, qa = nt_ref(nt, acall[k], "arguments");
@@ -17255,7 +17280,7 @@ static int fwd_order_ignored_block_arg(Compiler *c, int id, int blk, int ex) {
   if (!cplan_builtin_call(c, id) && cplan_const_user(c, id, recv, 1).mi >= 0) return 0;
   int ac = 0, acts = 0;
   const int *av = call_args(nt, id, &ac);
-  for (int k = 0; k < ac; k++) acts |= fwd_arg_acts(c, av[k]);
+  for (int k = 0; k < ac; k++) acts |= fwd_call_arg_acts(c, av, ac, k);
   if (!acts || (fwd_stable_operand(c, ex) && cplan_block_arg_builtin_binds(c, id))) return 0;
   nt_node_set_int(nt, blk, "fwd_ign_ordered", 1);
   int *ahead = NULL, nahead = 0, base = nt->count, encl = c->nscope[id];
