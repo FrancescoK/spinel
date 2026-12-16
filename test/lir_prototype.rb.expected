@@ -140,3 +140,28 @@ undefined method 'append' for nil
 [:hello, nil]
 [:seed, nil]
 hash_at_nme=true
+v5_exc_all_lir=true
+v5_exc_gc2_match=true
+[:v5_div, 5, -1]
+[:v5_keep, "ok", "kept_abc!"]
+[:v5_defret, "ret_hi_early", "fallthrough", ["ens:hi", "ens:"]]
+[:v5_reraise, "divided by 0", ["ran_ensure"]]
+[:v5_loop, 20100]
+[:v5_non_std, 1, "boom"]
+[:v5_cause, ["inner", "outer"]]
+[:v5_uncond, 42, ["uncond"]]
+v52_all_lir=true
+v52_blank_declined=true
+v52_gc2_match=true
+[:v52_params, 14, 26, 4, 12]
+[:v52_self, 12, -9, 6, "hi!", nil]
+[:v52_vobj, 7, 21]
+[:v52_arrs, [3, 99, 3], 7, [], ["a", "b"], 0, 7]
+[:v52_poly_empty, ["hi"], 1, {1 => :ok}, 1]
+[:v52_iopw_a, 25, [10, 25, 30], [:idx, :rhs]]
+[:v52_iopw_h, 15, {1 => 15}]
+[:v52_iopw_hd, :nme, 14, {1 => 10, 3 => 14}]
+[:v52_iopw_s, "hi!", {"a" => "hi!"}]
+[:v52_blank, :nme, false, :nme]
+v52_nil_ov_lir=true
+[:v52_nil_ov, false, false, false, false]

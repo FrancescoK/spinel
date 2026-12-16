@@ -251,6 +251,12 @@ static void emit_lir_edge_args(LirEmitCtx *ec, const LirEdge *e, const char *ind
   free(src);
 }
 
+static const char *lir_arr_cname(TyKind at) {
+  if (at == TY_POLY_ARRAY) return "Poly";
+  if (ty_is_ptr_array(at)) return "Ptr";
+  return array_kind(at);
+}
+
 static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
                              const char *rd, const char *ra, const char *rb, Buf *b) {
   const LirFunc *fn = ec->fn;
@@ -273,7 +279,7 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
     case BP_ARR_FIRST:
     case BP_ARR_LAST: {
       TyKind at = av->repr.as_ty;
-      const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
+      const char *k = lir_arr_cname(at);
       const char *ix = (row->prim == BP_ARR_FIRST) ? "0LL" : "-1LL";
       if (at == TY_STR_ARRAY) buf_printf(b, "%s = sp_StrArray_get_e(%s, %s);\n", rd, ra, ix);
       else if (in->u.bop.opt) buf_printf(b, "%s = sp_%sArray_oget(%s, %s);\n", rd, k, ra, ix);
@@ -361,8 +367,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     case LIR_LOAD_SLOT: {
       const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
       if (sl->kind == HK_IVAR && sl->is_opt && sl->ivar_nilbit_idx >= 0) {
-        buf_printf(b, "%s = (self->iv__nilb[%d] ? %s : %s(%s));\n",
-                   rd, sl->ivar_nilbit_idx, oint_nil(sl->ty), oint_of(sl->ty), sl->c_name);
+        const char *sd = fn->abi.self_deref ? fn->abi.self_deref : "->";
+        buf_printf(b, "%s = (self%siv__nilb[%d] ? %s : %s(%s));\n",
+                   rd, sd, sl->ivar_nilbit_idx, oint_nil(sl->ty), oint_of(sl->ty), sl->c_name);
       }
       else {
         buf_printf(b, "%s = %s;\n", rd, sl->c_name);
@@ -372,11 +379,12 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     case LIR_STORE_SLOT: {
       const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
       if (sl->kind == HK_IVAR) {
+        const char *sd = fn->abi.self_deref ? fn->abi.self_deref : "->";
         if (sl->frozen_guard) buf_puts(b, sl->frozen_guard);
         if (sl->is_opt) {
           if (sl->ivar_nilbit_idx >= 0)
-            buf_printf(b, "self->iv__nilb[%d] = %s.nil; %s = %s.v;\n",
-                       sl->ivar_nilbit_idx, ra, sl->c_name, ra);
+            buf_printf(b, "self%siv__nilb[%d] = %s.nil; %s = %s.v;\n",
+                       sd, sl->ivar_nilbit_idx, ra, sl->c_name, ra);
           else
             buf_printf(b, "(void)0; %s = %s.v;\n", sl->c_name, ra);
         }
@@ -464,7 +472,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       break;
     case LIR_ARRAY_ALLOC: {
       TyKind at = in->u.alloc.ty;
-      const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
+      const char *k = lir_arr_cname(at);
       if (in->u.alloc.cap > 0 && at != TY_STR_ARRAY)
         buf_printf(b, "%s = sp_%sArray_new_cap(%d);\n", rd, k, in->u.alloc.cap);
       else
@@ -473,7 +481,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     }
     case LIR_ARRAY_GET: {
       TyKind at = av->repr.as_ty;
-      const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
+      const char *k = lir_arr_cname(at);
       const char *nm = in->u.get.nil_msg ? in->u.get.nil_msg : "[]";
       if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
       if (at == TY_STR_ARRAY) buf_printf(b, "%s = sp_StrArray_get_e(%s, %s);\n", rd, ra, rb);
@@ -485,11 +493,15 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     }
     case LIR_ARRAY_SET: {
       TyKind at = av->repr.as_ty;
-      const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
+      const char *k = lir_arr_cname(at);
       int is_opt = (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) && fn->vals[in->c_op].repr.kind == RK_OPT;
       if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"[]=\");\n  ", ra);
-      emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
-      buf_printf(b, "(%s, %s, %s);\n", ra, rb, rc);
+      if (ty_is_ptr_array(at))
+        buf_printf(b, "sp_PtrArray_set_grow(%s, %s, %s);\n", ra, rb, rc);
+      else {
+        emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
+        buf_printf(b, "(%s, %s, %s);\n", ra, rb, rc);
+      }
       break;
     }
     case LIR_ARRAY_PUSH:

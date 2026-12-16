@@ -874,4 +874,164 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v5gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v5bin], &:read)
   puts "v5_exc_gc2_match=#{v5out == v5gc2}"
   puts v5out
+
+  v52_fixture = <<~'RUBY'
+    # 1. Optional, keyword, and rest parameters lower directly to LIR
+    def v52_opt(a, b = 10, c: 3)
+      a + b + c
+    end
+    def v52_rest(a, *rs)
+      a + rs.length
+    end
+    def v52_kw(a, k: 0, **kw)
+      a + k
+    end
+
+    # 2. Reopened scalar/String/NilClass self + implicit bare self calls
+    class Integer
+      def v52_dbl = self + self
+      def v52_nabs = -abs
+    end
+    class String
+      def v52_len2 = length * 2
+      def v52_bang = self + "!"
+    end
+    class NilClass
+      def v52_self = self
+    end
+
+    # 3. Value-type (SA_SELF_VOBJ) ivar reads + class method
+    class V52Pt
+      def initialize(x, y)
+        @x = x
+        @y = y
+      end
+      def v52_sum = @x + @y
+      def self.v52_cm(n) = n * 3
+    end
+
+    # 4. Pointer arrays (TY_OBJ_ARRAY, TY_INT_ARRAY_ARRAY) & empty []/{} hints
+    class V52Box
+      def initialize(v)
+        @v = v
+      end
+      def v52_val = @v
+    end
+    def v52_obj_arr(n)
+      arr = []
+      i = 0
+      while i < n
+        arr << V52Box.new(i + 1)
+        i += 1
+      end
+      arr[0] = V52Box.new(99)
+      [arr.length, arr.first.v52_val, arr.last.v52_val]
+    end
+    def v52_nested_ia
+      m = [[1, 2], [3, 4]]
+      m.push([5, 6])
+      m[0][1] + m[2][0]
+    end
+    def v52_empty_ret(flag)
+      return [] if flag
+      ["a", "b"]
+    end
+    def v52_empty_hash(flag)
+      h = {}
+      h["x"] = 7 unless flag
+      h["x"] || 0
+    end
+    def v52_poly_empty_arr(c)
+      return [] if c
+      1
+    end
+    def v52_poly_empty_hash(c)
+      c ? {} : 1
+    end
+
+    # 5. IndexOperatorWriteNode (a[i] += v, h[k] += v, eval order, missing nil)
+    def v52_iopw_arr(a, log)
+      a[(log << :idx; 1)] += (log << :rhs; 5)
+    end
+    def v52_iopw_hash(h, k, d)
+      h[k] += d
+    end
+    def v52_iopw_hash_def(h, k, d)
+      h[k] += d
+    end
+    def v52_iopw_str(h, k)
+      h[k] += "!"
+    end
+
+    # 6. BasicObject blank-slate nil? must NOT falsely answer false (direct or boxed)
+    class V52Blank < BasicObject
+      def v52_check_nil
+        nil?
+      end
+    end
+    def v52_blank_boxed(x)
+      x.nil?
+    end
+
+    p [:v52_params, v52_opt(1), v52_opt(1, 20, c: 5), v52_rest(1, 2, 3, 4), v52_kw(5, k: 7)]
+    p [:v52_self, 6.v52_dbl, (-9).v52_nabs, "abc".v52_len2, "hi".v52_bang, nil.v52_self]
+    p [:v52_vobj, V52Pt.new(3, 4).v52_sum, V52Pt.v52_cm(7)]
+    p [:v52_arrs, v52_obj_arr(3), v52_nested_ia, v52_empty_ret(true), v52_empty_ret(false), v52_empty_hash(true), v52_empty_hash(false)]
+    pa = v52_poly_empty_arr(true); pa << "hi"
+    ph = v52_poly_empty_hash(true); ph[1] = :ok
+    p [:v52_poly_empty, pa, v52_poly_empty_arr(false), ph, v52_poly_empty_hash(false)]
+    log = []
+    aa = [10, 20, 30]
+    p [:v52_iopw_a, v52_iopw_arr(aa, log), aa, log]
+    hh = { 1 => 10 }
+    p [:v52_iopw_h, v52_iopw_hash(hh, 1, 5), hh]
+    hmiss = nil
+    begin; v52_iopw_hash(hh, 2, 1); rescue NoMethodError; hmiss = :nme; end
+    hd = Hash.new(10)
+    hd[1] = 10
+    p [:v52_iopw_hd, hmiss, v52_iopw_hash_def(hd, 3, 4), hd]
+    hs = { "a" => "hi" }
+    p [:v52_iopw_s, v52_iopw_str(hs, "a"), hs]
+    bmiss = nil
+    begin; V52Blank.new.v52_check_nil; rescue NoMethodError; bmiss = :nme; end
+    bbmiss = nil
+    begin; v52_blank_boxed(V52Blank.new); rescue NoMethodError; bbmiss = :nme; end
+    p [:v52_blank, bmiss, v52_blank_boxed(1), bbmiss]
+  RUBY
+  v52src = File.join(dir, "v52_slice.rb")
+  v52bin = File.join(dir, "v52_slice")
+  File.write(v52src, v52_fixture)
+  v52trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v52src, "-o", v52bin, err: [:child, :out]], &:read)
+  v52_all_lir = %w[v52_opt v52_rest v52_kw __int_v52_dbl__0 __int_v52_nabs__0 v52_len2 v52_bang v52_self
+                   v52_sum v52_cm v52_obj_arr v52_nested_ia v52_empty_ret v52_empty_hash
+                   v52_poly_empty_arr v52_poly_empty_hash
+                   v52_iopw_arr v52_iopw_hash v52_iopw_hash_def v52_iopw_str].all? do |m|
+    v52trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  v52_blank_declined = %w[v52_check_nil v52_blank_boxed].all? do |m|
+    v52trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") && l.include?("reason=blank-slate") }
+  end
+  puts "v52_all_lir=#{v52_all_lir}"
+  puts "v52_blank_declined=#{v52_blank_declined}"
+  v52out = IO.popen([v52bin], &:read)
+  v52gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v52bin], &:read)
+  puts "v52_gc2_match=#{v52out == v52gc2}"
+  puts v52out
+
+  v52_nil_fixture = <<~'RUBY'
+    class NilClass
+      def nil? = false
+    end
+    class Object
+      def v52_my_nil? = nil?
+    end
+    def v52_poly_nil?(x) = x.nil?
+    p [:v52_nil_ov, nil.v52_my_nil?, 1.v52_my_nil?, v52_poly_nil?(nil), v52_poly_nil?(1)]
+  RUBY
+  v52nsrc = File.join(dir, "v52_nil.rb")
+  v52nbin = File.join(dir, "v52_nil")
+  File.write(v52nsrc, v52_nil_fixture)
+  v52ntrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v52nsrc, "-o", v52nbin, err: [:child, :out]], &:read)
+  puts "v52_nil_ov_lir=#{v52ntrace.lines.any? { |l| l.include?('method v52_poly_nil? ') && l.include?('backend=lir') }}"
+  puts IO.popen([v52nbin], &:read)
 end

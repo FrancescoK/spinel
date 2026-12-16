@@ -174,6 +174,8 @@ static inline ArrayPushPlan repr_array_push(TyKind array, Repr value) {
   TyKind t = value.as_ty, elem = ty_array_elem(array);
   ArrayPushInput how;
   if (array == TY_POLY_ARRAY) how = AP_BOX;
+  else if (ty_is_ptr_array(array))
+    how = (value.kind == RK_PTR && (t == elem || ty_is_nil_or_void(t))) ? AP_HOLD : AP_CHECK;
   else if (value.kind == RK_BOXED || ty_is_array(t) || ty_is_obj_array(t) ||
            ty_is_hash(t) || ty_is_object(t)) how = AP_CHECK;
   else if (value.untyped || t == TY_UNKNOWN) how = AP_UNRESOLVED;

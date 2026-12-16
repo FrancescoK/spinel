@@ -667,7 +667,8 @@ static const char *lir_verify_edge(const LirFunc *fn, int src_bb, const LirEdge 
 }
 
 static int lir_is_supported_array_ty(TyKind t) {
-  return t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY || t == TY_STR_ARRAY || t == TY_POLY_ARRAY;
+  return t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY || t == TY_STR_ARRAY || t == TY_POLY_ARRAY ||
+         ty_is_ptr_array(t);
 }
 
 static int lir_is_supported_hash_ty(TyKind t) {
@@ -679,6 +680,9 @@ static TyKind lir_array_elem_ty(TyKind at) {
   if (at == TY_INT_ARRAY) return TY_INT;
   if (at == TY_FLOAT_ARRAY) return TY_FLOAT;
   if (at == TY_STR_ARRAY) return TY_STRING;
+  if (at == TY_INT_ARRAY_ARRAY) return TY_INT_ARRAY;
+  if (at == TY_FLOAT_ARRAY_ARRAY) return TY_FLOAT_ARRAY;
+  if (ty_is_obj_array(at)) return ty_object(ty_obj_array_class(at));
   return TY_POLY;
 }
 
@@ -689,6 +693,8 @@ static int lir_elem_repr_ok(Repr r, TyKind et, int allow_opt) {
     return r.kind == RK_SCALAR && r.as_ty == et;
   }
   if (et == TY_STRING) return r.kind == RK_PTR && r.as_ty == TY_STRING && r.handle;
+  if (et == TY_INT_ARRAY || et == TY_FLOAT_ARRAY || ty_is_object(et))
+    return r.kind == RK_PTR && r.as_ty == et;
   return r.as_ty == et;
 }
 
@@ -708,7 +714,7 @@ static int lir_zero_template_dst_ok(Repr dv_r, TyKind res_ty) {
   return dv_r.as_ty == res_ty && dv_r.kind != RK_OPT;
 }
 
-static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r) {
+static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, int is_write) {
   if (slot_id < 0 || slot_id >= fn->nslots) return "slot descriptor out of range";
   const LirSlotDesc *sl = &fn->slots[slot_id];
   if (sl->idx < 0) return "negative slot index";
@@ -718,6 +724,13 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r) {
       break;
     case HK_IVAR:
       if (sl->cid < 0) return "ivar slot missing class id";
+      if (!fn->abi.takes_self) return "ivar slot requires takes_self";
+      if (is_write) {
+        if (fn->abi.self_kind != SA_SELF_PTR) return "ivar store requires SA_SELF_PTR";
+      }
+      else if (fn->abi.self_kind != SA_SELF_PTR && fn->abi.self_kind != SA_SELF_VOBJ) {
+        return "ivar load requires SA_SELF_PTR or SA_SELF_VOBJ";
+      }
       break;
     case HK_GVAR:
       break;
@@ -784,19 +797,44 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
           dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_SYMBOL)
         return "bad const_sym";
       return NULL;
-    case LIR_LOAD_SELF:
-      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
-          dv->repr.kind != RK_PTR || !ty_is_object(dv->repr.as_ty))
+    case LIR_LOAD_SELF: {
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 || !fn->abi.takes_self)
         return "bad load_self";
+      switch (fn->abi.self_kind) {
+        case SA_SELF_PTR:
+          if (dv->repr.kind != RK_PTR || !ty_is_object(dv->repr.as_ty)) return "bad load_self";
+          break;
+        case SA_SELF_STRBUF:
+          if (dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING || !dv->repr.handle) return "bad load_self";
+          break;
+        case SA_SELF_INT:
+          if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT) return "bad load_self";
+          break;
+        case SA_SELF_FLOAT:
+          if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT) return "bad load_self";
+          break;
+        case SA_SELF_SYM:
+          if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_SYMBOL) return "bad load_self";
+          break;
+        case SA_SELF_BOOL:
+          if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL) return "bad load_self";
+          break;
+        case SA_SELF_BOXED:
+          if (dv->repr.kind != RK_BOXED || dv->repr.as_ty != TY_POLY) return "bad load_self";
+          break;
+        default:
+          return "bad load_self";
+      }
       return NULL;
+    }
     case LIR_LOAD_SLOT:
       if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
         return "load_slot arity error";
-      return lir_verify_slot(fn, in->u.slot_id, dv->repr);
+      return lir_verify_slot(fn, in->u.slot_id, dv->repr, 0);
     case LIR_STORE_SLOT:
       if (in->dst >= 0 || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
         return "store_slot arity error";
-      return lir_verify_slot(fn, in->u.slot_id, av->repr);
+      return lir_verify_slot(fn, in->u.slot_id, av->repr, 1);
     case LIR_BINOP: {
       if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "binop arity error";
       int is_eq = (in->u.binop == LBIN_EQ || in->u.binop == LBIN_NE);
@@ -928,6 +966,8 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (!av->non_null && (!in->u.nil_msg || !in->u.nil_msg[0]))
         return "array_push nullable receiver missing selector";
       ArrayPushPlan p = repr_array_push(av->repr.as_ty, bv->repr);
+      if (ty_is_ptr_array(av->repr.as_ty) && p.input != AP_HOLD)
+        return "array_push ptr_array requires AP_HOLD";
       switch (p.input) {
         case AP_BOX:
         case AP_CHECK:
@@ -1402,7 +1442,8 @@ static void lir_mark_readonly_aliases(LirFunc *fn) {
       if (in->dst < 0) continue;
       LirVal *dv = &fn->vals[in->dst];
       if (in->op == LIR_LOAD_SELF) {
-        dv->alias_kind = LIR_ALIAS_SELF;
+        if (fn->abi.self_kind != SA_SELF_BOXED)
+          dv->alias_kind = LIR_ALIAS_SELF;
       }
       else if (in->op == LIR_LOAD_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
         const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
@@ -2395,5 +2436,113 @@ int lir_verify_self_test(void) {
     lir_func_free(fn);
   }
 
+  /* #17: LIR_LOAD_SELF validates self_kind against destination Repr and abi.takes_self. */
+  {
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    Repr t_str = lir_test_repr(TY_STRING, RK_PTR, 1, 0);
+    ScopeAbi iabi;
+    memset(&iabi, 0, sizeof iabi);
+    iabi.ret = t_int;
+    iabi.takes_self = 1;
+    iabi.self_kind = SA_SELF_INT;
+    LirFunc *fn = lir_func_new(NULL, iabi, 0);
+    int b0 = lir_new_block(fn);
+    int v0 = lir_new_val(fn, t_int);
+    lir_emit(fn, b0, LIR_LOAD_SELF, v0, 0);
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = v0;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#17a valid SA_SELF_INT load_self)\n");
+      fails++;
+    }
+    fn->vals[v0].repr = t_str;
+    fn->vals[v0].gc_kind = LIR_GC_PTR;
+    fn->abi.ret = t_str;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#17b accepted SA_SELF_INT with String dst)\n");
+      fails++;
+    }
+    fn->vals[v0].repr = t_int;
+    fn->vals[v0].gc_kind = LIR_GC_NONE;
+    fn->abi.ret = t_int;
+    fn->abi.takes_self = 0;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#17c accepted load_self when takes_self=0)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #17d: HK_IVAR load allowed on SA_SELF_VOBJ, HK_IVAR store rejected on SA_SELF_VOBJ. */
+  {
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    ScopeAbi vabi;
+    memset(&vabi, 0, sizeof vabi);
+    vabi.ret = t_int;
+    vabi.takes_self = 1;
+    vabi.self_kind = SA_SELF_VOBJ;
+    vabi.self_deref = ".";
+    LirFunc *fn = lir_func_new(NULL, vabi, 0);
+    LirSlotDesc sd;
+    memset(&sd, 0, sizeof sd);
+    sd.kind = HK_IVAR; sd.cid = 1; sd.idx = 0; sd.ivar_nilbit_idx = -1;
+    sd.ty = TY_INT; sd.repr = t_int; sd.c_name = "self.iv_x";
+    int sid = lir_add_slot(fn, &sd);
+    int b0 = lir_new_block(fn);
+    int v0 = lir_new_val(fn, t_int);
+    LirInst *ld = lir_emit(fn, b0, LIR_LOAD_SLOT, v0, 0);
+    ld->u.slot_id = sid;
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = v0;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#17d valid SA_SELF_VOBJ ivar load)\n");
+      fails++;
+    }
+    LirInst *st = lir_emit(fn, b0, LIR_STORE_SLOT, -1, 0);
+    st->u.slot_id = sid; st->a = v0;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#17e accepted SA_SELF_VOBJ ivar store)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #18: PtrArray (TY_INT_ARRAY_ARRAY) alloc, push, get verification. */
+  {
+    Repr t_iaa = lir_test_repr(TY_INT_ARRAY_ARRAY, RK_PTR, 0, 0);
+    Repr t_ia  = lir_test_repr(TY_INT_ARRAY, RK_PTR, 0, 1);
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    Repr t_str = lir_test_repr(TY_STRING, RK_PTR, 1, 0);
+    ScopeAbi pabi;
+    memset(&pabi, 0, sizeof pabi);
+    pabi.ret = t_ia;
+    LirFunc *fn = lir_func_new(NULL, pabi, 0);
+    int b0 = lir_new_block(fn);
+    int a  = lir_new_val(fn, t_iaa); fn->vals[a].non_null = 1;
+    int el = lir_new_val(fn, t_ia);  fn->vals[el].non_null = 1;
+    int i0 = lir_new_val(fn, t_int);
+    int r  = lir_new_val(fn, t_ia);
+    LirInst *al = lir_emit(fn, b0, LIR_ARRAY_ALLOC, a, 0);
+    al->u.alloc.ty = TY_INT_ARRAY_ARRAY; al->u.alloc.cap = 1;
+    LirInst *ae = lir_emit(fn, b0, LIR_ARRAY_ALLOC, el, 0);
+    ae->u.alloc.ty = TY_INT_ARRAY; ae->u.alloc.cap = 0;
+    LirInst *ps = lir_emit(fn, b0, LIR_ARRAY_PUSH, -1, 0);
+    ps->a = a; ps->b = el;
+    LirInst *ci = lir_emit(fn, b0, LIR_CONST_INT, i0, 0); ci->u.i = 0;
+    LirInst *gt = lir_emit(fn, b0, LIR_ARRAY_GET, r, 0);
+    gt->a = a; gt->b = i0; gt->u.get.opt = 0;
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = r;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#18a valid PtrArray alloc/push/get)\n");
+      fails++;
+    }
+    int bad = lir_new_val(fn, t_str);
+    LirInst *cs = lir_emit(fn, b0, LIR_CONST_STR, bad, 0); cs->u.str.bytes = "x"; cs->u.str.len = 1; cs->u.str.frozen = 1;
+    ps->b = bad;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#18b accepted String pushed into IntArrayArray)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
   return fails;
 }
