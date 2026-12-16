@@ -31263,6 +31263,8 @@ char *codegen_program(const NodeTable *nt) {
     buf_puts(body, "int main(int argc,char**argv){\n"
                    "  _sp_main_argc = argc; _sp_main_argv = argv;\n"
                    "  sp_proctitle_init(argc, argv);\n");
+    if (g_check_lir_effects)
+      buf_puts(body, "  sp_lir_nogc_enable();\n");
     /* an unoptimised build's frames are several times an -O2 one's, so the
        same Ruby depth costs several times the bytes; SPINEL_MAIN_STACK in the
        environment still wins over this */

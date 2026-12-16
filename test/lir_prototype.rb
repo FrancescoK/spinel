@@ -760,4 +760,118 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v4gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v4bin], &:read)
   puts "v4_gc2_match=#{v4out == v4gc2}"
   puts v4out
+
+  # v5 vertical exceptions spike + --check-lir-effects runtime verification:
+  # bare StandardError rescue, unwind_bb GC root preservation across raising op,
+  # deferred `return` carried via SSA block parameters on ensure_bb, reraise
+  # through ensure, early return in rescue loop, and non-StandardError passthrough.
+  v5_exc_fixture = <<~'RUBY'
+    def v5_div(a, d)
+      begin
+        a / d
+      rescue
+        -1
+      end
+    end
+    def v5_keep_str(tag, d)
+      s = "kept_" + tag
+      begin
+        10 / d
+        "ok"
+      rescue
+        s + "!"
+      end
+    end
+    def v5_defret(tag, log)
+      s = "ret_" + tag
+      begin
+        return s + "_early" if tag.length > 0
+        "fallthrough"
+      ensure
+        log << ("ens:" + tag)
+        s = "clobbered"
+      end
+    end
+    def v5_reraise(d, log)
+      begin
+        10 / d
+      ensure
+        log << "ran_ensure"
+      end
+    end
+    def v5_early_one(x)
+      begin
+        return x + 1 if x >= 0
+        0
+      rescue
+        -1
+      end
+    end
+    def v5_early_loop(n)
+      i = 0; t = 0
+      while i < n; t += v5_early_one(i); i += 1; end
+      t
+    end
+    def v5_raise_non_std; raise Exception, "boom"; end
+    def v5_raise_exc_obj; raise Exception.new("inner"); end
+    def v5_non_std(flag)
+      begin
+        v5_raise_non_std() if flag
+        1
+      rescue
+        2
+      end
+    end
+    def v5_passthrough_cause
+      begin
+        v5_raise_exc_obj()
+        1
+      rescue
+        2
+      end
+    end
+    def v5_uncond_ret_ensure(log)
+      begin
+        return 42
+      ensure
+        log << "uncond"
+      end
+    end
+    p [:v5_div, v5_div(20, 4), v5_div(20, 0)]
+    p [:v5_keep, v5_keep_str("abc", 2), v5_keep_str("abc", 0)]
+    log = []
+    p [:v5_defret, v5_defret("hi", log), v5_defret("", log), log]
+    log2 = []; caught = nil
+    begin; v5_reraise(0, log2); rescue ZeroDivisionError => e; caught = e.message; end
+    p [:v5_reraise, caught, log2]
+    p [:v5_loop, v5_early_loop(200)]
+    ns = nil
+    begin; v5_non_std(true); rescue Exception => e; ns = e.message; end
+    p [:v5_non_std, v5_non_std(false), ns]
+    pc = nil
+    begin
+      begin
+        raise "outer"
+      rescue => _e1
+        v5_passthrough_cause()
+      end
+    rescue Exception => e2
+      pc = [e2.message, e2.cause && e2.cause.message]
+    end
+    p [:v5_cause, pc]
+    log3 = []
+    p [:v5_uncond, v5_uncond_ret_ensure(log3), log3]
+  RUBY
+  v5src = File.join(dir, "v5_exc.rb")
+  v5bin = File.join(dir, "v5_exc")
+  File.write(v5src, v5_exc_fixture)
+  v5trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v5src, "-o", v5bin, err: [:child, :out]], &:read)
+  v5_all_lir = %w[v5_div v5_keep_str v5_defret v5_reraise v5_early_one v5_early_loop v5_non_std v5_passthrough_cause v5_uncond_ret_ensure].all? do |m|
+    v5trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v5_exc_all_lir=#{v5_all_lir}"
+  v5out = IO.popen([v5bin], &:read)
+  v5gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v5bin], &:read)
+  puts "v5_exc_gc2_match=#{v5out == v5gc2}"
+  puts v5out
 end

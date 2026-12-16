@@ -4388,6 +4388,7 @@ SP_COLD sp_RbVal sp_poly_arr_get_typed(sp_RbVal a, sp_int i) { a = sp_arr_res(a)
 }
 
 SP_COLD void sp_raise_frozen_obj(sp_RbVal v, const char *what) {
+  sp_lir_nogc_clear();
   SP_GC_ROOT_RBVAL(v);
   what = sp_frozen_what(v, what);
   SP_GC_ROOT_STR(what);

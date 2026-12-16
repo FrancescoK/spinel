@@ -223,6 +223,17 @@ sp_int sp_str_bytesize_m(const char *s);
 sp_bool sp_str_empty_p(const char *s);
 const char *sp_str_plus(const char *a, const char *b);
 const char *sp_str_plus_lit(const char *a, const char *lit, size_t ll);
+/* Handle-face String#+ shared by legacy handle-face paths and LIR (#11391). */
+static inline sp_String *sp_String_plus_cstr(sp_String *a, const char *b) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv("+");
+  if (SP_UNLIKELY(!b)) sp_raise_cls("TypeError", "no implicit conversion of nil into String");
+  return sp_String_new_fresh(sp_str_plus(sp_String_cstr(a), b));
+}
+static inline sp_String *sp_String_plus(sp_String *a, sp_String *b) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv("+");
+  if (SP_UNLIKELY(!b)) sp_raise_cls("TypeError", "no implicit conversion of nil into String");
+  return sp_String_new_fresh(sp_str_plus(sp_String_cstr(a), sp_String_cstr(b)));
+}
 sp_int sp_str_count_chars(const char *s, size_t bl);
 sp_int sp_str_length(const char*s);
 sp_int sp_str_ord(const char*s);

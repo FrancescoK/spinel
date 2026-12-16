@@ -27,6 +27,7 @@
 extern int g_opt_lir;          /* --lir: compile eligible methods via LIR */
 extern int g_dump_lir;         /* --dump-lir: dump lowered LIR on actual emission path */
 extern int g_lir_trace;        /* --lir-trace: report backend + refusal reason per method */
+extern int g_check_lir_effects;/* --check-lir-effects: runtime sp_lir_nogc_enter/leave guards */
 extern int g_check_lir_verify; /* --check-lir-verify: run verifier/frame/contract self-tests and exit */
 
 typedef enum {
@@ -145,7 +146,16 @@ typedef enum {
   LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
-  LIR_LOOP_POLL     /* safepoint / finalizer / signal poll (u.poll_flags) */
+  LIR_LOOP_POLL,    /* safepoint / finalizer / signal poll (u.poll_flags) */
+  /* exception & cleanup region primitives */
+  LIR_EXC_POP,      /* pop active exception handler frame on normal/return exit */
+  LIR_EXC_LAND,     /* catch entry: pop handler frame and restore GC/rescue watermarks */
+  LIR_EXC_MATCH_STD,/* dst: TY_BOOL = bare StandardError catch match (non-unwind, non-FiberKill) */
+  LIR_EXC_RESCUE_ENTER, /* materialize/push $! exception, backtrace & cause */
+  LIR_EXC_RESCUE_EXIT,  /* pop $! rescue stack entry */
+  LIR_EXC_SAVE,     /* dst: RK_BOXED = caught Exception object (or nil for non-local unwind) */
+  LIR_ENSURE_ENTER, /* pause unwind & publish inflight_cause/$! from a (RK_BOXED) using u.ensure_slot */
+  LIR_ENSURE_EXIT   /* restore inflight_cause, rescue_sp, unwind state from u.ensure_slot */
 } LirOp;
 
 typedef enum {
@@ -186,6 +196,7 @@ typedef struct {
     } bop;                                                            /* CALL_OP */
     int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
+    int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
   } u;
 } LirInst;
 
@@ -206,8 +217,10 @@ typedef enum {
   LIR_TERM_JMP,
   LIR_TERM_BRANCH,
   LIR_TERM_SWITCH,
+  LIR_TERM_TRY,       /* edge = try_bb (setjmp==0), else_edge = catch_bb (setjmp!=0), 0 args */
   LIR_TERM_RET,
   LIR_TERM_RET_VOID,
+  LIR_TERM_RERAISE,   /* ret_val = saved RK_BOXED exception (-1 for immediate catch re-raise) */
   LIR_TERM_UNREACHABLE
 } LirTermKind;
 
@@ -236,6 +249,7 @@ typedef struct {
   Scope *scope;           /* borrowed back-reference for lowering/dump only; unused by lir.c core */
   ScopeAbi abi;           /* settled Layer 1 method ABI (self, return Repr, void) */
   unsigned char has_prologue_roots; /* 1 if method prologue already roots self/params/locals */
+  int n_ensure_slots;     /* count of ensure-state C frame slots (_luwN/_licN/_lrspN) */
   int nlocals;            /* frozen local count for core passes */
   char **local_c_names;   /* [nlocals] frozen C local names (`lv_<renamed>`) */
   LirSlotDesc *slots;

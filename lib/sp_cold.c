@@ -10379,14 +10379,14 @@ sp_Class sp_unbox_class(sp_RbVal v) {
 /* The nil of a nullable slot on the RIGHT of an arithmetic operator: the
    coercion failure CRuby reports from Integer#+ / Float#+ (the left side's
    nil is NoMethodError, raised by sp_nil_recv through sp_oint_val). */
-SP_NORETURN void sp_raise_nil_opnd(const char *cls) {SP_GC_ROOT_STR(cls);
+SP_NORETURN void sp_raise_nil_opnd(const char *cls) {sp_lir_nogc_clear(); SP_GC_ROOT_STR(cls);
   sp_raise_cls("TypeError", sp_sprintf("nil can't be coerced into %s", cls));
 }
 
 /* A comparison whose operand is nil: nil on the LEFT has no `<`, and nil on
    the right is the Comparable failure CRuby reports from Integer#< /
    Float#< (#4567). */
-SP_NORETURN void sp_raise_nil_cmp(int left_nil, const char *op, const char *cls) {SP_GC_ROOT_STR(op);SP_GC_ROOT_STR(cls);
+SP_NORETURN void sp_raise_nil_cmp(int left_nil, const char *op, const char *cls) {sp_lir_nogc_clear(); SP_GC_ROOT_STR(op);SP_GC_ROOT_STR(cls);
   if (left_nil)
     sp_raise_cls("NoMethodError", sp_sprintf("undefined method '%s' for nil", op));
   sp_raise_cls("ArgumentError", sp_sprintf("comparison of %s with nil failed", cls));
@@ -10395,6 +10395,7 @@ SP_NORETURN void sp_raise_nil_cmp(int left_nil, const char *op, const char *cls)
 /* A comparison of two Floats where one is NaN: CRuby's Float#<=> answers
    nil, and the caller (min, max) reports the Float it compared with. */
 SP_NORETURN void sp_raise_float_cmp(sp_float with) {
+  sp_lir_nogc_clear();
   sp_raise_cls("ArgumentError", sp_sprintf("comparison of Float with %s failed", sp_float_to_s(with)));
 }
 
@@ -10405,9 +10406,11 @@ SP_NORETURN void sp_raise_float_cmp(sp_float with) {
    rb_convert_type's (and NUM2SIZET's), 2 NUM2OFFT's, an IO offset (rb_num2long's wording where off_t is a long, rb_num2ll's
    where it is wider: a 32-bit build, macOS). */
 SP_NORETURN void sp_raise_nil_bitop(const char *op) {
+  sp_lir_nogc_clear();
   sp_raise_cls("TypeError", sp_sprintf("nil receiver of %s where the answer is used as an Integer (nil %s x is true or false)", op, op));
 }
 SP_NORETURN void sp_raise_nil_to_int(int of_wording) {
+  sp_lir_nogc_clear();
   sp_raise_cls("TypeError", of_wording == 2 ? (sizeof(off_t) == sizeof(long) ? "no implicit conversion from nil to integer"
                                                                               : "no implicit conversion from nil")
                             : of_wording ? "no implicit conversion of nil into Integer"
@@ -10416,10 +10419,11 @@ SP_NORETURN void sp_raise_nil_to_int(int of_wording) {
 
 /* A nil that reached a strict Float argument slot */
 SP_NORETURN void sp_raise_nil_to_float(void) {
+  sp_lir_nogc_clear();
   sp_raise_cls("TypeError", "can't convert nil into Float");
 }
 
-SP_NORETURN void sp_raise_nil_float_op(int left_nil, const char *op) {SP_GC_ROOT_STR(op);
+SP_NORETURN void sp_raise_nil_float_op(int left_nil, const char *op) {sp_lir_nogc_clear(); SP_GC_ROOT_STR(op);
   if (left_nil)
     sp_raise_cls("NoMethodError", sp_sprintf("undefined method '%s' for nil", op));
   sp_raise_cls("TypeError", "nil can't be coerced into Float");
@@ -10429,6 +10433,7 @@ SP_NORETURN void sp_raise_nil_float_op(int left_nil, const char *op) {SP_GC_ROOT
    pushed to again, so Ruby refuses it outright. Names the receiver the way
    CRuby's message does, so a SizedQueue reports as one. */
 SP_NORETURN void sp_raise_cannot_freeze(const char *cls, void *p) {
+  sp_lir_nogc_clear();
   sp_raise_cls("TypeError",
                sp_sprintf("cannot freeze #<%s:0x%016llx>", cls ? cls : "Object",
                           (unsigned long long)(uintptr_t)p));
@@ -10877,6 +10882,7 @@ const char *sp_frozen_what(sp_RbVal v, const char *what) {
   return what;
 }
 void sp_raise_frozen_array_rv(sp_RbVal v) {
+  sp_lir_nogc_clear();
   SP_GC_ROOT_RBVAL(v);
   const char *what = sp_frozen_what(v, &("\xff" "can't modify frozen Array")[1]);
   SP_GC_ROOT_STR(what);

@@ -85,13 +85,14 @@ Prism AST -> NodeTable -> Analyze (Layer 1: Repr, ScopeAbi, HolderRef, CallPlan,
 
 - **Strict-SSA Virtual Values (`LirVal`):** Every virtual value `v0, v1, ...` has at most one definition (block parameter or `in->dst`), with `gc_kind` verified against `lir_gc_kind_for(repr)` and `non_null` verified across all incoming CFG edges.
 - **Frozen Method-Local Descriptors:** `LirSlotDesc` (indexed by `slot_id`), `LirCalleeDesc` (indexed by `callee_id`), `LirCtorDesc` (indexed by `ctor_id`), `local_c_names`, `poll_flags`, and `fzl_name` insulate all core passes from `Compiler *` and `Scope *`.
-- **Orthogonal 29-Opcode Instruction Set:**
+- **Orthogonal 37-Opcode Instruction Set:**
   - Constants (6): `CONST_INT`, `CONST_FLOAT`, `CONST_BOOL`, `CONST_NIL`, `CONST_STR`, `CONST_SYM`
   - Self & Slots (3): `LOAD_SELF`, `LOAD_SLOT`, `STORE_SLOT`
   - Primitives (2): `BINOP` (`add..shr`), `UNOP` (`neg`, `not`, `bnot`)
   - Coercions & Predicates (7): `BOX`, `UNBOX`, `INT_TO_FLOAT`, `OPT_WRAP`, `OPT_UNWRAP`, `IS_NIL`, `TRUTHY`
   - Containers (7): `ARRAY_ALLOC`, `ARRAY_GET`, `ARRAY_SET`, `ARRAY_PUSH` (shared `emit_array_push_call`), `HASH_ALLOC`, `HASH_GET`, `HASH_SET` (`skip_frozen` verified against `LIR_HASH_ALLOC`)
-  - Calls & Safepoints (4): `CALL_DIRECT`, `CALL_OP` (`const BuiltinOp *row`), `OBJ_NEW`, `LOOP_POLL` (`poll_flags`)
+  - Calls & Safepoints (4): `CALL_DIRECT`, `CALL_OP` (`const BuiltinOp *row`; `BP_STR_PLUS` uses shared handle-face `sp_String_plus`), `OBJ_NEW`, `LOOP_POLL` (`poll_flags`)
+  - Exceptions & Cleanup Regions (8 + `LIR_TERM_TRY` / `LIR_TERM_RERAISE` + `bb->unwind_bb`): `EXC_POP`, `EXC_LAND`, `EXC_MATCH_STD`, `EXC_RESCUE_ENTER`, `EXC_RESCUE_EXIT`, `EXC_SAVE`, `ENSURE_ENTER`, `ENSURE_EXIT` — bare `StandardError` rescue, GC root preservation across raising ops via `unwind_bb`, and deferred `return` carried via SSA block parameters on `ensure_bb` with zero C flag boilerplate.
 
 ---
 
@@ -119,26 +120,24 @@ Because Layer 2 changes generated C by design, every cutover milestone replaces 
 
 | File | LOC | Responsibility |
 |---|---:|---|
-| `src/lir.h` | 311 | Strict-SSA IR types, frozen descriptors (`LirSlotDesc`/`LirCalleeDesc`/`LirCtorDesc`), `LirEffects`, `LirFramePlan` |
-| `src/lir.c` | 2,218 | Compiler-free core (links with `types.c` only): constructors, `lir_inst_effects()`, `lir_verify_structure()`, `lir_simplify_cfg()`, CHK dominators + `lir_verify()`, sparse `lir_compute_gc_roots()`, `lir_plan_frame()` + `lir_verify_frame_plan()`, 15 self-tests |
-| `src/lir_lower.c` | 1,829 | AST -> LIR lowering consuming Layer 1 contracts (`sp_streq`: `0`, `cplan_builtin_overridden`: `0`, class literals: `0`, `was_at`: `0`) |
-| `src/lir_emit.c` | 923 | Deterministic LIR -> C emitter & dumper (shared `emit_array_push_call` & `bop_emit_zero_template`, shrink-wrapped roots, parallel copies) |
-| **Total LIR** | **5,281** | Plus standalone Layer 1 PRs (`#15817`: `+8/-8`, `#15822`: `+160/-192` = **−32 net**, `#15830`: Hash literal order) |
+| `src/lir.h` | 325 | Strict-SSA IR types, frozen descriptors (`LirSlotDesc`/`LirCalleeDesc`/`LirCtorDesc`), `LirEffects`, `LirFramePlan`, exception/cleanup region ops & terminators |
+| `src/lir.c` | 2,399 | Compiler-free core (links with `types.c` only): constructors, `lir_inst_effects()`, `lir_verify_structure()`, `lir_simplify_cfg()`, CHK dominators + `lir_verify()`, sparse `lir_compute_gc_roots()` with `unwind_bb` liveness, `lir_plan_frame()` + `lir_verify_frame_plan()`, 16 self-tests |
+| `src/lir_lower.c` | 2,113 | AST -> LIR lowering consuming Layer 1 contracts (`sp_streq`: `0`, `cplan_builtin_overridden`: `0`, class literals: `0`, `was_at`: `0`), per-site `--int-overflow=promote`, split `entry-*` refusal tracing, `begin/rescue` & `begin/ensure` spike |
+| `src/lir_emit.c` | 1,007 | Deterministic LIR -> C emitter & dumper (shared `emit_array_push_call`, `bop_emit_zero_template`, `sp_String_plus`, `--check-lir-effects` runtime `NO_GC` guards, shrink-wrapped roots, parallel copies) |
+| **Total LIR** | **5,844** | Plus standalone Layer 1 PRs (`#15817`: `+8/-8`, `#15822`: `+160/-192` = **−32 net**, `#15830`: Hash literal order, all 3 CI green) |
 
 ### 6.2 Measured Verification, Scale & Instruction-Count Benchmarks (`v5`)
 
-- **Standalone compiler-free link test:** `cc -O2 -ffunction-sections -fdata-sections -Wl,-dead_strip src/lir.c src/types.c` (zero compiler/AST/codegen/analyzer objects) -> **PASS (0 failures across all 15 verifier & frame-planner self-tests)**.
-- **Negative effect-contract test (`effects.py` mutation):** Mutating `Symbol#id2name` to byte-returning `sp_sym_to_s($r)` without `BOPF_RET_HANDLE` + `BOP_EFF_NO_GC` -> **REJECTED** (`bop-contract-error: row id2name BOP_EFF_NO_GC requires allocating sp_String_new_fresh wrapper`).
-- **300-program sample corpus (`sample-300.txt`, seed 7):** **300 / 300 identical** vs legacy (`0` failures, **127 / 127** lowered programs identical in plain and `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1`, **743 / 2,274** methods lowered; top refusals: `entry-abi=462`, `builtin-row=305`, `class-kind=167`, `syntax=127`, `call-block=91`).
-- **Golden & probe suites:** `test/lir_prototype.rb` exact match (50/50 lowered), all 55 Round 3 `v4-probes` (`a01..a22`, `s01..s08`, `n01..n12`, `ov01..ov12`, `u01`) -> **0 diffs vs legacy** in plain and `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1`.
-- **Scale probe (`str8000`, both guarded and straight-line):**
-
-| Shape (updates) | Guarded `ptr_roots` / `_ltN` decls | Straight-line `ptr_roots` / `_ltN` decls |
-|---:|---:|---:|
-| 10 | **2** / **2** | **2** / **2** |
-| 1,000 | **2** / **2** | **2** / **2** |
-| 8,000 | **2** / **2** | **2** / **2** |
-
+- **Standalone compiler-free link test:** `cc -O2 -ffunction-sections -fdata-sections -Wl,-dead_strip src/lir.c src/types.c` (zero compiler/AST/codegen/analyzer objects) -> **PASS (0 failures across all 16 verifier, frame-planner, and `try`/`unwind_bb` self-tests)**.
+- **Static & runtime GC-effect verification:**
+  - Static (`bop_check_contracts()`): mutating `Symbol#id2name` (`effects.py`) to byte-returning `sp_sym_to_s($r)` without `BOPF_RET_HANDLE` + `BOP_EFF_NO_GC` -> **REJECTED**.
+  - Runtime (`--check-lir-effects` via `sp_lir_nogc_enter()`/`leave()` trapping in `sp_gc_alloc_full()` and `sp_gc_collect()`): negative test injecting `sp_String_new_unfrozen` inside a `NO_GC` bracket immediately aborts (`LIR NO_GC effect violation`); **300 / 300** sample programs (`127` lowered, `743` pre-spike methods across both single-threaded and multi-threaded runtimes) + **564 / 564** `test/*{rescue,ensure,begin,exc}*.rb` programs (`104` lowered, `379` methods) -> **0 violations, 0 output diffs** in plain and `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1`.
+- **`--int-overflow=promote` lane (`sample-300.txt`):** Lifting the blanket `g_promote_mode` refusal in favor of per-site `nr.big`/`RK_BOXED` and per-slot `repr_of_slot.big` checks lowered **610 methods across 119 / 300 programs** with **0 failures** vs legacy promote in plain and `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1`.
+- **300-program sample corpus (`sample-300.txt`, seed 7) & exact `entry-*` refusal breakdown:** **744 / 2,274** methods lowered (`32.7%`, `0` failures); top refusals: `builtin-row=305`, `entry-params=245`, `class-kind=167`, `syntax=128`, `entry-yield=100`, `call-block=91`, `entry-self=81`, `no-recv=67`, `array-kind=67`, `local-slot=57`, `slot-read=46`, `ret-repr=41`, `entry-synth=29`.
+- **Golden & probe suites:** `test/lir_prototype.rb` exact match (50/50 + 9/9 exception spike methods lowered under `--check-lir-effects` + GC stress/verify), all 55 Round 3 `v4-probes` -> **0 diffs vs legacy**.
+- **Scale probes (`str8000` guarded + straight-line, and 1-held-SSA-handle across 8,000 guarded String updates):**
+  - `str8000` (10 / 1,000 / 8,000 updates): **2 pointer roots / 2 `_ltN` decls** in **both** guarded and straight-line shapes.
+  - 1 held SSA handle live across 8,000 guarded String updates (`("hello" + tag) + (8000 guarded updates; s)`): **138.0 MiB peak footprint**, **0.91s user time**, **`2` `SP_GC_ROOT`s**.
 - **Benchmark instructions retired (7-run median via `/usr/bin/time -l`, identical output on all 6):**
 
 | Benchmark | Legacy (M instr) | LIR v5 (M instr) | Ratio (v5 / leg) | Prior v4 ratio |
@@ -150,4 +149,4 @@ Because Layer 2 changes generated C by design, every cutover milestone replaces 
 | `bm_gcbench.rb` | 3,120.5 | **3,118.5** | **0.9994x** | 0.999x |
 | `bm_point_in_polygon.rb` | 259.6 | 263.9 | 1.0164x | 1.016x |
 
-*(Still required before changing defaults: Optcarrot callgrind, `make scale-test`, and full `make test` + `test/ruby_spec` across all 5 lanes including `--int-overflow=promote`.)*
+*(C diff of `bm_point_in_polygon#inside?` confirmed the `+1.64%` is legacy's loop-hoisted array pointer cache `_SP_HCR` + `SP_CHUNK_RUN` chunked signal poll, not an LIR codegen defect. Still required before changing defaults: Optcarrot callgrind, `make scale-test`, and full `make test` + `test/ruby_spec`.)*

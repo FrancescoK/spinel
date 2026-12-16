@@ -1399,6 +1399,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--lir"))             { g_opt_lir = 1; i++; }
     else if (sp_streq(a, "--lir-trace"))       { g_lir_trace = 1; i++; }
     else if (sp_streq(a, "--check-lir-verify")){ g_check_lir_verify = 1; i++; }
+    else if (sp_streq(a, "--check-lir-effects")){ g_check_lir_effects = 1; i++; }
     /* keep the per-root registration (one cleanup-attribute root per local)
        instead of the per-function root frame: the same bisecting hatch. */
     else if (sp_streq(a, "--no-root-frame")) { g_no_root_frame = 1; i++; }

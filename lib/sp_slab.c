@@ -821,6 +821,12 @@ void *sp_slab_alloc_obj(size_t need, void (*fin)(void *), void (*scn)(void *)) {
    the stores all write the same value until one of the switches changes, and
    a switch turns on once, at start-up or in the first SPINEL_GC_VERIFY cycle. */
 int sp_gc_alloc_fast_ok = 0;
+int sp_lir_nogc_check_on = 0;
+SP_TLS int sp_lir_nogc_depth = 0;
+void sp_lir_nogc_enable(void) {
+  sp_lir_nogc_check_on = 1;
+  SP_GC_CTR_SET(sp_gc_alloc_fast_ok, 0);
+}
 static void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (*scn)(void *));
 void *sp_gc_alloc(size_t sz, void (*fin)(void *), void (*scn)(void *)) {
   size_t need = sizeof(sp_gc_hdr) + sz;
@@ -926,6 +932,10 @@ static void *sp_gc_alloc_or_collect(size_t need, void (*fin)(void *)) {
   return sp_slab_alloc_in(need, 0, fin != NULL, 1);
 }
 static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (*scn)(void *)) {
+  if (SP_EXPECT(sp_lir_nogc_depth > 0, 0)) {
+    fprintf(stderr, "spinel: LIR NO_GC effect violation: GC allocation inside non-collecting instruction (depth=%d)\n", sp_lir_nogc_depth);
+    abort();
+  }
   SP_SLAB_STACK_CHECK();
 #ifdef SP_THREADS
   /* Lock-free fast path: the list push is a CAS (SP_GC_HEAP_PUSH) and the live-
@@ -952,7 +962,7 @@ static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (
      allocation that came this way -- one past 256 bytes, a run that ran dry,
      a collection due -- and their next allocations missed on it. The byte
      count was made per-worker for the same reason (sp_gc_bytes_add). */
-  { int ok = sp_gc_stress_checked && SP_SLAB_LIVE && !sp_slab_verify_on && !sp_alloc_report_on;
+  { int ok = sp_gc_stress_checked && SP_SLAB_LIVE && !sp_slab_verify_on && !sp_alloc_report_on && !sp_lir_nogc_check_on;
     if (SP_GC_CTR_GET(sp_gc_alloc_fast_ok) != ok) SP_GC_CTR_SET(sp_gc_alloc_fast_ok, ok); }
   return (char *)h + sizeof(sp_gc_hdr);
 #else
@@ -972,7 +982,7 @@ static SP_NOINLINE void *sp_gc_alloc_full(size_t sz, void (*fin)(void *), void (
   if (SP_EXPECT(sp_alloc_report_on, 0)) sp_alloc_report_count((void *)scn, sz);
   SP_GC_HEAP_PUSH(h); sp_gc_bytes_add(need);
   if (SP_EXPECT(sp_slab_verify_on, 0)) sp_slab_note(h, 1);
-  SP_GC_CTR_SET(sp_gc_alloc_fast_ok, sp_gc_stress_checked && SP_SLAB_LIVE && !sp_slab_verify_on && !sp_alloc_report_on);
+  SP_GC_CTR_SET(sp_gc_alloc_fast_ok, sp_gc_stress_checked && SP_SLAB_LIVE && !sp_slab_verify_on && !sp_alloc_report_on && !sp_lir_nogc_check_on);
   SP_HEAP_UNLOCK();
   return (char *)h + sizeof(sp_gc_hdr);
 #endif

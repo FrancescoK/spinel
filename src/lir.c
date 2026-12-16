@@ -15,6 +15,7 @@
 int g_opt_lir = 0;
 int g_dump_lir = 0;
 int g_lir_trace = 0;
+int g_check_lir_effects = 0;
 int g_check_lir_verify = 0;
 
 static char *lir_strdup_opt(const char *s) {
@@ -346,6 +347,17 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_gc = in->u.poll_flags != 0;
       ef.may_raise = in->u.poll_flags != 0;
       return ef;
+    case LIR_EXC_POP:
+    case LIR_EXC_LAND:
+    case LIR_EXC_MATCH_STD:
+    case LIR_EXC_RESCUE_EXIT:
+    case LIR_ENSURE_ENTER:
+    case LIR_ENSURE_EXIT:
+      return ef;
+    case LIR_EXC_RESCUE_ENTER:
+    case LIR_EXC_SAVE:
+      ef.may_gc = 1;
+      return ef;
   }
   ef.may_gc = 1;
   ef.may_raise = 1;
@@ -455,7 +467,7 @@ void lir_simplify_cfg(LirFunc *fn) {
       int d = t->edge.target;
       if (d >= 0 && d < nb && !reach[d]) { reach[d] = 1; work[wt++] = d; }
     }
-    else if (t->kind == LIR_TERM_BRANCH) {
+    else if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY) {
       int d1 = t->edge.target, d2 = t->else_edge.target;
       if (d1 >= 0 && d1 < nb && !reach[d1]) { reach[d1] = 1; work[wt++] = d1; }
       if (d2 >= 0 && d2 < nb && !reach[d2]) { reach[d2] = 1; work[wt++] = d2; }
@@ -487,7 +499,7 @@ void lir_simplify_cfg(LirFunc *fn) {
       if (bb->unwind_bb >= 0) bb->unwind_bb = lir_remap_bb(remap, nb, bb->unwind_bb);
       LirTerm *t = &bb->term;
       if (t->kind == LIR_TERM_JMP) t->edge.target = lir_remap_bb(remap, nb, t->edge.target);
-      else if (t->kind == LIR_TERM_BRANCH) {
+      else if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY) {
         t->edge.target = lir_remap_bb(remap, nb, t->edge.target);
         t->else_edge.target = lir_remap_bb(remap, nb, t->else_edge.target);
       }
@@ -535,6 +547,10 @@ const char *lir_verify_structure(const LirFunc *fn) {
     const LirBlock *bb = &fn->blocks[bi];
     if (bb->id != bi) { err = "block id mismatch"; break; }
     if (bb->nparams < 0 || bb->ninsts < 0) { err = "negative block counts"; break; }
+    if (bb->unwind_bb != -1 && (bb->unwind_bb <= 0 || bb->unwind_bb >= fn->nblocks || fn->blocks[bb->unwind_bb].nparams != 0)) {
+      err = "invalid unwind_bb";
+      break;
+    }
     for (int pi = 0; pi < bb->nparams; pi++) {
       int pv = bb->params[pi];
       if (pv < 0 || pv >= fn->nvals) { err = "block param out of range"; break; }
@@ -574,11 +590,19 @@ const char *lir_verify_structure(const LirFunc *fn) {
       case LIR_TERM_RET:
         if (t->ret_val < 0 || t->ret_val >= fn->nvals) err = "ret value out of range";
         break;
+      case LIR_TERM_RERAISE:
+        if (t->ret_val < -1 || t->ret_val >= fn->nvals) err = "reraise value out of range";
+        break;
       case LIR_TERM_JMP:
         err = lir_verify_edge_structure(fn, &t->edge);
         break;
       case LIR_TERM_BRANCH:
         if (t->cond < 0 || t->cond >= fn->nvals) err = "branch cond out of range";
+        else if ((err = lir_verify_edge_structure(fn, &t->edge)) == NULL)
+          err = lir_verify_edge_structure(fn, &t->else_edge);
+        break;
+      case LIR_TERM_TRY:
+        if (t->edge.nargs != 0 || t->else_edge.nargs != 0) err = "try edge must take 0 args";
         else if ((err = lir_verify_edge_structure(fn, &t->edge)) == NULL)
           err = lir_verify_edge_structure(fn, &t->else_edge);
         break;
@@ -1058,6 +1082,39 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
         return "loop_poll arity error";
       return NULL;
+    case LIR_EXC_POP:
+    case LIR_EXC_LAND:
+    case LIR_EXC_RESCUE_ENTER:
+    case LIR_EXC_RESCUE_EXIT:
+      if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "exc control op arity error";
+      return NULL;
+    case LIR_EXC_MATCH_STD:
+      if (in->dst < 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "exc_match_std arity error";
+      if (fn->vals[in->dst].repr.as_ty != TY_BOOL || fn->vals[in->dst].repr.kind != RK_SCALAR)
+        return "exc_match_std dst must be scalar bool";
+      return NULL;
+    case LIR_EXC_SAVE:
+      if (in->dst < 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "exc_save arity error";
+      if (fn->vals[in->dst].repr.kind != RK_BOXED)
+        return "exc_save dst must be boxed";
+      return NULL;
+    case LIR_ENSURE_ENTER:
+      if (in->dst >= 0 || in->a < 0 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "ensure_enter arity error";
+      if (fn->vals[in->a].repr.kind != RK_BOXED)
+        return "ensure_enter operand must be boxed";
+      if (in->u.ensure_slot < 0 || in->u.ensure_slot >= fn->n_ensure_slots)
+        return "ensure_enter slot out of range";
+      return NULL;
+    case LIR_ENSURE_EXIT:
+      if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "ensure_exit arity error";
+      if (in->u.ensure_slot < 0 || in->u.ensure_slot >= fn->n_ensure_slots)
+        return "ensure_exit slot out of range";
+      return NULL;
   }
   return "unknown instruction op";
 }
@@ -1133,7 +1190,7 @@ const char *lir_verify(const LirFunc *fn) {
       if (t->kind == LIR_TERM_JMP) {
         if (idx == 0) { dst = t->edge.target; has_next = 1; }
       }
-      else if (t->kind == LIR_TERM_BRANCH) {
+      else if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY) {
         if (idx == 0) { dst = t->edge.target; has_next = 1; }
         else if (idx == 1) { dst = t->else_edge.target; has_next = 1; }
       }
@@ -1182,7 +1239,7 @@ const char *lir_verify(const LirFunc *fn) {
       if (t->kind == LIR_TERM_JMP) {
         pred_data[pred_cur[t->edge.target]++] = bi;
       }
-      else if (t->kind == LIR_TERM_BRANCH) {
+      else if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY) {
         pred_data[pred_cur[t->edge.target]++] = bi;
         pred_data[pred_cur[t->else_edge.target]++] = bi;
       }
@@ -1226,6 +1283,12 @@ const char *lir_verify(const LirFunc *fn) {
       if (t->kind == LIR_TERM_NONE) err = "unterminated unreachable block";
       continue;
     }
+    if (bb->unwind_bb != -1 &&
+        (bb->unwind_bb <= 0 || bb->unwind_bb >= nb || bb->unwind_bb == bi ||
+         !seen[bb->unwind_bb] || fn->blocks[bb->unwind_bb].nparams != 0)) {
+      err = "invalid unwind_bb";
+      break;
+    }
     for (int ii = 0; ii < bb->ninsts && !err; ii++) {
       const LirInst *in = &bb->insts[ii];
       if (in->a >= 0 && !lir_use_dominates(fn, in->a, bi, ii, def_bb, def_pos, idom))
@@ -1256,6 +1319,23 @@ const char *lir_verify(const LirFunc *fn) {
           err = "branch cond must be scalar bool";
         else if ((err = lir_verify_edge(fn, bi, &t->edge, def_bb, def_pos, idom)) == NULL)
           err = lir_verify_edge(fn, bi, &t->else_edge, def_bb, def_pos, idom);
+        break;
+      case LIR_TERM_TRY:
+        if (t->edge.nargs != 0 || t->else_edge.nargs != 0)
+          err = "try edge must take 0 args";
+        else if ((err = lir_verify_edge(fn, bi, &t->edge, def_bb, def_pos, idom)) == NULL)
+          err = lir_verify_edge(fn, bi, &t->else_edge, def_bb, def_pos, idom);
+        break;
+      case LIR_TERM_RERAISE:
+        if (t->ret_val < -1 || t->ret_val >= fn->nvals) {
+          err = "reraise value out of range";
+        }
+        else if (t->ret_val >= 0) {
+          if (!lir_use_dominates(fn, t->ret_val, bi, INT_MAX, def_bb, def_pos, idom))
+            err = "reraise value does not dominate use";
+          else if (fn->vals[t->ret_val].repr.kind != RK_BOXED)
+            err = "reraise value must be boxed";
+        }
         break;
       case LIR_TERM_SWITCH:
         if (!lir_use_dominates(fn, t->cond, bi, INT_MAX, def_bb, def_pos, idom))
@@ -1372,6 +1452,10 @@ static void lir_add_edge_live_m(const LirFunc *fn, const LirEdge *e, const int *
 static void lir_live_at_end(const LirFunc *fn, const LirBlock *bb, const int *val_to_m,
                             uint64_t *const *live_in, int mwords, uint64_t *cur) {
   memset(cur, 0, sizeof(uint64_t) * (size_t)mwords);
+  if (bb->unwind_bb >= 0 && bb->unwind_bb < fn->nblocks && live_in[bb->unwind_bb]) {
+    const uint64_t *uin = live_in[bb->unwind_bb];
+    for (int w = 0; w < mwords; w++) cur[w] |= uin[w];
+  }
   switch (bb->term.kind) {
     case LIR_TERM_JMP:
       lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
@@ -1381,6 +1465,10 @@ static void lir_live_at_end(const LirFunc *fn, const LirBlock *bb, const int *va
       lir_add_edge_live_m(fn, &bb->term.else_edge, val_to_m, live_in, mwords, cur);
       mbs_set(cur, val_to_m, bb->term.cond);
       break;
+    case LIR_TERM_TRY:
+      lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
+      lir_add_edge_live_m(fn, &bb->term.else_edge, val_to_m, live_in, mwords, cur);
+      break;
     case LIR_TERM_SWITCH:
       lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
       for (int k = 0; k < bb->term.ncases; k++)
@@ -1388,6 +1476,7 @@ static void lir_live_at_end(const LirFunc *fn, const LirBlock *bb, const int *va
       mbs_set(cur, val_to_m, bb->term.cond);
       break;
     case LIR_TERM_RET:
+    case LIR_TERM_RERAISE:
       mbs_set(cur, val_to_m, bb->term.ret_val);
       break;
     case LIR_TERM_RET_VOID:
@@ -1485,10 +1574,22 @@ void lir_compute_gc_roots(LirFunc *fn) {
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
     lir_live_at_end(fn, bb, val_to_m, live_in, mwords, cur);
+    if (bb->unwind_bb >= 0 &&
+        (bb->term.kind == LIR_TERM_TRY || bb->term.kind == LIR_TERM_RERAISE)) {
+      for (int w = 0; w < mwords; w++) {
+        uint64_t bits = cur[w];
+        while (bits) {
+          int bit = __builtin_ctzll(bits);
+          int idx = (w << 6) + bit;
+          if (idx < nmanaged) fn->vals[m_to_val[idx]].needs_root = 1;
+          bits &= bits - 1;
+        }
+      }
+    }
     for (int ii = bb->ninsts - 1; ii >= 0; ii--) {
       const LirInst *in = &bb->insts[ii];
       LirEffects ef = lir_inst_effects(fn, in);
-      if (ef.may_gc) {
+      if (ef.may_gc || (bb->unwind_bb >= 0 && ef.may_raise)) {
         int dst_m = (in->dst >= 0) ? val_to_m[in->dst] : -1;
         for (int w = 0; w < mwords; w++) {
           uint64_t bits = cur[w];
@@ -1667,6 +1768,9 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
           if (row && row->prim == BP_STR_PLUS && in->b >= 0 && !fn->vals[in->b].non_null) mb = 1;
           break;
         }
+        case LIR_ENSURE_ENTER:
+          ma = 1;
+          break;
         default:
           break;
       }
@@ -1696,7 +1800,7 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         for (int k = 0; k < t->cases[c].edge.nargs; k++)
           lir_mark_use(t->cases[c].edge.args[k], bi, use_cnt, use_bb, multi, 1);
     }
-    else if (t->kind == LIR_TERM_RET) {
+    else if (t->kind == LIR_TERM_RET || t->kind == LIR_TERM_RERAISE) {
       lir_mark_use(t->ret_val, bi, use_cnt, use_bb, multi, 0);
     }
   }
@@ -1882,7 +1986,7 @@ const char *lir_verify_frame_plan(const LirFunc *fn, const LirFramePlan *plan) {
             err = lir_vfp_check_use(plan, home_cnt, t->cases[c].edge.args[k], bi, bb_end_use);
       }
     }
-    else if (t->kind == LIR_TERM_RET) {
+    else if (t->kind == LIR_TERM_RET || t->kind == LIR_TERM_RERAISE) {
       err = lir_vfp_check_use(plan, home_cnt, t->ret_val, bi, bb_end_use);
     }
   }
@@ -2211,6 +2315,83 @@ int lir_verify_self_test(void) {
       fails++;
     }
     lir_frame_plan_free(&plan);
+    lir_func_free(fn);
+  }
+
+  /* 16. Exception region (LIR_TERM_TRY + unwind_bb): a managed String defined
+     before try and only used in catch_bb MUST be rooted across a raising op
+     inside try_bb, and a LIR_TERM_TRY with edge args must be rejected. */
+  {
+    Repr rs = { .ty = TY_STRING, .as_ty = TY_STRING, .kind = RK_PTR, .handle = 1 };
+    ScopeAbi sa = {0}; sa.ret = rs;
+    LirFunc *fn = lir_func_new(NULL, sa, 0);
+    int b_entry = lir_new_block(fn);
+    int b_try = lir_new_block(fn);
+    int b_catch = lir_new_block(fn);
+    int b_merge = lir_new_block(fn);
+    int s0 = lir_new_val(fn, rs);
+    LirInst *cs = lir_emit(fn, b_entry, LIR_CONST_STR, s0, -1);
+    cs->u.str.bytes = "kept"; cs->u.str.len = 4;
+    fn->blocks[b_entry].term.kind = LIR_TERM_TRY;
+    lir_edge_set(&fn->blocks[b_entry].term.edge, b_try, NULL, 0);
+    lir_edge_set(&fn->blocks[b_entry].term.else_edge, b_catch, NULL, 0);
+
+    fn->blocks[b_try].unwind_bb = b_catch;
+    int c1 = lir_new_val(fn, ri), c0 = lir_new_val(fn, ri), q = lir_new_val(fn, ri);
+    lir_emit(fn, b_try, LIR_CONST_INT, c1, -1)->u.i = 1;
+    lir_emit(fn, b_try, LIR_CONST_INT, c0, -1)->u.i = 0;
+    LirInst *dv = lir_emit(fn, b_try, LIR_BINOP, q, -1);
+    dv->u.binop = LBIN_DIV; dv->a = c1; dv->b = c0;
+    lir_emit(fn, b_try, LIR_EXC_POP, -1, -1);
+    int s_ok = lir_new_val(fn, rs);
+    LirInst *ok_s = lir_emit(fn, b_try, LIR_CONST_STR, s_ok, -1);
+    ok_s->u.str.bytes = "ok"; ok_s->u.str.len = 2;
+    fn->blocks[b_try].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[b_try].term.edge, b_merge, &s_ok, 1);
+
+    lir_emit(fn, b_catch, LIR_EXC_LAND, -1, -1);
+    fn->blocks[b_catch].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[b_catch].term.edge, b_merge, &s0, 1);
+
+    int mp = lir_block_add_param(fn, b_merge, rs);
+    fn->blocks[b_merge].term.kind = LIR_TERM_RET;
+    fn->blocks[b_merge].term.ret_val = mp;
+
+    const char *e16 = lir_verify(fn);
+    lir_compute_gc_roots(fn);
+    if (e16 || !fn->vals[s0].needs_root) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#16a try/unwind_bb root: err=%s root=%d)\n",
+              e16 ? e16 : "-", fn->vals[s0].needs_root);
+      fails++;
+    }
+    /* Negative control: LIR_TERM_TRY edge with args must be rejected. */
+    lir_block_add_param(fn, b_catch, rs);
+    lir_edge_set(&fn->blocks[b_entry].term.else_edge, b_catch, &s0, 1);
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#16b accepted try edge with args)\n");
+      fails++;
+    }
+    /* Negative control #16c: invalid unwind_bb must be rejected by lir_verify(). */
+    lir_edge_set(&fn->blocks[b_entry].term.else_edge, b_catch, NULL, 0);
+    fn->blocks[b_catch].nparams = 0;
+    fn->blocks[b_try].unwind_bb = b_try;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#16c accepted self-loop unwind_bb)\n");
+      fails++;
+    }
+    /* #16d: raising LIR_TERM_RERAISE in a block with unwind_bb must root managed live value. */
+    fn->blocks[b_try].unwind_bb = b_catch;
+    fn->blocks[b_try].ninsts = 0;
+    fn->blocks[b_try].term.kind = LIR_TERM_RERAISE;
+    fn->blocks[b_try].term.ret_val = -1;
+    fn->vals[s0].needs_root = 0;
+    const char *e16d = lir_verify(fn);
+    lir_compute_gc_roots(fn);
+    if (e16d || !fn->vals[s0].needs_root) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#16d reraise terminator root: err=%s root=%d)\n",
+              e16d ? e16d : "-", fn->vals[s0].needs_root);
+      fails++;
+    }
     lir_func_free(fn);
   }
 

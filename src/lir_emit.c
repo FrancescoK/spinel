@@ -255,7 +255,6 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
                              const char *rd, const char *ra, const char *rb, Buf *b) {
   const LirFunc *fn = ec->fn;
   const LirVal *av = &fn->vals[in->a];
-  const LirVal *bv = in->b >= 0 ? &fn->vals[in->b] : NULL;
   const BuiltinOp *row = in->u.bop.row;
   const char *nm = in->u.bop.nil_msg ? in->u.bop.nil_msg : (row && row->name ? row->name : "call");
   if (av->repr.kind == RK_PTR && !av->non_null)
@@ -282,9 +281,7 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
       return;
     }
     case BP_STR_PLUS:
-      if (!bv->non_null)
-        buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_raise_cls(\"TypeError\", \"no implicit conversion of nil into String\");\n  ", rb);
-      buf_printf(b, "%s = sp_String_new_fresh(sp_str_concat(sp_String_cstr(%s), sp_String_cstr(%s)));\n", rd, ra, rb);
+      buf_printf(b, "%s = sp_String_plus(%s, %s);\n", rd, ra, rb);
       return;
     case BP_STR_LEN:
       buf_printf(b, "%s = (sp_int)sp_str_length(sp_String_cstr(%s));\n", rd, ra);
@@ -331,6 +328,8 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
   }
 
   if (c && in->node >= 0) emit_line_directive(c, in->node, b);
+  int nogc_guard = g_check_lir_effects && !lir_inst_effects(fn, in).may_gc;
+  if (nogc_guard) buf_puts(b, "  sp_lir_nogc_enter();\n");
   buf_puts(b, "  ");
 
   if (lir_inst_is_pure_const(in) || lir_inst_is_pure_inline_op(fn, in)) {
@@ -338,6 +337,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     buf_puts(b, " = ");
     emit_lir_pure_rhs(ec, in, b);
     buf_puts(b, ";\n");
+    if (nogc_guard) buf_puts(b, "  sp_lir_nogc_leave();\n");
     return;
   }
 
@@ -564,11 +564,48 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       buf_puts(b, ");\n");
       break;
     }
+    case LIR_EXC_POP:
+      buf_puts(b, "sp_exc_top--;\n");
+      break;
+    case LIR_EXC_LAND:
+      buf_puts(b, "sp_exc_top--; sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top];\n");
+      break;
+    case LIR_EXC_MATCH_STD:
+      buf_printf(b, "%s = (sp_unwind_kind == SP_UNWIND_NONE && strcmp((const char *)sp_last_exc_cls, \"FiberKillSignal\") != 0 && sp_exc_is_standard_error(sp_exc_cls[sp_exc_top]));\n", rd);
+      break;
+    case LIR_EXC_RESCUE_ENTER:
+      buf_puts(b, "{ sp_Exception *_ce = sp_exc_obj[sp_exc_top] ? (sp_Exception *)sp_exc_obj[sp_exc_top] : sp_exc_new_for_catch(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); "
+                  "sp_rescue_push((void *)_ce); sp_exc_take_backtrace(_ce); "
+                  "if (!_ce->cause) { sp_gc_wb((void *)_ce); _ce->cause = (sp_Exception *)sp_pending_cause; } sp_pending_cause = NULL; }\n");
+      break;
+    case LIR_EXC_RESCUE_EXIT:
+      buf_puts(b, "sp_rescue_sp--;\n");
+      break;
+    case LIR_EXC_SAVE:
+      buf_printf(b, "if (sp_unwind_kind != SP_UNWIND_NONE) { %s = sp_box_nil(); } else { "
+                    "sp_Exception *_se = (sp_Exception *)sp_exc_caught_obj(); "
+                    "if (!_se) _se = sp_exc_new_for_catch(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); "
+                    "%s = sp_box_obj(_se, SP_BUILTIN_EXCEPTION); }\n", rd, rd);
+      break;
+    case LIR_ENSURE_ENTER: {
+      int es = in->u.ensure_slot;
+      buf_printf(b, "_luw%d = sp_unwind_pause(); _lic%d = sp_inflight_cause; _lrsp%d = sp_rescue_sp; "
+                    "if (%s.tag == SP_TAG_OBJ) { sp_inflight_cause = %s.v.p; sp_rescue_push(%s.v.p); }\n",
+                 es, es, es, ra, ra, ra);
+      break;
+    }
+    case LIR_ENSURE_EXIT: {
+      int es = in->u.ensure_slot;
+      buf_printf(b, "sp_rescue_sp = _lrsp%d; sp_inflight_cause = _lic%d; sp_unwind_restore(&_luw%d);\n",
+                 es, es, es);
+      break;
+    }
     default:
       assert(0 && "unhandled LirOp in emit_lir_inst");
       abort();
   }
 
+  if (nogc_guard) buf_puts(b, "  sp_lir_nogc_leave();\n");
   free(rd);
   free(ra);
   free(rb);
@@ -598,14 +635,23 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
     emit_lir_val_zero(c, v, b);
     buf_puts(b, ";\n");
   }
+  /* 1b. Declare ensure-region unwind/cause save slots at function top. */
+  for (int es = 0; es < fn->n_ensure_slots; es++) {
+    buf_printf(b, "  sp_unwind_state _luw%d = {0}; void *_lic%d = NULL; int _lrsp%d = 0;\n", es, es, es);
+    buf_printf(b, "  SP_GC_ROOT_RBVAL(_luw%d.value);\n", es);
+  }
+  int has_try = 0;
+  for (int bi = 0; bi < fn->nblocks; bi++)
+    if (fn->blocks[bi].term.kind == LIR_TERM_TRY) { has_try = 1; break; }
   /* 2. Shrink-wrap GC root registration (R3-5): when the prologue has no
         depth-1 roots and EVERY rooted physical home is defined & used strictly
         inside one non-entry terminal block `shrink_bb > 0` (e.g. recursive arm
         after an early leaf return like `bm_binary_trees#make_tree`), scope its
         SP_GC_ROOT calls inside `{ ... }` in that block so fast non-rooting
-        paths skip GC frame setup completely. */
+        paths skip GC frame setup completely. Disabled when has_try so all
+        roots are registered before setjmp. */
   int shrink_bb = -1;
-  if (!fn->has_prologue_roots && plan.n_physical_roots > 0) {
+  if (!fn->has_prologue_roots && !has_try && plan.n_physical_roots > 0) {
     int cand = -1, ok = 1;
     for (int i = 0; i < fn->nvals && ok; i++) {
       const LirVal *v = &fn->vals[i];
@@ -707,6 +753,13 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
           buf_printf(b, "      goto _bb%d;\n    }\n  }\n", bb->term.edge.target);
         }
         break;
+      case LIR_TERM_TRY:
+        buf_puts(b, "  sp_exc_check_depth();\n"
+                    "  sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n"
+                    "  sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;\n");
+        buf_printf(b, "  if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) goto _bb%d; else goto _bb%d;\n",
+                   bb->term.edge.target, bb->term.else_edge.target);
+        break;
       case LIR_TERM_RET:
         buf_puts(b, "  return ");
         emit_lir_expr(&ec, bb->term.ret_val, b);
@@ -714,6 +767,19 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
         break;
       case LIR_TERM_RET_VOID:
         buf_puts(b, "  return;\n");
+        break;
+      case LIR_TERM_RERAISE:
+        if (bb->term.ret_val >= 0) {
+          char *rv = lir_expr_str(&ec, bb->term.ret_val);
+          buf_printf(b, "  if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n"
+                        "  else { sp_Exception *_re = (sp_Exception *)%s.v.p; sp_pending_exc_obj = _re; sp_reraise_continues = 1; sp_raise_cls(_re->cls_name, _re->msg); }\n",
+                     rv);
+          free(rv);
+        }
+        else {
+          buf_puts(b, "  if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n"
+                      "  else { sp_pending_exc_obj = sp_exc_obj[sp_exc_top]; sp_bt_keep = 1; sp_raise_cls(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); }\n");
+        }
         break;
       case LIR_TERM_UNREACHABLE:
       case LIR_TERM_NONE:
@@ -891,7 +957,15 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           buf_puts(b, ")");
           break;
         }
-        case LIR_LOOP_POLL: buf_printf(b, "loop_poll(0x%x)", (unsigned)in->u.poll_flags); break;
+        case LIR_LOOP_POLL:        buf_printf(b, "loop_poll(0x%x)", (unsigned)in->u.poll_flags); break;
+        case LIR_EXC_POP:          buf_puts(b, "exc_pop"); break;
+        case LIR_EXC_LAND:         buf_puts(b, "exc_land"); break;
+        case LIR_EXC_MATCH_STD:    buf_puts(b, "exc_match_std"); break;
+        case LIR_EXC_RESCUE_ENTER: buf_puts(b, "exc_rescue_enter"); break;
+        case LIR_EXC_RESCUE_EXIT:  buf_puts(b, "exc_rescue_exit"); break;
+        case LIR_EXC_SAVE:         buf_puts(b, "exc_save"); break;
+        case LIR_ENSURE_ENTER:     buf_printf(b, "ensure_enter #%d, v%d", in->u.ensure_slot, in->a); break;
+        case LIR_ENSURE_EXIT:      buf_printf(b, "ensure_exit #%d", in->u.ensure_slot); break;
       }
       buf_puts(b, "\n");
     }
@@ -902,6 +976,12 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         buf_printf(b, "br v%d, ", bb->term.cond);
         lir_dump_edge(&bb->term.edge, b);
         buf_puts(b, ", ");
+        lir_dump_edge(&bb->term.else_edge, b);
+        break;
+      case LIR_TERM_TRY:
+        buf_puts(b, "try ");
+        lir_dump_edge(&bb->term.edge, b);
+        buf_puts(b, " catch ");
         lir_dump_edge(&bb->term.else_edge, b);
         break;
       case LIR_TERM_SWITCH:
@@ -915,6 +995,10 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         break;
       case LIR_TERM_RET:         buf_printf(b, "ret v%d", bb->term.ret_val); break;
       case LIR_TERM_RET_VOID:    buf_puts(b, "ret_void"); break;
+      case LIR_TERM_RERAISE:
+        if (bb->term.ret_val >= 0) buf_printf(b, "reraise v%d", bb->term.ret_val);
+        else buf_puts(b, "reraise");
+        break;
       case LIR_TERM_UNREACHABLE: buf_puts(b, "unreachable"); break;
       case LIR_TERM_NONE:        buf_puts(b, "<unterminated>"); break;
     }

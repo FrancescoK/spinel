@@ -8,6 +8,7 @@
 #include "builtin_names.h"
 #include "call_plan.h"
 #include "holder.h"
+#include "value_pos.h"
 #include "lir.h"
 #include <limits.h>
 #include <stdio.h>
@@ -21,6 +22,9 @@ typedef struct {
   int exit_bb;
   int want_val;
   Repr res_r;
+  int exc_depth;
+  int rescue_depth;
+  int ensure_active;
 } LirLoop;
 
 typedef struct {
@@ -29,11 +33,27 @@ typedef struct {
   Scope *scope;
   LirFunc *fn;
   int cur_bb;
+  int cur_unwind_bb;
+  int exc_depth;
+  int rescue_depth;
+  int in_ensure_body;
+  int ensure_active;
+  int ensure_bb;
+  int ensure_want_val;
+  Repr ensure_norm_r;
+  int ensure_exc_base;
+  int ensure_rescue_base;
   int failed;
   const char *reason;
   LirLoop loops[LIR_MAX_LOOP_DEPTH];
   int loop_depth;
 } LirBuild;
+
+static int lir_add_block(LirBuild *b) {
+  int bb = lir_new_block(b->fn);
+  b->fn->blocks[bb].unwind_bb = b->cur_unwind_bb;
+  return bb;
+}
 
 static int lir_fail(LirBuild *b, const char *reason) {
   if (!b->failed) {
@@ -76,6 +96,21 @@ static void lir_set_ret(LirBuild *b, int val, int node) {
   LirTerm *t = &b->fn->blocks[b->cur_bb].term;
   t->kind = (val >= 0) ? LIR_TERM_RET : LIR_TERM_RET_VOID;
   t->ret_val = val;
+  t->node = node;
+}
+
+static void lir_set_try(LirBuild *b, int try_bb, int catch_bb, int node) {
+  LirTerm *t = &b->fn->blocks[b->cur_bb].term;
+  t->kind = LIR_TERM_TRY;
+  lir_edge_set(&t->edge, try_bb, NULL, 0);
+  lir_edge_set(&t->else_edge, catch_bb, NULL, 0);
+  t->node = node;
+}
+
+static void lir_set_reraise(LirBuild *b, int saved_exc, int node) {
+  LirTerm *t = &b->fn->blocks[b->cur_bb].term;
+  t->kind = LIR_TERM_RERAISE;
+  t->ret_val = saved_exc;
   t->node = node;
 }
 
@@ -239,6 +274,28 @@ static int lower_const_nil_as(LirBuild *b, Repr r, int node) {
   int d = lir_new_val(b->fn, r);
   lir_emit(b->fn, b->cur_bb, LIR_CONST_NIL, d, node);
   return d;
+}
+
+static int lower_const_default_as(LirBuild *b, Repr r, int node) {
+  r = lir_val_repr(r);
+  if (r.kind == RK_SCALAR) {
+    if (r.as_ty == TY_INT) {
+      int d = lir_new_val(b->fn, r);
+      lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, d, node)->u.i = 0;
+      return d;
+    }
+    if (r.as_ty == TY_FLOAT) {
+      int d = lir_new_val(b->fn, r);
+      lir_emit(b->fn, b->cur_bb, LIR_CONST_FLOAT, d, node)->u.f = 0.0;
+      return d;
+    }
+    if (r.as_ty == TY_BOOL) {
+      int d = lir_new_val(b->fn, r);
+      lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, d, node)->u.i = 0;
+      return d;
+    }
+  }
+  return lower_const_nil_as(b, r, node);
 }
 
 static int lir_val_may_be_nil(const LirFunc *fn, int vid, int recv_non_nil);
@@ -681,9 +738,9 @@ static int lower_index_or_and_write(LirBuild *b, int id, int is_or, int want_val
   int tr = lower_truthy(b, cur_val, id);
   int cond = is_or ? lir_negate_bool(b, tr, id) : tr;
 
-  int write_bb = lir_new_block(b->fn);
-  int keep_bb  = lir_new_block(b->fn);
-  int merge_bb = lir_new_block(b->fn);
+  int write_bb = lir_add_block(b);
+  int keep_bb  = lir_add_block(b);
+  int merge_bb = lir_add_block(b);
 
   Repr res_n = repr_of(b->c, id);
   Repr res_r = slot_r;
@@ -805,9 +862,9 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
       if (!nabi.ret_void && lir_supported_repr(b->c, nret)) {
         int is_nil = lower_is_nil(b, rv, id);
         if (b->failed) return -1;
-        int nil_bb = lir_new_block(b->fn);
-        int hit_bb = lir_new_block(b->fn);
-        int merge_bb = lir_new_block(b->fn);
+        int nil_bb = lir_add_block(b);
+        int hit_bb = lir_add_block(b);
+        int merge_bb = lir_add_block(b);
         Repr res_r;
         int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
         if (b->failed) return -1;
@@ -1014,7 +1071,9 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
 
     case BP_ZERO_TEMPLATE: {
       if (ac != 0) return lir_fail(b, "zero-arity");
-      if (rr.as_ty == TY_INT && repr_of(b->c, id).big) return lir_fail(b, "int-wide");
+      Repr nr = repr_of(b->c, id);
+      if (nr.big || (row->result == TY_INT && (nr.kind == RK_BOXED || nr.as_ty != TY_INT)))
+        return lir_fail(b, "int-wide");
       int v = (rr.kind == RK_OPT) ? lower_opt_unwrap_recv(b, rv, written_nm, id) : rv;
       if (b->failed) return -1;
       Repr ret_r = lir_val_repr(repr_storage(b->c, row->result));
@@ -1176,9 +1235,9 @@ static int lower_int_case(LirBuild *b, int id, int want_val) {
 
   int switch_bb = b->cur_bb;
   int *arm_bbs = sp_xmalloc(sizeof(int) * (size_t)conds_n);
-  for (int i = 0; i < conds_n; i++) arm_bbs[i] = lir_new_block(b->fn);
-  int def_bb = lir_new_block(b->fn);
-  int merge_bb = lir_new_block(b->fn);
+  for (int i = 0; i < conds_n; i++) arm_bbs[i] = lir_add_block(b);
+  int def_bb = lir_add_block(b);
+  int merge_bb = lir_add_block(b);
   Repr res_r;
   int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
   if (b->failed) { free(arm_bbs); return -1; }
@@ -1233,6 +1292,209 @@ static int lower_int_case(LirBuild *b, int id, int want_val) {
   return merge_v;
 }
 
+/* Vertical exception-region spike:
+   1. `begin; body; rescue; handler; end` (bare StandardError rescue, no else/ensure/retry/binding)
+   2. `begin; body; ensure; cleanup; end` (non-nested, no rescue/else; deferred `return` inside
+      body carried via SSA block parameters on `ensure_bb` with zero C flag boilerplate). */
+static void lir_jmp_ensure(LirBuild *b, int kind, int exc_v, int ret_v, int norm_v, int node) {
+  int args[4];
+  int na = 0;
+  int kv = lir_new_val_ty(b, TY_INT);
+  lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, kv, node)->u.i = kind;
+  args[na++] = kv;
+  args[na++] = (exc_v >= 0) ? exc_v : lower_const_nil_as(b, repr_storage(b->c, TY_POLY), node);
+  if (!b->fn->abi.ret_void) {
+    Repr rr = lir_val_repr(b->fn->abi.ret);
+    args[na++] = (ret_v >= 0) ? lower_coerce(b, ret_v, rr, node) : lower_const_default_as(b, rr, node);
+  }
+  if (b->ensure_want_val) {
+    args[na++] = (norm_v >= 0) ? lower_coerce(b, norm_v, b->ensure_norm_r, node)
+                               : lower_const_default_as(b, b->ensure_norm_r, node);
+  }
+  if (b->failed) return;
+  lir_set_jmp(b, b->ensure_bb, args, na, node);
+}
+
+static int lower_begin_exc(LirBuild *b, int id, int want_val) {
+  int body_n   = nt_ref(b->nt, id, "statements");
+  int rescue_n = nt_ref(b->nt, id, "rescue_clause");
+  int else_n   = nt_ref(b->nt, id, "else_clause");
+  int ensure_n = nt_ref(b->nt, id, "ensure_clause");
+  if (else_n >= 0) return lir_fail(b, "begin-exc");
+  if (rescue_n >= 0 && ensure_n >= 0) return lir_fail(b, "begin-exc");
+  if (b->in_ensure_body) return lir_fail(b, "begin-exc");
+
+  if (rescue_n >= 0) {
+    int nexc = 0;
+    nt_arr(b->nt, rescue_n, "exceptions", &nexc);
+    if (nexc != 0 || nt_ref(b->nt, rescue_n, "reference") >= 0 ||
+        nt_ref(b->nt, rescue_n, "subsequent") >= 0 ||
+        vp_first_jump(b->nt, rescue_n, VJ_RETRY) >= 0)
+      return lir_fail(b, "begin-exc");
+
+    int catch_bb   = lir_add_block(b);
+    int rescue_bb  = lir_add_block(b);
+    int reraise_bb = lir_add_block(b);
+    int merge_bb   = lir_add_block(b);
+    Repr res_r;
+    int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
+    if (b->failed) return -1;
+
+    int sv_unwind = b->cur_unwind_bb;
+    b->cur_unwind_bb = catch_bb;
+    int try_bb = lir_add_block(b);
+    lir_set_try(b, try_bb, catch_bb, id);
+
+    b->cur_bb = try_bb;
+    b->exc_depth++;
+    int bv = lower_stmts(b, body_n, want_val);
+    b->exc_depth--;
+    b->cur_unwind_bb = sv_unwind;
+    if (b->failed) return -1;
+    int any_merge = 0;
+    if (!lir_terminated(b)) {
+      int mv = -1;
+      if (want_val) {
+        mv = (bv >= 0) ? lower_coerce(b, bv, res_r, id) : lower_const_nil_as(b, res_r, id);
+        if (b->failed) return -1;
+      }
+      lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, id);
+      lir_set_jmp1(b, merge_bb, mv, id);
+      any_merge = 1;
+    }
+
+    b->cur_bb = catch_bb;
+    lir_emit(b->fn, b->cur_bb, LIR_EXC_LAND, -1, id);
+    int matched = lir_new_val_ty(b, TY_BOOL);
+    lir_emit(b->fn, b->cur_bb, LIR_EXC_MATCH_STD, matched, rescue_n);
+    lir_set_branch(b, matched, rescue_bb, reraise_bb, rescue_n);
+
+    b->cur_bb = reraise_bb;
+    lir_set_reraise(b, -1, rescue_n);
+
+    b->cur_bb = rescue_bb;
+    lir_emit(b->fn, b->cur_bb, LIR_EXC_RESCUE_ENTER, -1, rescue_n);
+    b->rescue_depth++;
+    int rv = lower_stmts(b, nt_ref(b->nt, rescue_n, "statements"), want_val);
+    b->rescue_depth--;
+    if (b->failed) return -1;
+    if (!lir_terminated(b)) {
+      int mv = -1;
+      if (want_val) {
+        mv = (rv >= 0) ? lower_coerce(b, rv, res_r, id) : lower_const_nil_as(b, res_r, id);
+        if (b->failed) return -1;
+      }
+      lir_emit(b->fn, b->cur_bb, LIR_EXC_RESCUE_EXIT, -1, rescue_n);
+      lir_set_jmp1(b, merge_bb, mv, id);
+      any_merge = 1;
+    }
+
+    b->cur_bb = merge_bb;
+    if (!any_merge) lir_set_unreachable(b, id);
+    return merge_v;
+  }
+
+  /* `begin; body; ensure; cleanup; end` */
+  if (b->ensure_active || g_debug) return lir_fail(b, "begin-exc");
+  int ens_stmts = nt_ref(b->nt, ensure_n, "statements");
+  if (ens_stmts >= 0 && vp_first_jump(b->nt, ens_stmts, VJ_ALL) >= 0)
+    return lir_fail(b, "begin-exc");
+
+  int catch_bb   = lir_add_block(b);
+  int ensure_bb  = lir_add_block(b);
+  int after_bb   = lir_add_block(b);
+  int ret_bb     = lir_add_block(b);
+  int reraise_bb = lir_add_block(b);
+
+  Repr norm_r = {0};
+  int after_v = lir_merge_param(b, id, want_val, after_bb, &norm_r);
+  if (b->failed) return -1;
+  int has_norm = (after_v >= 0);
+
+  int p_kind = lir_block_add_param(b->fn, ensure_bb, repr_storage(b->c, TY_INT));
+  int p_exc  = lir_block_add_param(b->fn, ensure_bb, repr_storage(b->c, TY_POLY));
+  int p_ret  = !b->fn->abi.ret_void ? lir_block_add_param(b->fn, ensure_bb, lir_val_repr(b->fn->abi.ret)) : -1;
+  int p_val  = has_norm ? lir_block_add_param(b->fn, ensure_bb, norm_r) : -1;
+
+  int sv_unwind = b->cur_unwind_bb;
+  b->cur_unwind_bb = catch_bb;
+  int try_bb = lir_add_block(b);
+  lir_set_try(b, try_bb, catch_bb, id);
+
+  b->ensure_active      = 1;
+  b->ensure_bb          = ensure_bb;
+  b->ensure_want_val    = has_norm;
+  b->ensure_norm_r      = norm_r;
+  b->ensure_exc_base    = b->exc_depth;
+  b->ensure_rescue_base = b->rescue_depth;
+
+  b->cur_bb = try_bb;
+  b->exc_depth++;
+  int bv = lower_stmts(b, body_n, has_norm);
+  b->exc_depth--;
+  b->cur_unwind_bb = sv_unwind;
+  if (b->failed) { b->ensure_active = 0; return -1; }
+  int norm_reached = 0;
+  if (!lir_terminated(b)) {
+    int nv = -1;
+    if (has_norm) {
+      nv = (bv >= 0) ? lower_coerce(b, bv, norm_r, id) : lower_const_nil_as(b, norm_r, id);
+      if (b->failed) { b->ensure_active = 0; return -1; }
+    }
+    lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, id);
+    lir_jmp_ensure(b, 0, -1, -1, nv, id);
+    if (b->failed) { b->ensure_active = 0; return -1; }
+    norm_reached = 1;
+  }
+  b->ensure_active = 0;
+
+  b->cur_bb = catch_bb;
+  lir_emit(b->fn, b->cur_bb, LIR_EXC_LAND, -1, id);
+  int sv = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+  lir_emit(b->fn, b->cur_bb, LIR_EXC_SAVE, sv, id);
+  b->ensure_want_val = has_norm;
+  b->ensure_norm_r   = norm_r;
+  b->ensure_bb       = ensure_bb;
+  lir_jmp_ensure(b, 2, sv, -1, -1, id);
+  if (b->failed) return -1;
+
+  b->cur_bb = ensure_bb;
+  int eslot = b->fn->n_ensure_slots++;
+  LirInst *eent = lir_emit(b->fn, b->cur_bb, LIR_ENSURE_ENTER, -1, ensure_n);
+  eent->a = p_exc;
+  eent->u.ensure_slot = eslot;
+  b->in_ensure_body++;
+  lower_stmts(b, ens_stmts, 0);
+  b->in_ensure_body--;
+  if (b->failed) return -1;
+  if (!lir_terminated(b)) {
+    LirInst *eext = lir_emit(b->fn, b->cur_bb, LIR_ENSURE_EXIT, -1, ensure_n);
+    eext->u.ensure_slot = eslot;
+    LirTerm *st = &b->fn->blocks[b->cur_bb].term;
+    st->kind = LIR_TERM_SWITCH;
+    st->cond = p_kind;
+    st->node = ensure_n;
+    lir_edge_set(&st->edge, reraise_bb, NULL, 0);
+    if (norm_reached) {
+      if (has_norm) lir_term_add_case(st, 0, after_bb, &p_val, 1);
+      else lir_term_add_case(st, 0, after_bb, NULL, 0);
+    }
+    lir_term_add_case(st, 1, ret_bb, NULL, 0);
+  }
+
+  b->cur_bb = ret_bb;
+  for (int i = 0; i < b->exc_depth; i++) lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, ensure_n);
+  for (int i = 0; i < b->rescue_depth; i++) lir_emit(b->fn, b->cur_bb, LIR_EXC_RESCUE_EXIT, -1, ensure_n);
+  lir_set_ret(b, p_ret, ensure_n);
+
+  b->cur_bb = reraise_bb;
+  lir_set_reraise(b, p_exc, ensure_n);
+
+  b->cur_bb = after_bb;
+  if (!norm_reached) lir_set_unreachable(b, id);
+  return after_v;
+}
+
 /* ---- Main Expression & Statement Lowerer ---- */
 
 static int lower_expr(LirBuild *b, int id, int want_val) {
@@ -1247,7 +1509,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       if (nt_ref(b->nt, id, "rescue_clause") >= 0 ||
           nt_ref(b->nt, id, "ensure_clause") >= 0 ||
           nt_ref(b->nt, id, "else_clause") >= 0)
-        return lir_fail(b, "begin-exc");
+        return lower_begin_exc(b, id, want_val);
       return lower_stmts(b, nt_ref(b->nt, id, "statements"), want_val);
     case NK_IntegerNode: {
       if (nt_str(b->nt, id, "bigval")) return lir_fail(b, "bigint-lit");
@@ -1359,8 +1621,8 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       Repr sr = b->fn->vals[cur].repr;
       int tr = lower_truthy(b, cur, id);
       int cond = is_or ? lir_negate_bool(b, tr, id) : tr;
-      int write_bb = lir_new_block(b->fn);
-      int merge_bb = lir_new_block(b->fn);
+      int write_bb = lir_add_block(b);
+      int merge_bb = lir_add_block(b);
       int merge_v = want_val ? lir_block_add_param(b->fn, merge_bb, sr) : -1;
       LirTerm *br = &b->fn->blocks[b->cur_bb].term;
       br->kind = LIR_TERM_BRANCH;
@@ -1468,9 +1730,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       if (b->failed) return -1;
       if (k == NK_UnlessNode) cond = lir_negate_bool(b, cond, pred_n);
 
-      int then_bb = lir_new_block(b->fn);
-      int else_bb = lir_new_block(b->fn);
-      int merge_bb = lir_new_block(b->fn);
+      int then_bb = lir_add_block(b);
+      int else_bb = lir_add_block(b);
+      int merge_bb = lir_add_block(b);
       Repr res_r;
       int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
       if (b->failed) return -1;
@@ -1511,9 +1773,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       int cond = lower_truthy(b, lv, id);
       if (b->failed) return -1;
 
-      int rhs_bb = lir_new_block(b->fn);
-      int sc_bb  = lir_new_block(b->fn);
-      int merge_bb = lir_new_block(b->fn);
+      int rhs_bb = lir_add_block(b);
+      int sc_bb  = lir_add_block(b);
+      int merge_bb = lir_add_block(b);
       Repr res_r;
       int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
       if (b->failed) return -1;
@@ -1541,9 +1803,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       if (b->loop_depth >= LIR_MAX_LOOP_DEPTH) return lir_fail(b, "loop-depth");
       int pred_n = nt_ref(b->nt, id, "predicate");
       int body_n = nt_ref(b->nt, id, "statements");
-      int hdr_bb  = lir_new_block(b->fn);
-      int body_bb = lir_new_block(b->fn);
-      int exit_bb = lir_new_block(b->fn);
+      int hdr_bb  = lir_add_block(b);
+      int body_bb = lir_add_block(b);
+      int exit_bb = lir_add_block(b);
 
       Repr res_r;
       int exit_v = lir_merge_param(b, id, want_val, exit_bb, &res_r);
@@ -1553,7 +1815,8 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
 
       /* Register loop lexical owner BEFORE lowering predicate so `break` and
          `next` inside the loop condition bind to THIS loop (Review 2 §1). */
-      b->loops[b->loop_depth++] = (LirLoop){ hdr_bb, exit_bb, want_val, res_r };
+      b->loops[b->loop_depth++] = (LirLoop){ hdr_bb, exit_bb, want_val, res_r,
+                                             b->exc_depth, b->rescue_depth, b->ensure_active };
 
       b->cur_bb = hdr_bb;
       {
@@ -1573,7 +1836,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
         if (b->failed) { b->loop_depth--; return -1; }
         if (k == NK_UntilNode) cond = lir_negate_bool(b, cond, pred_n);
         if (want_val) {
-          int nil_exit_bb = lir_new_block(b->fn);
+          int nil_exit_bb = lir_add_block(b);
           lir_set_branch(b, cond, body_bb, nil_exit_bb, id);
           b->cur_bb = nil_exit_bb;
           int nv = lower_const_nil_as(b, res_r, id);
@@ -1597,6 +1860,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
     case NK_BreakNode: {
       if (b->loop_depth <= 0) return lir_fail(b, "break-outer");
       const LirLoop *lp = &b->loops[b->loop_depth - 1];
+      if (b->ensure_active != lp->ensure_active || b->exc_depth != lp->exc_depth ||
+          b->rescue_depth != lp->rescue_depth)
+        return lir_fail(b, "jump-across-exc");
       int args_n = nt_ref(b->nt, id, "arguments");
       int ac = 0;
       const int *av = args_n >= 0 ? nt_arr(b->nt, args_n, "arguments", &ac) : NULL;
@@ -1619,34 +1885,51 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
     }
     case NK_NextNode: {
       if (b->loop_depth <= 0 || nt_ref(b->nt, id, "arguments") >= 0) return lir_fail(b, "next-outer");
-      lir_set_jmp(b, b->loops[b->loop_depth - 1].header_bb, NULL, 0, id);
+      const LirLoop *lp = &b->loops[b->loop_depth - 1];
+      if (b->ensure_active != lp->ensure_active || b->exc_depth != lp->exc_depth ||
+          b->rescue_depth != lp->rescue_depth)
+        return lir_fail(b, "jump-across-exc");
+      lir_set_jmp(b, lp->header_bb, NULL, 0, id);
       return -1;
     }
     case NK_ReturnNode: {
+      if (b->in_ensure_body) return lir_fail(b, "return-in-ensure");
       int args_n = nt_ref(b->nt, id, "arguments");
       int ac = 0;
       const int *av = args_n >= 0 ? nt_arr(b->nt, args_n, "arguments", &ac) : NULL;
       if (ac > 1) return lir_fail(b, "return-arity");
+      int rv = -1;
       if (b->fn->abi.ret_void) {
         if (ac == 1) {
           lower_expr(b, av[0], 0);
           if (b->failed || lir_terminated(b)) return -1;
         }
-        lir_set_ret(b, -1, id);
-        return -1;
-      }
-      Repr ret_r = lir_val_repr(b->fn->abi.ret);
-      int rv;
-      if (ac == 0) {
-        rv = lower_const_nil_as(b, ret_r, id);
       }
       else {
-        if (nt_kind(b->nt, av[0]) == NK_SplatNode) return lir_fail(b, "return-splat");
-        rv = lower_val(b, av[0]);
-        if (b->failed || lir_terminated(b)) return -1;
-        rv = lower_coerce(b, rv, ret_r, id);
+        Repr ret_r = lir_val_repr(b->fn->abi.ret);
+        if (ac == 0) {
+          rv = lower_const_nil_as(b, ret_r, id);
+        }
+        else {
+          if (nt_kind(b->nt, av[0]) == NK_SplatNode) return lir_fail(b, "return-splat");
+          rv = lower_val(b, av[0]);
+          if (b->failed || lir_terminated(b)) return -1;
+          rv = lower_coerce(b, rv, ret_r, id);
+        }
+        if (b->failed) return -1;
       }
-      if (b->failed) return -1;
+      if (b->ensure_active) {
+        for (int i = b->ensure_exc_base; i < b->exc_depth; i++)
+          lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, id);
+        for (int i = b->ensure_rescue_base; i < b->rescue_depth; i++)
+          lir_emit(b->fn, b->cur_bb, LIR_EXC_RESCUE_EXIT, -1, id);
+        lir_jmp_ensure(b, 1, -1, rv, -1, id);
+        return -1;
+      }
+      for (int i = 0; i < b->exc_depth; i++)
+        lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, id);
+      for (int i = 0; i < b->rescue_depth; i++)
+        lir_emit(b->fn, b->cur_bb, LIR_EXC_RESCUE_EXIT, -1, id);
       lir_set_ret(b, rv, id);
       return -1;
     }
@@ -1670,9 +1953,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
         int is_nil = lower_is_nil(b, rv, id);
         if (b->failed) return -1;
 
-        int nil_bb = lir_new_block(b->fn);
-        int call_bb = lir_new_block(b->fn);
-        int merge_bb = lir_new_block(b->fn);
+        int nil_bb = lir_add_block(b);
+        int call_bb = lir_add_block(b);
+        int merge_bb = lir_add_block(b);
         Repr res_r;
         int merge_v = lir_merge_param(b, id, want_val, merge_bb, &res_r);
         if (b->failed) return -1;
@@ -1713,20 +1996,19 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
     if (reason_out) *reason_out = "no-body";
     return NULL;
   }
-  if (g_promote_mode) {
-    if (reason_out) *reason_out = "promote";
-    return NULL;
-  }
 
   ScopeAbi abi = repr_scope_abi(c, s->idx);
-  if (s->yields || s->is_proc_form || s->is_lowered_yield || s->is_ext_entry ||
-      s->entry != ENTRY_NONE || s->env_host || s->has_env_child ||
-      !abi.plain_positional || s->cs_synth || s->ret_rbs_cont ||
-      s->ret_rbs_seeded ||
-      abi.takes_self_cls || abi.has_blk_param ||
-      (abi.takes_self && abi.self_kind != SA_SELF_PTR) ||
-      scope_reads_callee(c, s->idx) || scope_creates_returning_proc(c, s->idx)) {
-    if (reason_out) *reason_out = "entry-abi";
+  const char *abi_refusal = NULL;
+  if (s->yields || s->is_proc_form || s->is_lowered_yield) abi_refusal = "entry-yield";
+  else if (s->env_host || s->has_env_child) abi_refusal = "entry-env";
+  else if (!abi.plain_positional) abi_refusal = "entry-params";
+  else if (abi.has_blk_param) abi_refusal = "entry-blk";
+  else if (abi.takes_self_cls || (abi.takes_self && abi.self_kind != SA_SELF_PTR)) abi_refusal = "entry-self";
+  else if (s->cs_synth || s->is_ext_entry || s->entry != ENTRY_NONE) abi_refusal = "entry-synth";
+  else if (s->ret_rbs_cont || s->ret_rbs_seeded) abi_refusal = "entry-rbs";
+  else if (scope_reads_callee(c, s->idx) || scope_creates_returning_proc(c, s->idx)) abi_refusal = "entry-callee";
+  if (abi_refusal) {
+    if (reason_out) *reason_out = abi_refusal;
     return NULL;
   }
   if (s->class_id >= 0 &&
@@ -1736,7 +2018,8 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
   }
   for (int i = 0; i < s->nlocals; i++) {
     LocalVar *lv = &s->locals[i];
-    if (lv->is_cell || lv->type == TY_BIGINT || (lv->name && strlen(lv->name) >= LIR_MAX_C_NAME_LEN)) {
+    if (lv->is_cell || lv->type == TY_BIGINT || repr_of_slot(c, lv).big ||
+        (lv->name && strlen(lv->name) >= LIR_MAX_C_NAME_LEN)) {
       if (reason_out) *reason_out = "local-slot";
       return NULL;
     }
@@ -1769,6 +2052,7 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
   b.nt = c->nt;
   b.scope = s;
   b.fn = fn;
+  b.cur_unwind_bb = -1;
   b.cur_bb = lir_new_block(fn);
 
   int res = lower_stmts(&b, s->body, !abi.ret_void);
