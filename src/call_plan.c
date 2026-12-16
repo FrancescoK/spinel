@@ -6443,7 +6443,26 @@ CtorPlan cplan_ctor(Compiler *c, int id, int ci, int allow_reopen_builtin) {
   else if (cl->nsub_root > 0 && cp.initm < 0) cp.kind = CK_NATIVE_SUB;
   else if (cp.is_module) cp.kind = CK_MODULE;
   else cp.kind = CK_OBJECT;
+  cp.direct_new = (unsigned)(cp.kind == CK_OBJECT && cp.run == CTOR_NEW &&
+      !cp.is_value && !cp.is_native && !cl->is_data && !cl->is_singleton_of &&
+      cl->nsub_root <= 0 && cl->ary_root <= 0 && !io_family_class(c, ci));
   return cp;
+}
+/* See call_plan.h. */
+int cplan_direct_new(Compiler *c, int id, CtorPlan *out) {
+  const char *nm = nt_str(c->nt, id, "name");
+  if (!is_new_name(nm)) return -1;
+  int own = 0;
+  int ci = cplan_new_class(c, id, &own);
+  if (ci < 0 || ci >= c->nclasses || own != 0) return -1;
+  if (nt_str(c->nt, id, "vis_enforce") || dedit_site_pending(c, id) ||
+      !cplan_cmethod_visible(c, id, ci, "new") ||
+      cplan_own_allocate(c, id, ci) || cplan_rt_site(c, ci))
+    return -1;
+  CtorPlan cp = cplan_ctor(c, id, ci, 1);
+  if (!cp.direct_new) return -1;
+  if (out) *out = cp;
+  return ci;
 }
 /* See call_plan.h. */
 int cplan_init_poly_entry(Compiler *c, int ci) {
@@ -22341,6 +22360,7 @@ const LocalVar *cplan_top_def_cell(Compiler *c, int call, const char *name) {
 }
 
 CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name) {
+<<<<<<< HEAD
   CplanNilLookup r = { -1, CNL_NONE, -1 };
   if (!name) return r;
   int v = -1;
@@ -22355,6 +22375,22 @@ CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name) {
   else if (k == comp_core_class(c, CORE_KERNEL)) r.owner = CNL_KERNEL;
   else if (k == comp_core_class(c, CORE_BASIC_OBJECT)) r.owner = CNL_BASIC_OBJECT;
   return r;
+=======
+  int vis = SP_VIS_PUBLIC;
+  int mi = cplan_root_method(c, call, core_class_name(CORE_NILCLASS), name, &vis);
+  if (mi < 0) return (CplanNilLookup){ -1, SP_VIS_PUBLIC, CNL_NONE };
+  int k = c->scopes[mi].class_id;
+  CplanNilOwner owner = CNL_OTHER;
+  if (k >= 0 && k == comp_core_class(c, CORE_NILCLASS)) owner = CNL_NILCLASS;
+  else if (k >= 0 && k == comp_core_class(c, CORE_OBJECT)) owner = CNL_OBJECT;
+  return (CplanNilLookup){ mi, vis, owner };
+}
+
+int cplan_nil_program_method(Compiler *c, int call, const char *name, int *nilcls) {
+  CplanNilLookup p = cplan_nil_lookup(c, call, name);
+  *nilcls = p.owner == CNL_NILCLASS;
+  return *nilcls || p.owner == CNL_OBJECT ? p.mi : -1;
+>>>>>>> 1d3f98ddb1 (lir: v3 snapshot)
 }
 
 /* nil's answer to respond_to?(name) by a method of the program's: the

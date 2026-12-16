@@ -1242,8 +1242,15 @@ typedef struct {
   unsigned is_struct:1; /* Struct / Data record class */
   unsigned is_exc:1;    /* user exception subclass */
   unsigned is_module:1; /* module (not instantiable via Class#new) */
+  unsigned direct_new:1;/* plain heap sp_<Cls>_new(...) (CK_OBJECT + CTOR_NEW, no record/data/value/native/embedded subclass) */
 } CtorPlan;
 CtorPlan cplan_ctor(Compiler *c, int id, int ci, int allow_reopen_builtin);
+/* If call site `id` is a plain, public, direct `sp_<Cls>_new(...)` call for
+   an ordinary heap-allocated user class (no user `def self.new`, custom
+   `allocate`, runtime-hooked/struct/data/value/native/exception/reopened
+   builtin class, and `CTOR_NEW` run plan), returns the class index >= 0 and
+   populates *out (if non-NULL). Otherwise returns -1. */
+int cplan_direct_new(Compiler *c, int id, CtorPlan *out);
 /* The ar = -1 (`*r, **k`) version entry for class ci's initialize, if one was
    built (used by boxed Data#with dispatch); -1 if none. */
 int cplan_init_poly_entry(Compiler *c, int ci);
@@ -2259,6 +2266,7 @@ int cplan_nil(Compiler *c, int id);
    whose nil slot a call tests? */
 int cplan_nil_thread_kind(TyKind t);
 int cplan_nil_answer_served(Compiler *c, int id);   /* codegen_call.c: nil's answer has the call's type */
+<<<<<<< HEAD
 typedef enum {
   CNL_NONE = 0,
   CNL_NILCLASS,
@@ -2279,6 +2287,18 @@ typedef struct {
    its Scope index, owner, and visibility independently of the receiver's
    physical representation. */
 CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name);
+=======
+/* Which program definition would a known nil reach? Independent of the
+   receiver's representation and of whether a particular backend can serve
+   its result. A negative mi still permits a builtin. */
+typedef enum { CNL_NONE, CNL_NILCLASS, CNL_OBJECT, CNL_OTHER } CplanNilOwner;
+typedef struct { int mi, visibility; CplanNilOwner owner; } CplanNilLookup;
+CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name);
+/* The program's method call `call` runs for a nil receiver: NilClass's,
+   else Object's (-1 for none, or one only Kernel, BasicObject or the top
+   level gives it); *nilcls whether it is NilClass's. */
+int cplan_nil_program_method(Compiler *c, int call, const char *name, int *nilcls);
+>>>>>>> 1d3f98ddb1 (lir: v3 snapshot)
 /* nil's answer to respond_to?(name) by the first method of the program's
    on NilClass, Object, Kernel or BasicObject (-1 for none; 0 when an undef
    hides it). include_all is 1 or 0 when known, -1 when only the run time

@@ -275,6 +275,28 @@ typedef unsigned long long BopKinds;
 #define BOP_K(k) (1ULL << (k))
 _Static_assert(TY_ENV < 64, "a BopKinds set holds a bit per TyKind");
 
+/* Explicit Layer 1 primitive ID and LIR contract flags on BuiltinOp rows so
+   Layer 2 lowers directly from selected rows without matching method names
+   or inspecting C template text. */
+typedef enum {
+  BP_NONE = 0,
+  BP_NEG, BP_BNOT,
+  BP_ADD, BP_SUB, BP_MUL, BP_DIV, BP_MOD,
+  BP_BAND, BP_BOR, BP_BXOR, BP_SHL, BP_SHR,
+  BP_EQ, BP_NE, BP_LT, BP_LE, BP_GT, BP_GE,
+  BP_STR_PLUS, BP_STR_LEN,
+  BP_ARR_LEN, BP_ARR_EMPTY, BP_ARR_FIRST, BP_ARR_LAST,
+  BP_ARR_GET, BP_ARR_SET, BP_ARR_PUSH,
+  BP_HASH_LEN, BP_HASH_EMPTY, BP_HASH_GET, BP_HASH_SET,
+  BP_ZERO_TEMPLATE
+} BopPrim;
+enum {
+  BOP_LIR_NO_GC        = 1u, /* proved allocation- and GC-free */
+  BOP_LIR_PROTECT_RECV = 2u, /* caller must root receiver across call */
+  BOP_LIR_PROTECT_ARG0 = 4u, /* caller must root arg0 across call */
+  BOP_LIR_RECV_CSTR    = 8u  /* BOPE_TEMPLATE $r on TY_STRING expects const char * */
+};
+
 typedef struct BuiltinOp {
   TyKind recv;            /* receiver kind the row applies to */
   const char *name;
@@ -297,6 +319,8 @@ typedef struct BuiltinOp {
                              (io/console), or NULL for the core's: the row
                              answers only where the program has it
                              (sp_feature_enabled) */
+  BopPrim prim;           /* Layer 2 primitive ID, or BP_NONE */
+  unsigned char lir_flags;/* BOP_LIR_* GC / operand-survival / CSTR flags */
 } BuiltinOp;
 
 /* The row answers for a boxed (poly) receiver too, behind a run-time class

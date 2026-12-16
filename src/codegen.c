@@ -2,6 +2,8 @@
 #include <ctype.h>
 #include "codegen_internal.h"
 #include "order_plan.h"
+#include "lir.h"
+static Buf g_lir_dump_buf;
 #include "call_plan.h"
 #include "method_table_check.h"
 #include "implied_calls.h"
@@ -9724,7 +9726,30 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     if (pl && pl->rbs_box && pl->type == TY_POLY)
       buf_printf(b, "    sp_rbs_need_box(lv_%s, %d);\n", rename_local(s->pnames[pi]), pl->rbs_box);
   }
-  if (is_void) {
+  int lir_done = 0;
+  if (g_opt_lir || g_dump_lir || g_lir_trace) {
+    const char *lir_reason = pr_frame ? "pr-frame" : NULL;
+    LirFunc *lfn = lir_reason ? NULL : lir_lower_method(c, s, &lir_reason);
+    if (lfn) {
+      lir_compute_gc_roots(c, lfn);
+      if (g_dump_lir) lir_dump_func(c, lfn, &g_lir_dump_buf);
+      if (g_opt_lir) {
+        lir_emit_c(c, lfn, b);
+        lir_done = 1;
+      }
+      lir_func_free(lfn);
+    }
+    if (g_lir_trace) {
+      fprintf(stderr, "method %s entry=%s backend=%s reason=%s\n",
+              s->name ? s->name : "?", mc_method(c, s),
+              lir_done ? "lir" : (lir_reason ? "legacy" : "shadow"),
+              lir_reason ? lir_reason : "-");
+    }
+  }
+  if (lir_done) {
+    /* LIR emitted the complete body and return(s). */
+  }
+  else if (is_void) {
     emit_stmts(c, s->body, b, 1);
     if (pr_frame) { buf_puts(b, "    }\n  _pr_done: ;\n  sp_proc_ret_head = _h.prev;\n"); }
   }
@@ -30396,12 +30421,15 @@ char *codegen_program(const NodeTable *nt) {
   /* --dump-order: the record, printed the same way */
   char *order_text = g_dump_order ? order_dump(c) : NULL;
   if (g_check_traits) exit(ty_traits_check(c) ? 1 : 0);
+  if (g_check_lir_verify) exit(lir_verify_self_test(c) ? 1 : 0);
   g_scopes_settled = 1;   /* scope_is_shadowed may answer from its table now */
   comp_freeze_top_level_names(c);
   g_spliced_known = 0;
   if (g_spliced) memset(g_spliced, 0, (size_t)g_spliced_n);
   mc_number_versions(c);
   mc_resolve_clashes(c);   /* two methods spelling one C name get two */
+  free(g_lir_dump_buf.p);
+  memset(&g_lir_dump_buf, 0, sizeof g_lir_dump_buf);
   /* From here on a yield reads the type of the block spliced at THIS site,
      not the union the node cache holds across sites (#3784). Installed after
      analysis so the fixpoint keeps seeing the cache unchanged. */
@@ -31393,9 +31421,10 @@ char *codegen_program(const NodeTable *nt) {
     comp_free(c);
     return sp_xstrdup("");
   }
-  if (repr_text || order_text) {
+  if (repr_text || order_text || g_dump_lir) {
     if (repr_text) fputs(repr_text, stdout);
     if (order_text) fputs(order_text, stdout);
+    if (g_dump_lir && g_lir_dump_buf.p) fputs(g_lir_dump_buf.p, stdout);
     exit(0);
   }
   if (g_plan_check) ucall_report(c);

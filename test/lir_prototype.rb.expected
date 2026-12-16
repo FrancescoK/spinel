@@ -1,0 +1,123 @@
+verifier_self_test=true
+=== lowered funcs (50) ===
+fn sp_Counter_initialize(self: Counter, base: int, label: string) -> void  # vals=2 blocks=1 roots=0
+fn sp_Counter_add_and_tag(self: Counter, delta: int, suffix: string) -> int  # vals=10 blocks=1 roots=1
+fn sp_Counter_total(self: Counter) -> int  # vals=1 blocks=1 roots=0
+fn sp_Counter_label(self: Counter) -> string  # vals=1 blocks=1 roots=0
+fn sp_Counter_total_set(self: Counter, v: int) -> int  # vals=2 blocks=1 roots=0
+fn sp_Counter_secret_val(self: Counter) -> int  # vals=3 blocks=1 roots=0
+fn sp_PrivNew_initialize(self: PrivNew, x: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_PrivNew_x(self: PrivNew) -> int  # vals=1 blocks=1 roots=0
+fn sp_MaybeArr_initialize(self: MaybeArr, fill: bool) -> void  # vals=5 blocks=3 roots=1
+fn sp_MaybeArr_safe_nav_and_sc(self: MaybeArr, flag: bool) -> poly_array  # vals=34 blocks=10 roots=6
+fn sp_MaybeArr_raw_size(self: MaybeArr) -> int  # vals=2 blocks=1 roots=0
+fn sp_arith_and_flow(n: int) -> int  # vals=22 blocks=6 roots=0
+fn sp_unless_until_and_ops(flag: bool, x: int) -> poly  # vals=33 blocks=6 roots=4
+fn sp_expr_hash_set_order(h: int_int_hash, x: int) -> int_array  # vals=16 blocks=1 roots=2
+fn sp_rb_hash_or_and_write_order(h: int_int_hash, x: int) -> int_array  # vals=49 blocks=7 roots=4
+fn sp_rb_hash_lit_side_effect_key() -> int_array  # vals=35 blocks=1 roots=6
+fn sp_rb_array_index_or_write(a: int_array, idx: int) -> int_array  # vals=31 blocks=5 roots=3
+fn sp_object_and_direct_call(seed: int) -> poly_array  # vals=22 blocks=1 roots=12
+fn sp_and_write_miss_and_nil_store(h: int_int_hash, a: int_array) -> poly_array  # vals=76 blocks=5 roots=20
+fn sp_post_test_loop_once() -> int  # vals=6 blocks=4 roots=0
+fn sp_rb_float_assign_returns_rhs(f: poly_array) -> poly_array  # vals=10 blocks=1 roots=4
+fn sp_rb_unbox_across_live_gc(flag: bool, x: poly) -> string  # vals=16 blocks=7 roots=4
+fn sp_eq_miss(a: int_array) -> poly_array  # vals=41 blocks=1 roots=7
+fn sp_opt_add_miss(a: int_array) -> int  # vals=6 blocks=1 roots=0
+fn sp_rb_float_inf_and_int_min() -> poly_array  # vals=11 blocks=1 roots=5
+fn sp_setter_returns_rhs(c: Counter) -> int_array  # vals=6 blocks=1 roots=1
+fn sp_shift_checked(x: int, n: int) -> int_array  # vals=7 blocks=1 roots=1
+fn sp_early_return_in_expr() -> int  # vals=2 blocks=1 roots=0
+fn sp_opt_return_lookup(h: int_int_hash, k: int) -> opt int  # vals=3 blocks=1 roots=0
+fn sp_gvar_slot_ops(n: int) -> int_array  # vals=11 blocks=3 roots=1
+fn sp_rb_int_case_switch(x: int) -> int  # vals=13 blocks=6 roots=0
+fn sp_both_arms_return_if(flag: bool, n: int) -> int  # vals=7 blocks=3 roots=0
+fn sp_rb_builtin_ops_demo(n: int, f: float, s: string, a: int_array, h: str_int_hash) -> poly_array  # vals=44 blocks=1 roots=14
+fn sp_while_break_val(limit: int) -> poly_array  # vals=20 blocks=6 roots=3
+fn sp_OptIvar_set(self: OptIvar, flag: bool, n: int) -> void  # vals=3 blocks=3 roots=0
+fn sp_OptIvar_get(self: OptIvar) -> opt int  # vals=1 blocks=1 roots=0
+fn sp_IvarTrack_set_x(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_IvarTrack_set_y(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_NumEq_initialize(self: NumEq, v: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_NumEq_v(self: NumEq) -> int  # vals=1 blocks=1 roots=0
+fn sp_CmpBox_initialize(self: CmpBox, v: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_CmpBox_v(self: CmpBox) -> int  # vals=1 blocks=1 roots=0
+fn sp_CmpBox__lt_set_gt(self: CmpBox, o: CmpBox) -> int  # vals=4 blocks=1 roots=0
+fn sp_set_unseeded_g(n: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_rb_get_unseeded_g() -> opt int  # vals=1 blocks=1 roots=0
+fn sp_write_defined_g(n: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_rb_caller_roots_chain(a: string, b: string) -> int  # vals=8 blocks=1 roots=3
+fn sp_rb_float_inline_edge_cases() -> float_array  # vals=15 blocks=1 roots=1
+fn sp_void_container_literals(a: string, b: string) -> int  # vals=19 blocks=1 roots=6
+fn sp_layer1_bop_templates(n: int, f: float, s: string) -> poly_array  # vals=50 blocks=1 roots=17
+has_computed_roots=true
+strict_ssa_no_mov=true
+has_block_params=true
+has_switch=true
+has_call_op=true
+has_opt_return=true
+has_gvar_slot=true
+has_atomic_alloc=true
+no_dead_or_trampoline_blocks=true
+compile_ok=true
+gc_stress2_match=true
+=== runtime output ===
+[:arith, 44]
+[:ops_t, [24, true, -1]]
+[:ops_f, -6]
+[:sc_t, [25, 31, 30, 3, false]]
+[:sc_f, [false, true, 10, nil, true]]
+[:hset, [3, 3, 0, 2]]
+[:hiow, [3, 10, 4, 4, 3, 2]]
+[:hlit, [3, 5, 2]]
+[:aiow, [42, 5, 42, 9]]
+[:obj, [108, 116, 112, "hi!?"]]
+[:and_nil, [nil, nil, nil, nil, 4, nil, 10, nil, 20]]
+[:post_loop, 1]
+[:flt_rhs, true, [3, 3]]
+[:unbox_gc, "keep_me_yes", "keep_me_no"]
+[:eq_miss, [false, true, false, true, true, true], :caught_opt_nomethod]
+[:nil_recv, 3, :caught_nil]
+[:edge_lit, [Infinity, -9223372036854775808, -0.0, -Infinity], [64, 4], [4, 64]]
+[:setter_vis, [77, 77], [:priv_err, :new_err, 5]]
+[:edge_fb, [false, true, false, true], 10]
+[:edge_hk, [10], [nil]]
+[:fb, 5, -1]
+[:opt_ret, 42, nil]
+[:gvar, [5, 5], [12, 12]]
+[:switch, 11, 21, 1000, 105, 0]
+[:both_ret, 20, 13]
+[:builtins, [4, false, true, false, 2.5, false, 3, false, false, 10, -4, false, 1]]
+[:while_val, [30, 3], [nil, 2]]
+[:opt_ivar, nil, 42]
+[:delegated, [true, false, true, true, false, false]]
+[:bigval, [false, 2]]
+[:unseeded_g, nil, 99]
+[:defined_g, nil, "global-variable", 7]
+[:caller_root, 8]
+[:ivar_track, [:@y, :@x], true, true]
+[:flt_inline, [0.5, 3000000000.0, 1.5, 0.0, Infinity]]
+[:void_lit, 6]
+[:bop_l1, [false, true, -7, -7, true, false, true, false, "hi  ", "  hi", 32, "  hi  ", 3, false, "abc", :abd]]
+[:bop_nil, [:a, 3.5], [nil, 0.0]]
+fzl_lowered=true
+fzl_compile_ok=true
+[:fzl, "hello", true, true]
+reopen_compile_ok=true
+[:reopen_ne, true, true]
+review2_all_lir=true
+review2_gc_stress2_match=true
+[:break_cond, 4]
+[:next_cond, [4, 4]]
+[:nil_str_len, 1, 90]
+[:nil_int_abs, 100, 5]
+[:arr_shovel, 3, [1, 2, 3]]
+[:saved_recv, "old!"]
+[:box_if_str, ["a", 1], ["b", 1]]
+[:sym_nil, [false, false, 1], [true, true, 2]]
+[:foo_to_s, "foo", ""]
+[:foo_nil, 1, 99]
+opw_nil_guarded=true
+[:opw_ok, 6, 1]
+opw_ovr_ok=true
+[:opw_ovr, 999]
