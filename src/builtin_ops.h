@@ -195,7 +195,6 @@ typedef enum {
   BOPE_ARRAY_SUM0,        /* Array#sum without a seed or a block */
   BOPE_ARRAY_COMPACT_BANG, /* Array#compact! / #flatten! with no depth */
   BOPE_ARRAY_FLATTEN,     /* Array#flatten / #flatten(depth) / #flatten!(depth) */
-  BOPE_ARRAY_PUSH,        /* Array#push / << / append of one value (poly) */
   BOPE_ARRAY_INSERT_N,    /* Array#insert(i, v...) (poly) */
   BOPE_ARRAY_TRANSPOSE,   /* Array#transpose (poly) */
   BOPE_ARRAY_NIL_RECV,    /* Array#length / size / count / empty? / to_a / entries: a receiver that may be nil is tested */
@@ -275,12 +274,12 @@ typedef unsigned long long BopKinds;
 #define BOP_K(k) (1ULL << (k))
 _Static_assert(TY_ENV < 64, "a BopKinds set holds a bit per TyKind");
 
-/* Explicit Layer 1 primitive ID and LIR contract flags on BuiltinOp rows so
-   Layer 2 lowers directly from selected rows without matching method names
-   or inspecting C template text. */
+/* Explicit Layer 1 primitive ID and backend-neutral effect flags on BuiltinOp
+   rows so emitters lower directly from selected rows without matching method
+   names or inspecting C template text. */
 typedef enum {
   BP_NONE = 0,
-  BP_NEG, BP_BNOT,
+  BP_NEG, BP_BNOT, BP_NOT, BP_NIL_Q,
   BP_ADD, BP_SUB, BP_MUL, BP_DIV, BP_MOD,
   BP_BAND, BP_BOR, BP_BXOR, BP_SHL, BP_SHR,
   BP_EQ, BP_NE, BP_LT, BP_LE, BP_GT, BP_GE,
@@ -291,10 +290,10 @@ typedef enum {
   BP_ZERO_TEMPLATE
 } BopPrim;
 enum {
-  BOP_LIR_NO_GC        = 1u, /* proved allocation- and GC-free */
-  BOP_LIR_PROTECT_RECV = 2u, /* caller must root receiver across call */
-  BOP_LIR_PROTECT_ARG0 = 4u, /* caller must root arg0 across call */
-  BOP_LIR_RECV_CSTR    = 8u  /* BOPE_TEMPLATE $r on TY_STRING expects const char * */
+  BOP_EFF_NO_GC        = 1u, /* proved allocation- and GC-free (verified by bop_check_contracts) */
+  BOP_EFF_PROTECT_RECV = 2u, /* caller must root receiver across call */
+  BOP_EFF_PROTECT_ARG0 = 4u, /* caller must root arg0 across call */
+  BOP_EFF_RECV_CSTR    = 8u  /* BOPE_TEMPLATE $r on TY_STRING expects const char * */
 };
 
 typedef struct BuiltinOp {
@@ -319,8 +318,8 @@ typedef struct BuiltinOp {
                              (io/console), or NULL for the core's: the row
                              answers only where the program has it
                              (sp_feature_enabled) */
-  BopPrim prim;           /* Layer 2 primitive ID, or BP_NONE */
-  unsigned char lir_flags;/* BOP_LIR_* GC / operand-survival / CSTR flags */
+  BopPrim prim;           /* Layer 1 primitive ID, or BP_NONE */
+  unsigned char eff_flags;/* BOP_EFF_* GC / operand-survival / CSTR flags */
 } BuiltinOp;
 
 /* The row answers for a boxed (poly) receiver too, behind a run-time class
@@ -1045,5 +1044,8 @@ int iter_shape_count(TyKind rt, const char *nm, int argc, TyKind *elem, int *has
    iterator's answer overrides a row the share analysis reads with another
    answer. Prints a "plan-check: iter-row-error" line per fault. */
 void iter_rows_check(void);
+/* Verify BuiltinOp BP_ZERO_TEMPLATE placeholder hygiene and BOP_EFF_NO_GC
+   runtime helper allowlist. Returns 0 on pass, >0 fault count on failure. */
+int bop_check_contracts(void);
 
 #endif

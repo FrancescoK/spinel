@@ -17,11 +17,11 @@ fn sp_expr_hash_set_order(h: int_int_hash, x: int) -> int_array  # vals=16 block
 fn sp_rb_hash_or_and_write_order(h: int_int_hash, x: int) -> int_array  # vals=49 blocks=7 roots=4
 fn sp_rb_hash_lit_side_effect_key() -> int_array  # vals=35 blocks=1 roots=6
 fn sp_rb_array_index_or_write(a: int_array, idx: int) -> int_array  # vals=31 blocks=5 roots=3
-fn sp_object_and_direct_call(seed: int) -> poly_array  # vals=22 blocks=1 roots=12
+fn sp_object_and_direct_call(seed: int) -> poly_array  # vals=22 blocks=1 roots=9
 fn sp_and_write_miss_and_nil_store(h: int_int_hash, a: int_array) -> poly_array  # vals=76 blocks=5 roots=20
 fn sp_post_test_loop_once() -> int  # vals=6 blocks=4 roots=0
 fn sp_rb_float_assign_returns_rhs(f: poly_array) -> poly_array  # vals=10 blocks=1 roots=4
-fn sp_rb_unbox_across_live_gc(flag: bool, x: poly) -> string  # vals=16 blocks=7 roots=4
+fn sp_rb_unbox_across_live_gc(flag: bool, x: poly) -> string  # vals=16 blocks=7 roots=2
 fn sp_eq_miss(a: int_array) -> poly_array  # vals=41 blocks=1 roots=7
 fn sp_opt_add_miss(a: int_array) -> int  # vals=6 blocks=1 roots=0
 fn sp_rb_float_inf_and_int_min() -> poly_array  # vals=11 blocks=1 roots=5
@@ -46,7 +46,7 @@ fn sp_CmpBox__lt_set_gt(self: CmpBox, o: CmpBox) -> int  # vals=4 blocks=1 roots
 fn sp_set_unseeded_g(n: int) -> void  # vals=2 blocks=1 roots=0
 fn sp_rb_get_unseeded_g() -> opt int  # vals=1 blocks=1 roots=0
 fn sp_write_defined_g(n: int) -> void  # vals=2 blocks=1 roots=0
-fn sp_rb_caller_roots_chain(a: string, b: string) -> int  # vals=8 blocks=1 roots=3
+fn sp_rb_caller_roots_chain(a: string, b: string) -> int  # vals=8 blocks=1 roots=2
 fn sp_rb_float_inline_edge_cases() -> float_array  # vals=15 blocks=1 roots=1
 fn sp_void_container_literals(a: string, b: string) -> int  # vals=19 blocks=1 roots=6
 fn sp_layer1_bop_templates(n: int, f: float, s: string) -> poly_array  # vals=50 blocks=1 roots=17
@@ -121,3 +121,22 @@ opw_nil_guarded=true
 [:opw_ok, 6, 1]
 opw_ovr_ok=true
 [:opw_ovr, 999]
+v4_prot_declined=true
+v4_wide_declined=true
+v4_arr_lir=true
+v4_sym_lir=true
+v4_hash_at_declined=true
+v4_gc2_match=true
+[:nme, []]
+[:nme, [:tick]]
+[1, [:tick, :deep]]
+[1180591620717411303424, nil]
+undefined method 'first' for nil
+undefined method 'last' for nil
+undefined method 'at' for nil
+undefined method 'append' for nil
+[10, 30, 20, [10, 20, 30, 40]]
+"static"
+[:hello, nil]
+[:seed, nil]
+hash_at_nme=true

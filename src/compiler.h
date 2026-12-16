@@ -3126,6 +3126,7 @@ int        class_eqq_answers_value(Compiler *c);
    io_family_class: class k is a top-level reopening of one of them. */
 int        io_family_name(const char *n);
 int        io_family_class(Compiler *c, int k);
+int        comp_class_is_plain_heap_obj(const Compiler *c, int cid);
 /* The reopened IO-family class whose method `name` a typed IO calls, or -1. */
 int        io_reopen_class(Compiler *c, int id, const char *name);
 const int *io_family_classes(Compiler *c, int *n); /* borrowed, class order */

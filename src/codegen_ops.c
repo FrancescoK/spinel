@@ -125,6 +125,27 @@ static int op_operand_is_plain_read(Compiler *c, int id) {
   }
 }
 
+/* Expand a zero-arg BuiltinOp row tagged BP_ZERO_TEMPLATE for a pre-evaluated
+   receiver C expression (shared row renderer, verified by bop_check_contracts). */
+void bop_emit_zero_template(const BuiltinOp *row, const char *recv_c, Buf *b) {
+  Buf rsub; memset(&rsub, 0, sizeof rsub);
+  if (row->eff_flags & BOP_EFF_RECV_CSTR) buf_printf(&rsub, "sp_String_cstr(%s)", recv_c);
+  else buf_puts(&rsub, recv_c);
+  int wrap_fresh = (row->result == TY_STRING && !bop_returns_handle(row));
+  if (wrap_fresh) buf_puts(b, "sp_String_new_fresh(");
+  for (const char *p = row->arg; *p; p++) {
+    if (*p == '$' && (p[1] == 'r' || p[1] == 'S')) {
+      buf_puts(b, rsub.p);
+      p++;
+    }
+    else {
+      buf_printf(b, "%c", *p);
+    }
+  }
+  if (wrap_fresh) buf_puts(b, ")");
+  free(rsub.p);
+}
+
 static int op_row_boxed(Compiler *c, const BopCtx *x);
 static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
   static const char tnames[] = "tuvwxyz";
@@ -635,7 +656,6 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_BOXED_ARRAY_OR_RANGE] = emit_op_boxed_array_count,
   [BOPE_ARRAY_COMPACT_BANG] = emit_op_array_compact_bang,
   [BOPE_ARRAY_FLATTEN] = emit_op_array_flatten,
-  [BOPE_ARRAY_PUSH] = emit_op_array_push,
   [BOPE_ARRAY_INSERT_N] = emit_op_array_insert_n,
   [BOPE_ARRAY_TRANSPOSE] = emit_op_array_transpose,
   [BOPE_ARRAY_NIL_RECV] = emit_op_array_nil_recv,

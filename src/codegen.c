@@ -3,7 +3,6 @@
 #include "codegen_internal.h"
 #include "order_plan.h"
 #include "lir.h"
-static Buf g_lir_dump_buf;
 #include "call_plan.h"
 #include "method_table_check.h"
 #include "implied_calls.h"
@@ -9445,7 +9444,7 @@ static void restore_function_handlers(SavedHandlers saved) {
   free(saved.rescues);
 }
 
-static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
+static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir_dump) {
   { char grp[UNIT_TAG_MAX];
     /* the unit is named after the function, past its sp_ */
     unit_begin_in(b, mc_method(c, s) + 3, method_unit_group(c, s, grp, sizeof grp)); }
@@ -9731,8 +9730,8 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     const char *lir_reason = pr_frame ? "pr-frame" : NULL;
     LirFunc *lfn = lir_reason ? NULL : lir_lower_method(c, s, &lir_reason);
     if (lfn) {
-      lir_compute_gc_roots(c, lfn);
-      if (g_dump_lir) lir_dump_func(c, lfn, &g_lir_dump_buf);
+      lir_compute_gc_roots(lfn);
+      if (g_dump_lir && lir_dump) lir_dump_func(c, lfn, lir_dump);
       if (g_opt_lir) {
         lir_emit_c(c, lfn, b);
         lir_done = 1;
@@ -30428,8 +30427,7 @@ char *codegen_program(const NodeTable *nt) {
   if (g_spliced) memset(g_spliced, 0, (size_t)g_spliced_n);
   mc_number_versions(c);
   mc_resolve_clashes(c);   /* two methods spelling one C name get two */
-  free(g_lir_dump_buf.p);
-  memset(&g_lir_dump_buf, 0, sizeof g_lir_dump_buf);
+  Buf lir_dump = {0};
   /* From here on a yield reads the type of the block spliced at THIS site,
      not the union the node cache holds across sites (#3784). Installed after
      analysis so the fixpoint keeps seeing the cache unchanged. */
@@ -31005,7 +31003,7 @@ char *codegen_program(const NodeTable *nt) {
     size_t pm_at = body->len;
     int loop_callee = loop_callees && loop_callees[s];
     if (c->scopes[s].env_host && env_emitted_scope(c, c->scopes[s].def_node, s)) emit_env_decl(c, &c->scopes[s]);
-    EMIT_COLLECT_UNIT(emit_method(c, &c->scopes[s], body, loop_callee));
+    EMIT_COLLECT_UNIT(emit_method(c, &c->scopes[s], body, loop_callee, &lir_dump));
     g_unsup_quiet = 0;
     if (g_ndiags == ndiag0 && poll_pure_wrapped(c, s)) poll_pure_split(c, s, body, pm_at);
     /* An instance method of a class no instance of which is ever built is
@@ -31424,9 +31422,11 @@ char *codegen_program(const NodeTable *nt) {
   if (repr_text || order_text || g_dump_lir) {
     if (repr_text) fputs(repr_text, stdout);
     if (order_text) fputs(order_text, stdout);
-    if (g_dump_lir && g_lir_dump_buf.p) fputs(g_lir_dump_buf.p, stdout);
+    if (g_dump_lir && lir_dump.p) fputs(lir_dump.p, stdout);
+    free(lir_dump.p);
     exit(0);
   }
+  free(lir_dump.p);
   if (g_plan_check) ucall_report(c);
   sp_timing_end(tcg, "cg_finish", "");
   cg_slow_report(c);

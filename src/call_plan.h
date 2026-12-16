@@ -336,6 +336,14 @@ int cplan_arm_fn(Compiler *c, int t);
 CallPlan cplan_send_arm(Compiler *c, int id);
 CallPlan cplan_exception_render(Compiler *c, int id, int ci);
 CallPlan cplan_user(Compiler *c, int id);
+/* True when cp is an unguarded direct call to a single plain user method. */
+static inline int cplan_is_plain_direct(const CallPlan *cp) {
+  return cp && cp->dispatch == CP_DIRECT && cp->mi >= 0 &&
+         !cp->delegate && !cp->delegate_undef && !cp->method_call &&
+         !cp->answers_receiver && !cp->vis_cell && !cp->closed &&
+         !cp->absent && !cp->by_name &&
+         (cp->via == UC_INST || cp->via == UC_TOP || cp->via == UC_INCLUDED);
+}
 /* The program's def a builtin's wrapper, method mi, stands for in place of
    the builtin where its Method is made (a reopen's def of the name), -1
    where it stands for the builtin, -2 where the record cannot tell */
@@ -716,6 +724,14 @@ TyKind cplan_builtin_default(Compiler *c, int id, const char *name, int argc, in
    A negative stage accepts any stage and only unguarded rows. When argcp
    is supplied, it receives the call's operand count when the family has rows. */
 const struct BuiltinOp *cplan_builtin_op_row(Compiler *c, int id, TyKind rt, const char *name, int stage, int *argcp);
+/* Classify an Array#push / #<< / #append call in the current call view. */
+typedef enum {
+  CP_PUSH_NONE = 0,     /* not an Array push builtin call (or answered by user method) */
+  CP_PUSH_ONE,          /* single positional value onto Int/Float/Str/Poly Array */
+  CP_PUSH_LIFT_LITERAL, /* typed Array literal pushed a heterogeneous element */
+  CP_PUSH_SPECIAL       /* multi-arg, splat, block, ptr-array, or fresh-widened receiver */
+} ArrayPushKind;
+ArrayPushKind cplan_array_push(Compiler *c, int id, TyKind rt, const struct BuiltinOp *row);
 /* The boxed display or Symbol fallback when it can answer the given slot. */
 const struct BuiltinOp *cplan_boxed_fallback_row(Compiler *c, int id, const char *name, TyKind slot, int *argc);
 /* The boxed receiver of a call that can use builtin display bytes at an
@@ -2266,7 +2282,6 @@ int cplan_nil(Compiler *c, int id);
    whose nil slot a call tests? */
 int cplan_nil_thread_kind(TyKind t);
 int cplan_nil_answer_served(Compiler *c, int id);   /* codegen_call.c: nil's answer has the call's type */
-<<<<<<< HEAD
 typedef enum {
   CNL_NONE = 0,
   CNL_NILCLASS,
@@ -2287,18 +2302,6 @@ typedef struct {
    its Scope index, owner, and visibility independently of the receiver's
    physical representation. */
 CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name);
-=======
-/* Which program definition would a known nil reach? Independent of the
-   receiver's representation and of whether a particular backend can serve
-   its result. A negative mi still permits a builtin. */
-typedef enum { CNL_NONE, CNL_NILCLASS, CNL_OBJECT, CNL_OTHER } CplanNilOwner;
-typedef struct { int mi, visibility; CplanNilOwner owner; } CplanNilLookup;
-CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name);
-/* The program's method call `call` runs for a nil receiver: NilClass's,
-   else Object's (-1 for none, or one only Kernel, BasicObject or the top
-   level gives it); *nilcls whether it is NilClass's. */
-int cplan_nil_program_method(Compiler *c, int call, const char *name, int *nilcls);
->>>>>>> 1d3f98ddb1 (lir: v3 snapshot)
 /* nil's answer to respond_to?(name) by the first method of the program's
    on NilClass, Object, Kernel or BasicObject (-1 for none; 0 when an undef
    hides it). include_all is 1 or 0 when known, -1 when only the run time
@@ -3516,6 +3519,8 @@ typedef struct {
   int         vis;
   int         vcid;
   int         mi;        /* CVR_ROOT: closed root method scope id */
+  int         protected_guard; /* runtime protected-self owner class id, or -1 */
+  int         vis_guarded;     /* 1: call visibility guarded by a runtime vis cell */
   int         at_main;
   int         plain;
   int         vrecv;

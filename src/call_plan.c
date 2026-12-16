@@ -6444,8 +6444,7 @@ CtorPlan cplan_ctor(Compiler *c, int id, int ci, int allow_reopen_builtin) {
   else if (cp.is_module) cp.kind = CK_MODULE;
   else cp.kind = CK_OBJECT;
   cp.direct_new = (unsigned)(cp.kind == CK_OBJECT && cp.run == CTOR_NEW &&
-      !cp.is_value && !cp.is_native && !cl->is_data && !cl->is_singleton_of &&
-      cl->nsub_root <= 0 && cl->ary_root <= 0 && !io_family_class(c, ci));
+      !cl->is_data && comp_class_is_plain_heap_obj(c, ci));
   return cp;
 }
 /* See call_plan.h. */
@@ -12321,6 +12320,31 @@ const BuiltinOp *cplan_builtin_op_row(Compiler *c, int id, TyKind rt, const char
     if ((!ty_is_string(receiver_type)) || face_of(recv) != TY_UNKNOWN) return NULL;
   }
   return op;
+}
+
+ArrayPushKind cplan_array_push(Compiler *c, int id, TyKind rt, const BuiltinOp *row) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, id, "name");
+  if (!ty_is_array(rt) || !name || !is_push_alias(name)) return CP_PUSH_NONE;
+  int argc;
+  const int *av = call_args(nt, id, &argc);
+  if (!argc || cplan_user(c, id).dispatch != CP_NONE) return CP_PUSH_NONE;
+  int recv = nt_ref(nt, id, "receiver");
+  if (ty_is_prim_array(rt) && recv >= 0 && nt_kind(nt, recv) == NK_ArrayNode) {
+    for (int i = 0; i < argc; i++) {
+      Repr v = repr_of(c, av[i]);
+      if (!v.untyped && v.as_ty != ty_array_elem(rt)) return CP_PUSH_LIFT_LITERAL;
+    }
+  }
+  if (argc != 1 || nt_ref(nt, id, "block") >= 0 ||
+      (!ty_is_prim_array(rt) && rt != TY_POLY_ARRAY)) return CP_PUSH_SPECIAL;
+  NodeKind arg = nt_kind(nt, av[0]);
+  if (nt_is_nonpos_arg_kind(arg) || arg == NK_ForwardingArgumentsNode) return CP_PUSH_SPECIAL;
+  /* A fresh, widened result needs a different receiver. Never re-enter
+     inference from this query to decide how that receiver is rebuilt. */
+  if (rt != TY_POLY_ARRAY && repr_as_ty(c, id) == TY_POLY_ARRAY) return CP_PUSH_SPECIAL;
+  if (!row) row = cplan_builtin_op_row(c, id, rt, name, 0, NULL);
+  return row && row->prim == BP_ARR_PUSH ? CP_PUSH_ONE : CP_PUSH_SPECIAL;
 }
 
 const BuiltinOp *cplan_boxed_fallback_row(Compiler *c, int id, const char *name, TyKind slot, int *argc) {
@@ -22360,7 +22384,6 @@ const LocalVar *cplan_top_def_cell(Compiler *c, int call, const char *name) {
 }
 
 CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name) {
-<<<<<<< HEAD
   CplanNilLookup r = { -1, CNL_NONE, -1 };
   if (!name) return r;
   int v = -1;
@@ -22375,22 +22398,6 @@ CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name) {
   else if (k == comp_core_class(c, CORE_KERNEL)) r.owner = CNL_KERNEL;
   else if (k == comp_core_class(c, CORE_BASIC_OBJECT)) r.owner = CNL_BASIC_OBJECT;
   return r;
-=======
-  int vis = SP_VIS_PUBLIC;
-  int mi = cplan_root_method(c, call, core_class_name(CORE_NILCLASS), name, &vis);
-  if (mi < 0) return (CplanNilLookup){ -1, SP_VIS_PUBLIC, CNL_NONE };
-  int k = c->scopes[mi].class_id;
-  CplanNilOwner owner = CNL_OTHER;
-  if (k >= 0 && k == comp_core_class(c, CORE_NILCLASS)) owner = CNL_NILCLASS;
-  else if (k >= 0 && k == comp_core_class(c, CORE_OBJECT)) owner = CNL_OBJECT;
-  return (CplanNilLookup){ mi, vis, owner };
-}
-
-int cplan_nil_program_method(Compiler *c, int call, const char *name, int *nilcls) {
-  CplanNilLookup p = cplan_nil_lookup(c, call, name);
-  *nilcls = p.owner == CNL_NILCLASS;
-  return *nilcls || p.owner == CNL_OBJECT ? p.mi : -1;
->>>>>>> 1d3f98ddb1 (lir: v3 snapshot)
 }
 
 /* nil's answer to respond_to?(name) by a method of the program's: the
@@ -28615,6 +28622,7 @@ void cplan_call_vis(Compiler *c, int id, int flags, CplanVisRefusal *out) {
   out->vcid = -1;
   out->vrecv = -1;
   out->mi = -1;
+  out->protected_guard = -1;
   const NodeTable *nt = c->nt;
   int vrecv = nt_ref(nt, id, "receiver");
   int stamped = nt_str(nt, id, "vis_enforce") != NULL && !nt_int(nt, id, "kernel_mod_call", 0);
@@ -28684,21 +28692,21 @@ void cplan_call_vis(Compiler *c, int id, int flags, CplanVisRefusal *out) {
   if (top_priv) cplan_root_method(c, id, core_class_name(CORE_OBJECT), vnm, &top_vis);
   int vis = top_priv ? (top_vis >= 0 ? top_vis : SP_VIS_PRIVATE)
           : kern_priv ? SP_VIS_PRIVATE
-          : plain ? method_vis_for_caller(c, id, vcid, vnm)
+          : plain ? caller_vis(c, id, vcid, vnm, &out->protected_guard)
                   : cplan_method_vis(c, id, vcid, vnm, 0, NULL);
   if (vis == SP_VIS_PUBLIC) return;
   if (!at_main && top_priv && top_vis < 0) {
     CallPlan up = cplan_user(c, id);
-    if (up.via == UC_REOPEN && up.vis_cell) return;
+    if (up.via == UC_REOPEN && up.vis_cell) { out->vis_guarded = 1; return; }
   }
-  if (!at_main && cplan_guarded_call_visibility(c, id, vcid, vnm)) return;
+  if (!at_main && cplan_guarded_call_visibility(c, id, vcid, vnm)) { out->vis_guarded = 1; return; }
   if (top_priv && !c->scopes[top_tm].is_cmethod && vis == SP_VIS_PRIVATE) {
     int lcell = -1;
     if (cplan_top_def_live_cell(c, id, vnm, &lcell)) ver_vis_read_add(c, id, vnm, lcell, 1);
   }
   if (!guard && at_main) {
     CallPlan vp = cplan_user(c, id);
-    if (vp.vis_cell && cplan_vis_cell_var(c, &vp)) return;
+    if (vp.vis_cell && cplan_vis_cell_var(c, &vp)) { out->vis_guarded = 1; return; }
   }
   out->kind = CVR_INSTANCE;
   out->vis = vis;

@@ -20,6 +20,7 @@ typedef struct {
   int next_tmp;
   const LirInst **def_inst;
   unsigned char *inlined;
+  const int *home;
 } LirEmitCtx;
 
 static void emit_lir_val_zero(Compiler *c, const LirVal *v, Buf *b) {
@@ -41,15 +42,16 @@ static void emit_lir_val_ctype(Compiler *c, const LirVal *v, Buf *b) {
   emit_storage_ctype(c, r.as_ty, b);
 }
 
-static void emit_lir_vname(const LirFunc *fn, int vid, Buf *b) {
+static void emit_lir_vname(const LirEmitCtx *ec, int vid, Buf *b) {
+  const LirFunc *fn = ec->fn;
   assert(vid >= 0 && vid < fn->nvals);
   const LirVal *v = &fn->vals[vid];
   if (v->alias_kind == LIR_ALIAS_SELF) { buf_puts(b, "self"); return; }
-  if (v->alias_kind == LIR_ALIAS_LOCAL && v->alias_slot >= 0 && v->alias_slot < fn->scope->nlocals) {
+  if (v->alias_kind == LIR_ALIAS_LOCAL && fn->scope && v->alias_slot >= 0 && v->alias_slot < fn->scope->nlocals) {
     buf_printf(b, "lv_%s", rename_local(fn->scope->locals[v->alias_slot].name));
     return;
   }
-  buf_printf(b, "_lt%d", vid);
+  buf_printf(b, "_lt%d", ec->home[vid]);
 }
 
 static int lir_inst_is_pure_const(const LirInst *in) {
@@ -60,6 +62,8 @@ static int lir_inst_is_pure_const(const LirInst *in) {
     case LIR_CONST_NIL:
     case LIR_CONST_SYM:
       return 1;
+    case LIR_CONST_STR:
+      return in->u.str.frozen != 0;
     default:
       return 0;
   }
@@ -140,6 +144,12 @@ static void emit_lir_pure_rhs(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     case LIR_CONST_SYM:
       buf_printf(b, "((sp_sym)%lld)", in->u.sym.id);
       return;
+    case LIR_CONST_STR: {
+      int fid = fzl_intern_raw(in->u.str.bytes ? in->u.str.bytes : "",
+                               in->u.str.bytes ? (size_t)in->u.str.len : 0);
+      buf_printf(b, "(&_fzl_%s_o.s)", fzl_id_name(fid));
+      return;
+    }
     case LIR_INT_TO_FLOAT:
       buf_puts(b, "((sp_float)");
       emit_lir_expr(ec, in->a, b);
@@ -219,7 +229,7 @@ static void emit_lir_expr(const LirEmitCtx *ec, int vid, Buf *b) {
     emit_lir_pure_rhs(ec, ec->def_inst[vid], b);
     return;
   }
-  emit_lir_vname(ec->fn, vid, b);
+  emit_lir_vname(ec, vid, b);
 }
 
 static char *lir_expr_str(const LirEmitCtx *ec, int vid) {
@@ -245,7 +255,7 @@ static void lir_mark_use(int vid, int bb_id, int *use_cnt, int *use_bb,
      block), or read-only local/self alias, so inlining is 100% order- and
      value-preserving. */
 static void lir_plan_inlining(const LirFunc *fn, const LirInst **def_inst,
-                              unsigned char *defined, unsigned char *inlined) {
+                              unsigned char *defined, unsigned char *inlined, int *home) {
   int nv = fn->nvals;
   if (nv <= 0) return;
   int *def_bb = sp_xmalloc(sizeof(int) * (size_t)nv);
@@ -275,6 +285,7 @@ static void lir_plan_inlining(const LirFunc *fn, const LirInst **def_inst,
           break;
         case LIR_ARRAY_GET:
         case LIR_ARRAY_SET:
+        case LIR_ARRAY_PUSH:
         case LIR_HASH_GET:
           if (!fn->vals[in->a].non_null) ma = 1;
           break;
@@ -348,6 +359,46 @@ static void lir_plan_inlining(const LirFunc *fn, const LirInst **def_inst,
     }
   }
 
+  /* Physical home reuse for intra-block rooted values: instruction-defined
+     rooted values whose uses are confined to their defining block never
+     interfere across blocks or with block parameters. Match exact C storage
+     type (gc_kind, as_ty, kind) and never share two values in the same block. */
+  int *pool = sp_xmalloc(sizeof(int) * (size_t)nv);
+  unsigned char *used_in_bb = sp_xcalloc((size_t)nv, 1);
+  int pool_sz = 0;
+  for (int v = 0; v < nv; v++) home[v] = v;
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    int n_used = 0;
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      int v = bb->insts[ii].dst;
+      if (v < 0 || use_bb[v] != bi || !fn->vals[v].needs_root ||
+          fn->vals[v].alias_kind != LIR_ALIAS_NONE || inlined[v])
+        continue;
+      const LirVal *vv = &fn->vals[v];
+      int found = -1;
+      for (int p = 0; p < pool_sz; p++) {
+        if (used_in_bb[p]) continue;
+        const LirVal *pv = &fn->vals[pool[p]];
+        if (pv->gc_kind == vv->gc_kind &&
+            pv->repr.as_ty == vv->repr.as_ty &&
+            pv->repr.kind == vv->repr.kind) {
+          found = p;
+          break;
+        }
+      }
+      if (found < 0) {
+        found = pool_sz++;
+        pool[found] = v;
+      }
+      used_in_bb[found] = 1;
+      home[v] = pool[found];
+      n_used++;
+    }
+    if (n_used > 0) memset(used_in_bb, 0, (size_t)pool_sz);
+  }
+  free(used_in_bb);
+  free(pool);
   free(depth);
   free(multi);
   free(use_bb);
@@ -384,7 +435,7 @@ static void emit_lir_edge_args(LirEmitCtx *ec, const LirEdge *e, const char *ind
       }
       if (!blocked) {
         buf_puts(b, ind);
-        emit_lir_vname(fn, dst[i], b);
+        emit_lir_vname(ec, dst[i], b);
         buf_puts(b, " = ");
         if (src[i] < 0) buf_printf(b, "_lt%d", -(src[i] + 1));
         else emit_lir_expr(ec, src[i], b);
@@ -402,7 +453,7 @@ static void emit_lir_edge_args(LirEmitCtx *ec, const LirEdge *e, const char *ind
       buf_puts(b, ind);
       emit_lir_val_ctype(ec->c, &fn->vals[saved_vid], b);
       buf_printf(b, " _lt%d = ", scratch);
-      emit_lir_vname(fn, saved_vid, b);
+      emit_lir_vname(ec, saved_vid, b);
       buf_puts(b, ";\n");
       for (int j = 0; j < m; j++) {
         if (!done[j] && src[j] == saved_vid) src[j] = -(scratch + 1);
@@ -437,7 +488,7 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
   const LirVal *av = &fn->vals[in->a];
   const LirVal *bv = in->b >= 0 ? &fn->vals[in->b] : NULL;
   const BuiltinOp *row = in->u.bop.row;
-  const char *nm = row && row->name ? row->name : "call";
+  const char *nm = in->u.bop.nil_msg ? in->u.bop.nil_msg : (row && row->name ? row->name : "call");
   if (av->repr.kind == RK_PTR && !av->non_null)
     buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
   else if (av->repr.as_ty == TY_SYMBOL && !av->non_null)
@@ -461,14 +512,6 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
       else buf_printf(b, "%s = sp_%sArray_get(%s, %s);\n", rd, k, ra, ix);
       return;
     }
-    case BP_ARR_PUSH: {
-      TyKind at = av->repr.as_ty;
-      const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
-      int is_opt = (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) && bv && bv->repr.kind == RK_OPT;
-      emit_elem_entry(b, 0, at, k, is_opt ? "push_o" : "push", "");
-      buf_printf(b, "(%s, %s);\n", ra, rb);
-      return;
-    }
     case BP_STR_PLUS:
       if (!bv->non_null)
         buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_raise_cls(\"TypeError\", \"no implicit conversion of nil into String\");\n  ", rb);
@@ -477,25 +520,11 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
     case BP_STR_LEN:
       buf_printf(b, "%s = (sp_int)sp_str_length(sp_String_cstr(%s));\n", rd, ra);
       return;
-    case BP_ZERO_TEMPLATE: {
-      Buf rsub; memset(&rsub, 0, sizeof rsub);
-      if (row->lir_flags & BOP_LIR_RECV_CSTR) buf_printf(&rsub, "sp_String_cstr(%s)", ra);
-      else buf_puts(&rsub, ra);
-      int wrap_fresh = (row->result == TY_STRING && !bop_returns_handle(row));
-      buf_printf(b, "%s = %s", rd, wrap_fresh ? "sp_String_new_fresh(" : "");
-      for (const char *p = row->arg; *p; p++) {
-        if (*p == '$' && (p[1] == 'r' || p[1] == 'S')) {
-          buf_puts(b, rsub.p);
-          p++;
-        }
-        else {
-          buf_printf(b, "%c", *p);
-        }
-      }
-      buf_printf(b, "%s;\n", wrap_fresh ? ")" : "");
-      free(rsub.p);
+    case BP_ZERO_TEMPLATE:
+      buf_printf(b, "%s = ", rd);
+      bop_emit_zero_template(row, ra, b);
+      buf_puts(b, ";\n");
       return;
-    }
     default:
       assert(0 && "unhandled BopPrim in emit_lir_call_op");
       abort();
@@ -521,7 +550,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
   buf_puts(b, "  ");
 
   if (lir_inst_is_pure_const(in) || lir_inst_is_pure_inline_op(fn, in)) {
-    emit_lir_vname(fn, in->dst, b);
+    emit_lir_vname(ec, in->dst, b);
     buf_puts(b, " = ");
     emit_lir_pure_rhs(ec, in, b);
     buf_puts(b, ";\n");
@@ -535,9 +564,10 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
 
   switch (in->op) {
     case LIR_CONST_STR: {
+      assert(!in->u.str.frozen && "frozen LIR_CONST_STR is emitted via emit_lir_pure_rhs");
       const char *s = in->u.str.bytes ? in->u.str.bytes : "";
-      buf_printf(b, "%s = %s(", rd, in->u.str.frozen ? "sp_String_new_shared" : "sp_String_new_unfrozen");
-      emit_str_literal_n(b, s, (size_t)in->u.str.len, in->u.str.frozen != 0);
+      buf_printf(b, "%s = sp_String_new_unfrozen(", rd);
+      emit_str_literal_n(b, s, (size_t)in->u.str.len, 0);
       buf_puts(b, ");\n");
       break;
     }
@@ -570,8 +600,13 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
           buf_printf(b, "%s; %s = %s.v;\n", ba, sref, ra);
         }
         else {
-          if (av->gc_kind != LIR_GC_NONE) buf_puts(b, "sp_gc_wb((void*)self); ");
-          buf_printf(b, "%s = %s;\n", sref, ra);
+          const LirInst *def_a = (in->a >= 0 && in->a < fn->nvals) ? ec->def_inst[in->a] : NULL;
+          int static_val = def_a && (def_a->op == LIR_CONST_NIL ||
+                                     (def_a->op == LIR_CONST_STR && def_a->u.str.frozen));
+          if (static_val && av->gc_kind != LIR_GC_NONE)
+            buf_printf(b, "SP_GC_STORE_STATIC(%s, %s);\n", sref, ra);
+          else
+            buf_printf(b, "%s = %s;\n", sref, ra);
         }
         const char *ivn = c->classes[in->u.slot.cid].ivars[in->u.slot.idx];
         char mk[320];
@@ -644,6 +679,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     case LIR_UNBOX:
       buf_printf(b, "%s = ", rd);
       if (dv->repr.kind == RK_OPT) emit_unbox_nilable_repr(c, dv->repr, ra, b);
+      else if (dv->repr.as_ty == TY_SYMBOL) buf_printf(b, "sp_poly_to_sym_or_nil(%s)", ra);
       else emit_unbox_repr(c, dv->repr, ra, b);
       buf_puts(b, ";\n");
       break;
@@ -666,9 +702,10 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
     case LIR_ARRAY_GET: {
       TyKind at = av->repr.as_ty;
       const char *k = (at == TY_POLY_ARRAY) ? "Poly" : array_kind(at);
-      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"[]\");\n  ", ra);
+      const char *nm = in->u.get.nil_msg ? in->u.get.nil_msg : "[]";
+      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
       if (at == TY_STR_ARRAY) buf_printf(b, "%s = sp_StrArray_get_e(%s, %s);\n", rd, ra, rb);
-      else if (in->u.opt && (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY))
+      else if (in->u.get.opt && (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY))
         buf_printf(b, "%s = sp_%sArray_oget(%s, %s);\n", rd, k, ra, rb);
       else
         buf_printf(b, "%s = sp_%sArray_get(%s, %s);\n", rd, k, ra, rb);
@@ -683,6 +720,11 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       buf_printf(b, "(%s, %s, %s);\n", ra, rb, rc);
       break;
     }
+    case LIR_ARRAY_PUSH:
+      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, in->u.nil_msg);
+      emit_array_push_call(b, repr_array_push(av->repr.as_ty, bv->repr), ra, rb);
+      buf_puts(b, ";\n");
+      break;
     case LIR_HASH_ALLOC:
       buf_printf(b, "%s = sp_%sHash_new();\n", rd, ty_hash_cname(in->u.ty));
       break;
@@ -690,8 +732,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       TyKind ht = av->repr.as_ty;
       const char *hn = ty_hash_cname(ht);
       TyKind kt = ty_hash_key(ht);
-      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"[]\");\n  ", ra);
-      if (in->u.opt) buf_printf(b, "%s = sp_%sHash_oget(%s, ", rd, hn, ra);
+      const char *nm = in->u.get.nil_msg ? in->u.get.nil_msg : "[]";
+      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
+      if (in->u.get.opt) buf_printf(b, "%s = sp_%sHash_oget(%s, ", rd, hn, ra);
       else if (typed_elem_is_handle(ht)) buf_printf(b, "%s = sp_%sHash_get_e(%s, ", rd, hn, ra);
       else buf_printf(b, "%s = sp_%sHash_get(%s, ", rd, hn, ra);
       if (kt == TY_STRING) buf_printf(b, "sp_String_cstr_nil(%s));\n", rb);
@@ -764,24 +807,25 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
   const LirInst **def_inst = fn->nvals > 0 ? sp_xcalloc((size_t)fn->nvals, sizeof *def_inst) : NULL;
   unsigned char *defined = fn->nvals > 0 ? sp_xcalloc((size_t)fn->nvals, 1) : NULL;
   unsigned char *inlined = fn->nvals > 0 ? sp_xcalloc((size_t)fn->nvals, 1) : NULL;
-  lir_plan_inlining(fn, def_inst, defined, inlined);
+  int *home = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
+  lir_plan_inlining(fn, def_inst, defined, inlined, home);
 
-  LirEmitCtx ec = { c, fn, fn->nvals, def_inst, inlined };
+  LirEmitCtx ec = { c, fn, fn->nvals, def_inst, inlined, home };
 
   /* 1. Declare non-aliased, non-inlined, surviving SSA virtual values once at function top. */
   for (int i = 0; i < fn->nvals; i++) {
     const LirVal *v = &fn->vals[i];
-    if (!defined[i] || v->alias_kind != LIR_ALIAS_NONE || inlined[i]) continue;
+    if (home[i] != i || !defined[i] || v->alias_kind != LIR_ALIAS_NONE || inlined[i]) continue;
     buf_puts(b, "  ");
     emit_lir_val_ctype(c, v, b);
     buf_printf(b, " _lt%d = ", i);
     emit_lir_val_zero(c, v, b);
     buf_puts(b, ";\n");
   }
-  /* 2. Emit GC roots ONLY for non-aliased surviving values proven live across a safepoint. */
+  /* 2. Emit GC roots ONLY for non-aliased surviving physical homes proven live across a safepoint. */
   for (int i = 0; i < fn->nvals; i++) {
     const LirVal *v = &fn->vals[i];
-    if (!defined[i] || !v->needs_root || v->alias_kind != LIR_ALIAS_NONE) continue;
+    if (home[i] != i || !defined[i] || !v->needs_root || v->alias_kind != LIR_ALIAS_NONE) continue;
     switch ((LirGcKind)v->gc_kind) {
       case LIR_GC_PTR:    buf_printf(b, "  SP_GC_ROOT(_lt%d);\n", i); break;
       case LIR_GC_RBVAL:  buf_printf(b, "  SP_GC_ROOT_RBVAL(_lt%d);\n", i); break;
@@ -866,6 +910,7 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
   if (!fn->abi.ret_void && (fn->nblocks == 0 || fn->blocks[fn->nblocks - 1].term.kind != LIR_TERM_RET))
     buf_printf(b, "  return %s;\n", method_ret_zero(c, fn->scope));
 
+  free(home);
   free(inlined);
   free(defined);
   free(def_inst);

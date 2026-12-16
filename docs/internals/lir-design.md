@@ -1,59 +1,47 @@
-# Design & Prototype: `#7100` Layer 2 — Strict-SSA Typed CFG LIR (v3)
+# Design & Prototype: `#7100` Layer 2 — Strict-SSA Typed CFG LIR (v4)
 
-This document specifies the **Layer 2** low-level intermediate representation (LIR) for Spinel (`#7100`), revised after two independent architectural and empirical reviews (`filing/lir-review/REVIEW.md` and `spinel-lir-contracts`), alongside the updated opt-in prototype (`--lir`, `--dump-lir`, `--lir-trace`, `--check-lir-verify`) in `src/lir.h`, `src/lir.c`, `src/lir_lower.c`, and `src/lir_emit.c`.
+This document specifies the **Layer 2** low-level intermediate representation (LIR) for Spinel (`#7100`), incorporating two rounds of independent architectural and empirical reviews (`filing/lir-review/REVIEW.md`, `REVIEW-2.md`, `spinel-lir-contracts`, and `spinel-lir-review-e86ddd5`), alongside the opt-in prototype (`--lir`, `--dump-lir`, `--lir-trace`, `--check-lir-verify`) in `src/lir.h`, `src/lir.c`, `src/lir_lower.c`, and `src/lir_emit.c`.
 
 ---
 
-## 1. Context: What Layer 1 Solved — and What AST Emission Still Cannot Solve
+## 1. Context: Why Layer 2 Exists
 
-Layer 1 (`#7100`) and `#11391` settled Spinel's representation, slot, and calling-convention contracts (`Repr`, `ScopeAbi`, `HolderRef`, `CallPlan`, `BuiltinOp`, `IterRow`). Yet direct AST-to-C emission continues to accumulate structural debt because it prints nested C expressions while hoisting side effects into `g_pre`, stuffing branches into GNU statement expressions `({ ... })`, and scattering manual `SP_GC_ROOT*` calls by local heuristics:
+Layer 1 (`#7100`) and `#11391` settled Spinel's representation, slot, and calling-convention contracts (`Repr`, `ScopeAbi`, `HolderRef`, `CallPlan`, `BuiltinOp`, `IterRow`). Several prerequisites from earlier reviews are now **merged on `master`**:
+- `#15681` (`HK_GVAR` `RK_OPT` in `repr_of_holder`),
+- `#15684` (`cg_infer_calls` / `cg_comp_ntype` reduced to `0 / 0`),
+- `#15758` (shared `cplan_nil_lookup()` and `HolderRef.runtime_owned` / `gvar_name_runtime_owned`),
+- `#15777` (`TY_SYMBOL` tracked in `nil_fact_tracked` and `Repr.may_nil`),
+- `#15783` (holding reassigned String local receivers ahead of argument evaluation in `codegen_call_nil.c`).
 
-| Metric | Dec 10 (`763c6ca16a`) | Branch base (`22bbad11dc`) | Status |
-|---|---:|---:|---|
-| `cg_dual_face_h` / `cg_holder_bypass` / `cg_type_mut` | 216 / 90 / 9 | **0 / 0 / 0** | Solved in Layer 1 (`#11391`, `holder.c`, `repr.c`) |
-| `cg_infer_calls` / `cg_comp_ntype` | 2 / 1 | **2 / 1** (0 / 0 in open PR `#15684`) | Closing on `master` |
-| `src/codegen*.c` total LOC | 207,536 | **212,744 (+5,208)** | Still growing |
-| `g_pre` occurrences across `src/codegen*.[ch]` | 4,668 | **4,751 (+83)** | Still growing |
-| `cg_gc_root` manual `SP_GC_ROOT*` sites (ceiling 1,886) | 1,901 | **1,977 (+76)** | +91 over KPI ceiling |
-| `src_big_funcs` C functions > 1,000 LOC (ceiling 8) | 6 | **9 (+3)** | +1 over KPI ceiling |
-
-AST emission also causes real semantic bugs when evaluation order and storage identity are conflated — for example, Review 2's receiver-order bug on unmodified `master`:
-
-```ruby
-def saved(a)
-  s = a[0]
-  s + (s = a[1]; replace(a))   # Ruby 4.0.10 & LIR: "old!" | legacy Spinel: "other!"
-end
-```
-
-Because LIR evaluates `s` into a distinct SSA value before lowering the argument and roots it across the intervening GC, LIR produces `"old!"` automatically in both plain and `SPINEL_GC_STRESS=2` lanes.
+Yet direct AST-to-C emission still accumulates structural debt (`g_pre` hoisting, GNU statement expressions `({ ... })`, manual `SP_GC_ROOT*` sites, and functions exceeding 1,000 LOC) because nested C expression printing conflates evaluation order, storage identity, control-flow merges, and GC lifetimes.
 
 Layer 2 inserts a flat, typed, strict-SSA CFG between Layer 1 and C emission so that:
 1. **Evaluation order is structural:** linear 3-address instructions in explicit basic blocks — zero `g_pre` hoisting, zero GNU statement expressions `({ ... })`.
 2. **Control-flow merges are strict SSA:** block parameters (`bbK(vN: repr)` / `jmp bbK(vM)`) — zero mutable merge temps and zero `LIR_MOV`.
-3. **Storage identity is explicit:** mutable locals, ivars, and globals remain memory slots (`LIR_LOAD_SLOT` / `LIR_STORE_SLOT` via `HolderRef`) until legacy retirement, keeping value identity (`saved`, `(copy = i).abs`) cleanly separated from slot mutation and allowing LIR and legacy code to share identical `lv_*`/`iv_*`/`gv_*` storage.
-4. **GC rooting is a single mechanical pass:** backward CFG liveness over GC-managed values plus explicit callee/op operand-protection flags replaces 1,977 manual root sites with one auditable algorithm.
-5. **One owner per decision:** Layer 1 owns Ruby dispatch, nil behavior, constructor plans, builtin tables, and representations; Layer 2 consumes those contracts directly without re-deciding method names, overrides, or layouts.
-6. **Verification is strict and fatal:** `lir_verify()` checks single-def SSA, Cooper-Harvey-Kennedy dominance, operand roles/arities/Reprs, slot bounds, and target ABIs, and aborts on invalid graphs instead of silently falling back.
+3. **Storage identity is explicit:** mutable locals, ivars, and globals remain memory slots (`LIR_LOAD_SLOT` / `LIR_STORE_SLOT` via `HolderRef`) until legacy retirement, separating value identity (`s = a[0]; s + (s = a[1]; replace(a))` -> `"old!"`, `(copy = i).abs`) from slot mutation while sharing identical `lv_*`/`iv_*`/`gv_*` storage with legacy methods.
+4. **GC rooting is a single mechanical pass:** managed-only backward CFG liveness + explicit callee/op operand-protection contracts + intra-block physical home reuse replaces ad-hoc manual root placement.
+5. **One owner per decision:** Layer 1 owns Ruby dispatch, nil behavior, constructor plans, builtin tables, storage adaptation, and representations; both legacy codegen and LIR consume those shared contracts and formatters.
+6. **Verification is strict and fatal:** `lir_verify()` checks single-def SSA, Cooper–Harvey–Kennedy dominance, operand roles/arities/Reprs, slot bounds, and target ABIs, and aborts fatally under `--lir` on any invalid graph.
 
 ---
 
-## 2. What Changed in v3 (Addressing Both Independent Reviews)
+## 2. What Changed Through v4 (Resolved vs Open)
 
-Two independent reviews of v2.2 (`0e92784e72`) validated the IR core (typed SSA with block parameters, memory slots, explicit CFG, verifier, backward-liveness rooting, parallel copies, atomic container allocation) and identified concrete architectural, correctness, and scalability issues. Every one of them is resolved in v3:
-
-| Finding | v2.2 (`0e92784e72`) | v3 (current branch) |
+| Area | Status in v4 | Details |
 |---|---|---|
-| **Second builtin table & name chains (R1 A1/A2, R2 §1)** | `lir_builtins[]` + `LirBuiltin` enum + `lir_binop_of_name` + 42 `sp_streq` + `bop_find_simple_zero()` scraping C templates (`strstr("({")`, `"sp_raise_"`) | **Deleted.** Single `LIR_CALL_OP` carrying `const BuiltinOp *row` with explicit `BopPrim` and `lir_flags` (`BOP_LIR_NO_GC`, `BOP_LIR_PROTECT_RECV`, `BOP_LIR_PROTECT_ARG0`, `BOP_LIR_RECV_CSTR`) on `bop_rows[]`. `sp_streq` in `src/lir_lower.c` dropped **42 → 7** (across 5 lines). `Array#<<` dispatches via `BP_ARR_PUSH` with zero shift collision. |
-| **Repr field stripping (R1 A3)** | `lir_make_repr` / `lir_canonical_rk` rebuilt `Repr` from `TyKind` at 53 call sites, dropping `may_nil`/`opt_producer`/`big` | **Deleted.** LIR consumes settled Layer 1 `Repr`s directly. |
-| **Layer 1 boundary leaks (R1 A5)** | `cplan_direct_new` re-listed class exclusions; `gvar_runtime_owned` declared in `holder.h` and called via 256-byte `$g` buffer | `CtorPlan.direct_new` computed once in `cplan_ctor()`; `HolderRef.runtime_owned` populated in `holder.c`; `gvar_runtime_owned` moved to `builtin_names.c`. (`repr_of_holder` `HK_GVAR -> RK_OPT` already filed as PR `#15681`.) |
-| **`break`/`next` in inner loop condition (R2 §1)** | Inner loop pushed *after* lowering predicate, binding jumps to outer loop | Loop header/body/exit registered **before** lowering predicate or body. Both probes match Ruby 4.0.10 (`4`, `[4, 4]`). |
-| **`NilClass#*` dispatch on nilable receivers (R2 §1)** | 17-name hardcoded list; trapped with `sp_nil_recv` on program-defined `NilClass#length`/`NilClass#abs` | Shared Layer 1 `cplan_nil_lookup()` + `cplan_has_method_missing()` consulted before builtin dispatch; emits `IS_NIL` branch -> `LIR_CALL_DIRECT` (`SA_SELF_NIL`) for public 0-arg `NilClass` methods and declines unsupported routes cleanly. Both probes match Ruby 4.0.10 (`1, 90` and `100, 5`). |
-| **Verifier holes & silent fallback (R1 D4, R2 §1)** | Accepted int-as-array-receiver and slot `-1`; verifier failure fell back silently to legacy | `lir_verify()` checks operand roles, exact Reprs, slot bounds, array receivers, `CALL_DIRECT` ABIs (`SA_SELF_NIL`), and `CALL_OP` primitives; **aborts fatally** on failure under `--lir`; backed by `--check-lir-verify` negative/positive self-tests. |
-| **Quadratic dominators & 192 MiB empty-liveness RSS (R1 D3, R2 §1)** | O(blocks²) dense dominator bitsets; dense `nblocks × nvals` liveness even with 0 GC-managed values (349 MiB RSS on 8k branches) | **Cooper-Harvey-Kennedy** immediate dominators over RPO; **managed-only** dense liveness indexing (0 bytes allocated when `nmanaged == 0`) + `__builtin_ctzll` set-bit scan. 8k-branch peak RSS dropped **~349 MiB → 128.7 MiB** (vs 111.4 MiB legacy). |
-| **Hardcoded GC operand survival (R1 D2)** | `CALL_DIRECT` and `OBJ_NEW` opcodes hardcoded in liveness | Driven by `BuiltinOp.lir_flags` (`BOP_LIR_PROTECT_RECV` / `BOP_LIR_PROTECT_ARG0`), `ScopeAbi`, and `OBJ_NEW`. |
-| **Ambient state & compat (R1 A6)** | Global `g_tmp` counter; raw `__builtin_unreachable()` | Function-scoped `LirEmitCtx.next_tmp` (`_ltN`); `SP_UNREACHABLE()`. |
-| **Committed-path observability (R2 §1)** | Separate `lir_dump_program` pass could disagree with committed emission | `--dump-lir` and `--lir-trace` run on the actual `emit_method` path reporting `backend=lir\|legacy\|shadow` and first refusal `reason=`. |
+| **Single builtin table & zero name chains (R1 A1/A2/N1/N2)** | **Resolved** | `lir_builtins[]`, `LirBuiltin`, `bop_find_simple_zero()`, step-6 `cplan_builtin_overridden`/`lir_any_override` checks, and `nil?`/`!`/Bool-Sym `sp_streq` branches all deleted. `LIR_CALL_OP` carries `const BuiltinOp *row`; `nil?`/`!` use `BOP_ANY_RECV` rows and Bool/Symbol `==`/`!=` use `TY_BOOL`/`TY_SYMBOL` rows. `sp_streq` in `src/lir_lower.c` dropped **42 → 0**. |
+| **Shared `Array#push`/`<<`/`append` contract & formatter (R1 N3, R2 §5)** | **Resolved** | Added `cplan_array_push()`, `repr_array_push()`, and shared `emit_array_push_call()` in `src/codegen_util.c`; deleted `BOPE_ARRAY_PUSH`, `emit_op_array_push()`, 2 `tools/entry_names.allow` rows, and duplicate LIR push formatting (**−121 net lines** in `codegen_call_array.c` + `codegen_stmt.c`). Shared `bop_emit_zero_template()` in `src/codegen_ops.c`. |
+| **Backend-neutral effect flags & contract checks (R1 N4)** | **Resolved** | Renamed `BOP_LIR_*` to `BOP_EFF_*` (`eff_flags` on `BuiltinOp`). Added `bop_check_contracts()` (run by `--check-lir-verify`) verifying every `BP_ZERO_TEMPLATE` placeholder (`$r`/`$S` only) and auditing every `BOP_EFF_NO_GC` C helper against an explicit allowlist. |
+| **Repr preservation & `Repr.may_nil` (R1 A3/N6/N7)** | **Resolved** | Deleted `lir_make_repr` and the dead `handle = 1` rewrite in `lir_verify_slot`. LIR states single-face `handle = 1` on String values as its contract, and `lir_val_may_be_nil()` consumes Layer 1's `Repr.may_nil` directly (with `LirVal.non_null` strictly meaning proved non-NULL). |
+| **Single-owner eligibility predicates (R1 N5)** | **Mostly resolved** | Added `comp_class_is_plain_heap_obj()` (shared by `CtorPlan.direct_new`, `lir_supported_repr`, and `lir_lower_method`), `ScopeAbi.plain_positional` (deleting `lir_scope_plain_params`), `cplan_is_plain_direct()`, and `LIR_MAX_C_NAME_LEN`. Remaining method-gate flags (`yields`, `env_host`, etc.) stay explicit until those families lower. |
+| **v3 real-program bugs (R2 §6)** | **Resolved** | (1) `CplanVisRefusal.protected_guard` / `vis_guarded` populated in `cplan_call_vis()` so protected runtime self checks (`protected_call_self_below_owner_paths.rb`) are honored; (2) integer binops/unops decline wide/promoted results (`kernel_conv_protocol.rb` `1 << 70`); (3) `cplan_call_name()` propagates written selectors (`first`/`last`/`at`/`append`) into `LIR_ARRAY_GET`/`LIR_ARRAY_PUSH`/`LIR_CALL_OP` (`nil_receiver_called_names.rb`). |
+| **Synthetic verifier holes (R2 §6)** | **Resolved** | `lir_verify()` rejects `LIR_CONST_NIL` with `non_null = 1`, ordered String comparisons, extra `LIR_CALL_OP` operands, non-scalar `BP_*_LEN`/`EMPTY` dsts, and `jmp bb0`. All 10 graph tests + `bop_check_contracts()` run under `--check-lir-verify`. |
+| **Dominators, sparse liveness, home reuse & static literals (R1 D3, R2 §7)** | **Resolved** | Cooper–Harvey–Kennedy dominators; compiler-free `lir_compute_gc_roots(LirFunc *)` with lazy nonempty `live_in` bitsets; `LIR_CONST_NIL` and static frozen `LIR_CONST_STR` (`(&_fzl_*_o.s)`) excluded from GC roots and write barriers (`SP_GC_STORE_STATIC`); return-only join folding in `lir_simplify_cfg()`; intra-block physical home reuse drops 8k-String frame roots **16,001 → 2**. |
+| **Ambient state (R1 A6/N8)** | **Resolved** | `LirEmitCtx.next_tmp` replaces `g_tmp`; `SP_UNREACHABLE()` used; `g_lir_dump_buf` removed in favor of a function-local `Buf` in `codegen_program()`. |
+| **Compiler-free IR core link test (R2 §2)** | **Open** | `lir_compute_gc_roots(LirFunc *)` is already compiler-free; `lir_verify()` and `lir_emit_c()` still read `Compiler *` for callee signatures, slot names, and `emit_loop_polls`. Freezing method-local descriptors into `LirFunc` and adding a compiler-free link test is next. |
+| **Exceptions (R1 D1)** | **Open** | Design specified in Section 5.1; `rescue`/`ensure` remain on legacy until per-instruction `invoke` edges, `volatile` live-ins, and root-stack cutback are implemented. |
+| **Iterators & fusion (R1 D5)** | **Open** | Requires extracting `IterPlan`/`FoldPlan` into Layer 1 before lowering block-taking iterators. |
+| **Full-suite & Optcarrot cutover gates (R1 D6)** | **Open** | Wall-clock and corpus measurements on v4 are in Section 7; full `make test` + `test/ruby_spec` 4-lane parity, Optcarrot callgrind, and `make scale-test` remain cutover gates before changing defaults. |
 
 ---
 
@@ -66,22 +54,20 @@ Prism AST -> NodeTable -> Analyze (Layer 1: Repr, ScopeAbi, HolderRef, CallPlan,
                         lir_lower_method()     [src/lir_lower.c]
                               │
                               ▼
-                        lir_simplify_cfg()     [src/lir.c]  (jump-thread + compact)
+                        lir_simplify_cfg()     [src/lir.c]  (jump-thread, return-join fold, compact)
                               │
                               ▼
                         lir_verify()           [src/lir.c]  (CHK idom, SSA, roles, ABIs — FATAL)
                               │
                               ▼
-                        lir_compute_gc_roots() [src/lir.c]  (O(1) alias + managed-only liveness)
+                        lir_compute_gc_roots() [src/lir.c]  (compiler-free alias + sparse managed liveness)
                               │
                               ▼
-                        lir_emit_c()           [src/lir_emit.c] (pure C inline + parallel copies)
+                        lir_emit_c()           [src/lir_emit.c] (pure C inline, home reuse, parallel copies)
 ```
 
-**Hard architectural boundary:**
-- `src/lir*.c` **consumes** settled Layer 1 contracts: `repr_of()`, `repr_of_slot()`, `repr_scope_abi()`, `holder_of_node()` (with `runtime_owned` and `RK_OPT`), `cplan_user()`, `cplan_direct_new()` (`CtorPlan.direct_new`), `cplan_nil_lookup()`, `cplan_builtin_op_row()`, `BuiltinOp.prim`/`lir_flags`, and `emit_boxed_repr()`/`emit_unbox_repr()`.
 - `src/lir*.c` **never** runs type inference, **never** mutates `LocalVar`/`Scope`/`ClassInfo` types, **never** touches `g_pre` or `g_tmp`, **never** scrapes C template strings, and **never** emits GNU statement expressions `({ ... })`.
-- Unsupported Ruby constructs decline cleanly with a structured reason (`reason=...`) and fall back to legacy emission during incremental rollout; an **invalid graph** is a compiler bug and aborts immediately in `lir_verify()`.
+- Unsupported Ruby constructs decline cleanly (`reason=...`); an invalid lowered graph aborts compilation fatally in `lir_verify()`.
 
 ---
 
@@ -89,139 +75,94 @@ Prism AST -> NodeTable -> Analyze (Layer 1: Repr, ScopeAbi, HolderRef, CallPlan,
 
 ### 4.1 Strict-SSA Virtual Values (`LirVal`) & Slots (`LirSlot`)
 
-Every virtual value `v0, v1, ...` has at most one definition (either a block parameter or `in->dst`):
+Every virtual value `v0, v1, ...` has at most one definition (block parameter or `in->dst`). `LIR_LOAD_SLOT` and `LIR_STORE_SLOT` carry an integer-indexed `LirSlot` populated once from `holder_of_node()` (`kind`, `is_opt`, `cid`, `idx`, `ty`).
 
-```c
-typedef struct {
-  int id;
-  Repr repr;                  /* settled Layer 1 Repr (never reconstructed from TyKind) */
-  unsigned char gc_kind;      /* LIR_GC_NONE | PTR | RBVAL | SRANGE | VOBJ */
-  unsigned char needs_root;   /* computed by lir_compute_gc_roots() */
-  unsigned char non_null;     /* 1: proved non-NULL pointer (fresh alloc / self) */
-  unsigned char alias_kind;   /* LIR_ALIAS_NONE | SELF | LOCAL */
-  int alias_slot;             /* LIR_ALIAS_LOCAL: index in fn->scope->locals */
-} LirVal;
-```
-
-`LIR_LOAD_SLOT` and `LIR_STORE_SLOT` carry an integer-indexed `LirSlot` populated once from `holder_of_node()` (`kind`, `is_opt`, `cid`, `idx`, `ty`) — zero string comparisons in analysis or emission.
-
-### 4.2 Orthogonal 28-Opcode Instruction Set
-
-All core IR operations fit in 28 atomic opcodes with **zero** `LIR_MOV`, **zero** `LIR_NOP`, **zero** compound macro-ops, and a tagged `LirInst.u` union payload:
+### 4.2 Orthogonal 29-Opcode Instruction Set
 
 | Category | Opcodes |
 |---|---|
-| Constants (6) | `CONST_INT`, `CONST_FLOAT`, `CONST_BOOL`, `CONST_NIL`, `CONST_STR`, `CONST_SYM` |
+| Constants (6) | `CONST_INT`, `CONST_FLOAT`, `CONST_BOOL`, `CONST_NIL`, `CONST_STR` (static `&_fzl_*_o.s` when frozen), `CONST_SYM` |
 | Self & Slots (3) | `LOAD_SELF`, `LOAD_SLOT`, `STORE_SLOT` |
-| Primitives (2) | `BINOP` (`add..shr`, non-GC / non-allocating), `UNOP` (`neg`, `not`, `bnot`) |
+| Primitives (2) | `BINOP` (`add..shr`, non-GC), `UNOP` (`neg`, `not`, `bnot`) |
 | Coercions & Predicates (7) | `BOX`, `UNBOX`, `INT_TO_FLOAT`, `OPT_WRAP`, `OPT_UNWRAP`, `IS_NIL`, `TRUTHY` |
-| Containers (6) | `ARRAY_ALLOC`, `ARRAY_GET`, `ARRAY_SET`, `HASH_ALLOC`, `HASH_GET`, `HASH_SET` |
+| Containers (7) | `ARRAY_ALLOC`, `ARRAY_GET`, `ARRAY_SET`, `ARRAY_PUSH` (shared `emit_array_push_call`), `HASH_ALLOC`, `HASH_GET`, `HASH_SET` |
 | Calls & Safepoints (4) | `CALL_DIRECT` (incl. `SA_SELF_NIL`), `CALL_OP` (`const BuiltinOp *row`), `OBJ_NEW`, `LOOP_POLL` |
 
-Array and hash literals lower left-to-right to atomic `ARRAY_ALLOC` + `CALL_OP(BP_ARR_PUSH)` and `HASH_ALLOC` + `HASH_SET`, so backward liveness roots containers and pending elements automatically without macro-op carve-outs.
+### 4.3 Verification, Sparse Liveness & Physical Home Reuse
 
-### 4.3 Explicit CFG, Verification, Rooting & Parallel Copies
-
-- **CFG terminators:** `JMP(edge)`, `BRANCH(cond, edge, else_edge)`, `SWITCH(cond, cases[], default_edge)`, `RET(val)`, `RET_VOID`, `UNREACHABLE`.
-- **Verification (`lir_verify`):** computes RPO and **Cooper-Harvey-Kennedy** immediate dominators, checks entry invariants (`bb0` has 0 params and 0 incoming edges), single-def SSA, strict dominance on every reachable operand, exact slot bounds (`HK_LOCAL`/`HK_IVAR`/`HK_GVAR`), operand roles/Reprs per opcode (including `ARRAY_GET`/`SET`, `CALL_DIRECT` callee `ScopeAbi`, `CALL_OP` `BopPrim` contracts), distinct `SWITCH` keys, and edge-to-param arity & Repr compatibility.
-- **Rooting (`lir_compute_gc_roots`):**
-  1. `O(1)` read-only local aliasing (`!written[slot.idx]` across the function -> emit `lv_<name>` directly; any written local materializes loads into SSA temps, preserving slot-vs-value separation on `saved_recv`).
-  2. Dense numbering over GC-managed non-aliased values only (`nmanaged == 0` skips all bitset allocation).
-  3. Exact backward fixed point over block parameters: `edge_live = (live_in[tb] \ tb.params) ∪ e.args`.
-  4. Backward walk per block with `__builtin_ctzll` set-bit iteration across safepoints (`lir_inst_may_gc` reads `BuiltinOp.lir_flags & BOP_LIR_NO_GC`), plus operand-survival protection driven by `BOP_LIR_PROTECT_RECV` / `BOP_LIR_PROTECT_ARG0`, `ScopeAbi` (caller-owned `self` & args on `CALL_DIRECT`), and `OBJ_NEW`.
-  5. Note: computed roots are currently hoisted and rooted for the whole function frame (conservative frame lifetime, not per-point push/pop).
-- **Parallel-copy edge lowering (`emit_lir_edge_args`):** cycle-safe topological emission breaking cycles via function-scoped scratch temps `_ltN` from `LirEmitCtx.next_tmp`.
+- **Verification (`lir_verify`):** RPO + Cooper–Harvey–Kennedy immediate dominators; entry invariants (`bb0` has 0 params and 0 incoming edges); single-def SSA; strict dominance; slot bounds; exact operand counts/roles/Reprs per opcode and `BopPrim`; `ArrayPushPlan` verification on `LIR_ARRAY_PUSH`; distinct `SWITCH` keys; edge arity & Repr compatibility.
+- **Rooting (`lir_compute_gc_roots`):** compiler-free; excludes `LIR_CONST_NIL` and static frozen `LIR_CONST_STR`; allocates `live_in[bi]` lazily only for blocks with nonempty live-in sets and recomputes `live_out` on demand; protects caller-owned operands via `BuiltinOp.eff_flags` (`BOP_EFF_PROTECT_RECV`/`ARG0`), `CALL_DIRECT`, `OBJ_NEW`, and container mutators.
+- **Physical home reuse (`lir_plan_inlining`):** instruction-defined rooted values whose uses stay within their defining block reuse physical `_ltN` homes across blocks (matched by exact `(gc_kind, as_ty, kind)`), bounding frame pointer count to max concurrent intra-block demand instead of `O(statements)`.
 
 ---
 
-## 5. Layer 1 Prerequisites (Standalone PRs Before Broad Migration)
+## 5. Design Gaps to Close Before Broad Rollout
 
-Both reviews converge on the same prerequisite discipline: **fix Layer 1 gaps underneath first, in small PRs with unchanged legacy C output**, before expanding LIR coverage across families:
+### 5.1 Exceptions (`D1`)
+Per-block `unwind_bb` is insufficient for `setjmp`/`longjmp` (`sp_exc_stack`). Before `rescue`/`ensure` lower natively:
+1. Split blocks at may-raise instructions inside protected regions (`invoke`-style `(normal_edge, unwind_edge)`), defining the instruction's result only on `normal_edge`.
+2. Emit `volatile` (or frame-pinned) storage for values live-in at handlers and slots written inside protected regions, including reused homes.
+3. Restore GC root depth on exceptional edges and preserve pending `return`/`break`/`next` exits across `ensure`.
+4. Verify that every may-raise instruction inside a protected region carries an explicit exceptional edge.
 
-1. **Complete `Repr.may_nil` for `TY_STRING` and `TY_SYMBOL` scalars (Review 1 A7):**
-   - Currently `repr_of(s.itself)` can report `TY_SYMBOL, RK_SCALAR, may_nil=0` even when `s` is nil on one path (legacy codegen papers over this by checking separate nil facts; LIR v3 currently retains `LirVal.non_null` as a guard).
-   - Fix `may_nil` completeness in Layer 1 (`repr.c`), verified by `--repr-check`, then restrict `LirVal.non_null` strictly to "proved non-NULL pointer optimization".
-2. **Fix receiver evaluation order on `master` (Review 2 §3):**
-   - Land the standalone fix for `s = a[0]; s + (s = a[1]; replace(a))` on legacy codegen so unmodified Spinel matches Ruby 4.0.10 before differential comparison.
-3. **Land this branch's Layer 1 contract cleanups independently (Review 1 A5, Review 2 §5):**
-   - PR `#15681` (`repr_of_holder` `HK_GVAR -> RK_OPT`) and PR `#15684` (`cg_infer_calls`/`cg_comp_ntype -> 0`) are already open.
-   - Follow with small PRs for `CtorPlan.direct_new`, `HolderRef.runtime_owned` + `gvar_runtime_owned` in `builtin_names.c`, and shared `cplan_nil_lookup()`.
-4. **Per-site `BuiltinOp` record & remaining rows (Review 1 A1/A2):**
-   - Record the bound `const BuiltinOp *` once per call site (`cplan_builtin_site`) and complete `BopPrim` / `lir_flags` tagging for remaining builtin families (checked by `bop-arity-check-test` and a traits-style verifier).
-5. **Lift iterator & fusion plans into Layer 1 (Review 1 D5):**
-   - Extract `IterPlan` / `FoldPlan` from `codegen_iter.c` / `codegen_fold.c` into Layer 1 before lowering block-taking iterators so LIR consumes plans rather than re-implementing loop fusion.
-6. **Decouple IR verification & emission from `Compiler *` (Review 2 §2):**
-   - Copy method-local slot/signature/name descriptors into `LirFunc` (as demonstrated in `spinel-lir-contracts`'s `body_plan` + `lir_check` + `lir_print`) so verifier, liveness, and C printer run completely free of `Compiler *` and `NodeTable *`.
+### 5.2 Remaining Contracts & Core Isolation
+- Freeze method-local callee signatures, slot names, and poll descriptors into `LirFunc` and add a link test excluding compiler/AST/legacy objects.
+- Extract `IterPlan`/`FoldPlan` into Layer 1 (`D5`) before lowering iterators.
+- Lift the top method-level blockers measured on the 300-program sample (`entry-abi`, `class-kind`, `call-block`, polymorphic dispatch `SWITCH_CLASS`, captured cells).
 
 ---
 
-## 6. Design Gaps to Close Before Phase 2
+## 6. Migration Decision: Path A (Whole-Method Opt-In + Layer 1 Consolidation)
 
-### 6.1 Exceptions (`D1`): `invoke`-Style Edges, `volatile` Live-Ins & Root-Stack Cutback
+Both rounds of reviews evaluated **Path A** (whole-method opt-in) against **Path B** (`LIR_OPAQUE` subtree escape):
 
-A per-block `unwind_bb` is **insufficient** for Spinel's `setjmp`/`longjmp` exception runtime (`sp_exc_stack`), because raises occur per instruction and C `longjmp` invalidates non-`volatile` locals modified after `setjmp`. Before `rescue` / `ensure` lower natively:
-1. **Split blocks at may-raise operations inside protected regions (`invoke`-style):** every may-raise instruction in a guarded region terminates its block with an explicit `(normal_edge, unwind_edge)`. Its destination value is defined only on `normal_edge`.
-2. **Model `volatile` requirements from liveness:** every SSA value live-in at an exception handler, plus every memory slot written inside the protected region, is emitted `volatile` (or held in a root-frame slot).
-3. **Restore GC root depth & preserve pending exits:** exceptional edges cut the GC root stack back to the handler's frame depth and preserve pending `return`/`break`/`next` exits across `ensure`.
-4. **Verify:** `lir_verify()` rejects any may-raise instruction inside a protected region that lacks an explicit exceptional edge.
+- **Path B (`opaque-v3.patch` on 1,559 entries):** lifted reported LIR entries from **464 → 1,275**, adding **0** fully native bodies (596 mixed + 215 escape-only, 1,578 escapes). Crucially, Path B does **not** allow early legacy deletion: top-level scripts, blocks, wrappers, the 48% of methods behind method-level gates, and any inner expression wrapped in an outer opaque call (`puts((a << 1).length)`, `puts(saved(a))`) all continue invoking legacy `emit_expr` recursively.
+- **Path A + Layer 1 consolidation (`Array#push`/`<<`/`append`, now landed on this branch):** moving single-value push eligibility (`cplan_array_push`), payload adaptation (`repr_array_push`), and runtime-call formatting (`emit_array_push_call`) into Layer 1 deleted **121 net lines from `src/codegen_call_array.c` + `src/codegen_stmt.c`**, removed `BOPE_ARRAY_PUSH` and `emit_op_array_push` completely, and deleted 2 `tools/entry_names.allow` rows — immediately, without coupling LIR to `g_pre` or AST emission.
 
-### 6.2 Polymorphic Dispatch, Closures & Frame Planner
-
-- **Polymorphic dispatch (`CP_SWITCH` / `CP_PER_ARM`):** lower to a `SWITCH_CLASS` terminator with per-class arm blocks sharing Layer 1 `CallPlan`, rather than duplicating dispatch trees.
-- **Closures & remaining storage:** add captured cell loads/stores (`LIR_LOAD_CELL` / `LIR_STORE_CELL`), `HK_CVAR`/`HK_CONST`, and instance `self` / hidden args / callable versions via `ScopeAbi` (Review 2 §5 noted receiver ABI is the #1 blocker on multi-statement methods: 202 of 589 entries).
-- **Whole-frame root planner:** once inputs, locals, and temporaries are all planned by LIR, retire text-based root discovery and elision in `codegen.c`.
+**Committed strategy (Path A):**
+1. Land shared Layer 1 contracts and unified row formatters as standalone PRs on `master` (deleting duplicated legacy emitter logic in the same PR).
+2. Keep LIR whole-method opt-in (`--lir`) with zero AST-emitter callbacks and a clean compiler-free core boundary.
+3. Lift method-level gates (`entry-abi`, `class-kind`, polymorphic dispatch, iterators via `IterPlan`, closures, D1 exceptions) in measured order.
+4. Retire legacy emitters per family once all callers (including top-level, blocks, and wrappers) migrate and pass the acceptance gate.
 
 ---
 
-## 7. Migration Strategy: Reconciling Pure Opt-In vs `LIR_OPAQUE`
+## 7. Acceptance Gate (`#7100` Proposal / D6) & Measured v4 Numbers
 
-Both reviews highlight the same central risk: **never maintain two full backends indefinitely**. Two concrete migration paths have been empirically proven; they share 100% of the Layer 1 prerequisites, IR core, verifier, liveness, and D1 exception design:
+Because Layer 2 changes generated C by design, every cutover milestone replaces `#7100` Layer 1's byte-identical C rule with a **4-part acceptance gate**:
+1. **Correctness & warnings:** 100% identical outputs vs Ruby 4.0.10 across `make test` and `test/ruby_spec` in plain, `SPINEL_GC_STRESS=1`, `SPINEL_GC_STRESS=2`, and `SPINEL_GC_VERIFY=1`; `--check-lir-verify` pass; zero `lir_verify()` failures; zero C compiler warnings.
+2. **Runtime cost:** callgrind instruction counts and wall-clock runtime no worse on `optcarrot` and `benchmark/`.
+3. **Compile time & memory:** `scale-test` within 0.05 of baseline (same unit/baseline variance reported) and bounded RSS / frame pointer count on large-CFG stress probes.
+4. **Net code deletion:** C diff explained per family, with superseded legacy logic deleted in the same PR.
 
-### Path A — Pure Whole-Method Opt-In (This Branch & Review 2)
-- LIR remains completely free of AST emitter hooks; verified LIR callers invoke legacy callees through shared `ScopeAbi`.
-- Coverage expands by lifting top method-level blockers in measured order (instance `self` -> polymorphic dispatch -> iterators via `IterPlan` -> closures -> D1 exceptions).
-- Legacy emission for a family is deleted once full-suite parity and performance gates pass for all callers of that family.
-- **Pros:** zero coupling between LIR and `g_pre`/AST codegen; clean `Compiler`-free IR boundary from day one.
-- **Cons:** `codegen*.c` shrinks later in the rollout; methods mixing one unsupported expression with supported code stay on legacy until that expression lowers natively.
-
-### Path B — `LIR_OPAQUE` Subtree Escape (Proven in Review 1's `opaque-escape.patch`)
-- Every eligible method enters LIR immediately. Any unsupported subtree without non-local control transfers (`return`/`break`/`next`/`redo`/`retry`/`yield`, checked by `nt_subtree_has_any_kind`) lowers to a single safepoint instruction `LIR_OPAQUE` asking the AST emitter for one canonical representation (`emit_boxed`) inside a captured `cg_pre_capture` buffer.
-- Read-only local aliasing is disabled when a function contains an opaque instruction (or counts writes inside opaque subtrees); LIR roots its own values live across `LIR_OPAQUE`.
-- **Proven result:** +107 lines on this branch lifted 300-program sample coverage from **737 → 1,524 methods** (across 147 programs) at **300/300 identical** in plain and `SPINEL_GC_STRESS=2`, and `bm_ao_render` from **33 → 39 / 47 methods** (byte-identical across all 3 GC lanes).
-- **Pros:** enables `#7100`'s "one family per PR, delete legacy code in the same PR" discipline so `codegen*.c` shrinks monotonically from PR #1; `LIR_OPAQUE` and `g_pre` are deleted together on the final PR.
-- **Cons:** requires A7 (`may_nil` completeness) first, temporarily couples `lir_emit.c` to `emit_boxed`/`emit_stmt`, and needs callgrind/C-size measurement on opaque-heavy methods before adoption.
-
-**Recommendation:** Land Section 5's Layer 1 PRs and the LIR core + fatal verifier (emitting nothing by default) first, then choose Path A vs Path B with Matz before opening Phase 1 family PRs.
-
----
-
-## 8. Acceptance Gate (`#7100` Proposal / D6) & Measured v3 Numbers
-
-Matz closed `#7100` Layer 1 noting that Layer 2 changes generated C by design and therefore requires a new proposal backed by hard numbers. Because byte-identical C cannot be the safety net for Layer 2, every Phase 1+ family cutover PR must satisfy this **4-part acceptance gate**:
-
-1. **Correctness & warnings:** 100% identical outputs vs Ruby 4.0.10 / legacy across `make test` and `test/ruby_spec` in all 4 lanes (plain, `SPINEL_GC_STRESS=1`, `SPINEL_GC_STRESS=2`, `SPINEL_GC_VERIFY=1`), `--check-lir-verify` pass, zero `lir_verify()` failures, and zero C compiler warnings.
-2. **Runtime cost:** callgrind instruction counts and wall-clock runtime no worse on `optcarrot` and the benchmark suite.
-3. **Compile time & memory:** `scale-test` within 0.05 of baseline and peak RSS bounded on large-CFG stress probes.
-4. **Net code deletion:** C diff explained per family, with the replaced legacy AST emitter path deleted upon cutover.
-
-### 8.1 Prototype Footprint (`v3`)
+### 7.1 Prototype Footprint (`v4`, rebased on `5e46f98322`)
 
 | File | LOC | Responsibility |
 |---|---:|---|
-| `src/lir.h` | 218 | Strict-SSA IR types, tagged `LirInst.u`, `LirSlot`, 28 atomic `LirOp`s, `LIR_CALL_OP` (`const BuiltinOp *`) |
-| `src/lir.c` | 1,510 | Constructors, `lir_simplify_cfg()`, CHK dominators, strict role/ABI/holder `lir_verify()` + `--check-lir-verify` self-tests, managed-only liveness & operand-protection rooting, `--dump-lir` |
-| `src/lir_lower.c` | 1,709 | AST -> LIR lowering consuming Layer 1 contracts (`sp_streq` reduced **42 → 7**, zero second builtin table, zero C-template scraping, fatal `lir_verify()`) |
-| `src/lir_emit.c` | 872 | Linear LIR -> C emitter (function-scoped `_ltN`, `SP_UNREACHABLE()`, zero `g_pre`, zero `({`, pure C inlining, parallel-copy edge lowering) |
-| **Total LIR** | **4,309** | Plus +257/-122 lines of Layer 1 contract cleanups & CLI/dispatch wiring across 12 files |
+| `src/lir.h` | 220 | Strict-SSA IR types, tagged `LirInst.u`, `LirSlot`, 29 atomic `LirOp`s, `LIR_CALL_OP` (`const BuiltinOp *`) |
+| `src/lir.c` | 1,635 | Constructors, `lir_simplify_cfg()` (with return-join folding), CHK dominators, strict `lir_verify()` + 10 self-tests + `bop_check_contracts()`, compiler-free sparse `lir_compute_gc_roots()`, `--dump-lir` |
+| `src/lir_lower.c` | 1,704 | AST -> LIR lowering consuming Layer 1 contracts (`sp_streq`: **42 → 0**, zero second table, fatal `lir_verify()`) |
+| `src/lir_emit.c` | 915 | Linear LIR -> C emitter (shared `emit_array_push_call` & `bop_emit_zero_template`, static `&_fzl_*_o.s`, intra-block home reuse, parallel copies) |
+| **Total LIR** | **4,474** | Plus Layer 1 consolidation (`codegen_call_array.c` **−64 net**, `codegen_stmt.c` **−57 net**, `entry_names.allow` **−2**) |
 
-### 8.2 Verification, Corpus Parity & Scalability Measurements (`v3`)
+### 7.2 Verification, Corpus Parity & Benchmark Measurements (`v4`)
 
 | Workload / Check | Scope | Result |
 |---|---|---|
-| **300-program random `test/` corpus** (`sample-300.txt`, seed 7, fatal `lir_verify()`) | 280 runnable programs (20 negative/non-compiling legacy skips); **743 methods lowered** across 127 programs | **280 / 280 identical** in plain **and** `SPINEL_GC_STRESS=2`; **0** compile errors, **0** verifier failures |
-| **`test/lir_prototype.rb`** (`FIXTURE` + `FROZEN` + `REOPEN` + `REVIEW2_FIXTURE`) | **50** fixture methods + 1 frozen + all **6** Review 2 probes (`break`/`next` in inner loop cond, `NilClass#length`, `NilClass#abs`, `Array#<<`, `saved_recv`) | **100% match vs Ruby 4.0.10** in plain and `SPINEL_GC_STRESS=2`; `--lir-trace` confirms `backend=lir` on all 6 probes; `--check-lir-verify` **PASS** |
-| **`benchmark/bm_ao_render.rb`** | **33 / 47 (70.2%)** methods lowered | **Byte-identical** output in plain, `SPINEL_GC_STRESS=1`, and `SPINEL_GC_STRESS=2`; `SP_GC_ROOT*` **55 → 44 (-20%)**; GNU `({` **69 → 37 (-46%, 0 in lowered)**; C LOC 2,270 → 2,990 |
-| **8,000-branch scalar RSS stress probe** (16,001 blocks, 48,001 SSA vals) | Compile-only (`-c`), macOS `/usr/bin/time -l` | Legacy: **111.4 MiB** (0.58s user); v2.2: ~349 MiB; **v3: 128.7 MiB (0.61s user)** — 0 bytes liveness bitset allocation when `nmanaged == 0` |
-| **Repository invariant checks** | `bop-arity-check-test`, `entry-names-check`, `ty-setter-check`, `traits-check-test`, `--check-lir-verify` | **All PASS** (494 Method#arity rows & 1,211 rows, 0 errors; 54 TyTraits kinds, 0 diffs) |
+| **300-program random `test/` corpus** (`sample-300.txt`, seed 7) | 287 runnable + 13 both-refused (**734** methods lowered) | **287 / 287 identical** in plain **and** `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1`; **0** compile/verifier failures |
+| **Round 2 real-program bug regressions** | `protected_call_self_below_owner_paths.rb`, `kernel_conv_protocol.rb`, `nil_receiver_called_names.rb`, Review 2 `array_push.rb` (`family`/`dispatch`/`reopen`), Review 1 `nb.rb`/`q3.rb` | **All PASS** in plain and `SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1` |
+| **Repo invariant checks** | `make infer-test` (all 3 shards), `entry-names-check` (81 sites), `bop-arity-check-test` (1,260 rows), `ty-setter-check`, `--check-lir-verify` (10 graph tests + `bop_check_contracts`) | **All PASS** |
+| **8,000 managed String updates (`str8000`)** | Compile-only (`-S`), macOS `/usr/bin/time -l` | Legacy: `0.87s`, `122.5 MiB`, `2` roots · v3: `197.7 MiB`, `16,001` roots, `7.76 MB` C · **v4: `0.86s`, `145.8 MiB`, `2` roots, `4.18 MB` C** |
 
-*(Open measurements still required before opening the `#7100` proposal to Matz: callgrind / wall-clock benchmark comparison on `optcarrot` and `benchmark/`, `make scale-test`, and C-size reduction via local-load expression inlining.)*
+**Benchmark wall-clock comparison (5-run median, idle CPU, identical output on all 6):**
+
+| Benchmark | Lowered methods | Legacy | LIR v4 | Ratio | C lines (leg -> v4) | `SP_GC_ROOT` (leg -> v4) |
+|---|---:|---:|---:|---:|---:|---:|
+| `bm_ao_render.rb` | 33 / 39 | 103.1 ms | **97.9 ms** | **0.949x** | 2,270 -> 2,952 | 60 -> **46** |
+| `bm_binary_trees.rb` (`14`) | 2 / 3 | 69.4 ms | **60.9 ms** | **0.877x** | 798 -> 834 | 13 -> **12** |
+| `bm_fib.rb` | 1 / 1 | 30.8 ms | **28.9 ms** | **0.940x** | 140 -> 156 | 0 -> 0 |
+| `bm_ackermann.rb` | 1 / 1 | 56.1 ms | **51.4 ms** | **0.916x** | 102 -> 134 | 0 -> 0 |
+| `bm_gcbench.rb` | 3 / 6 | 263.2 ms | **249.8 ms** | **0.949x** | 565 -> 637 | 16 -> 16 |
+| `bm_point_in_polygon.rb` | 3 / 6 | 50.2 ms | **48.7 ms** | **0.971x** | 1,069 -> 1,315 | 10 -> 10 |
+
+*(Still required before changing defaults: Optcarrot callgrind, `make scale-test`, and full `make test` + `test/ruby_spec` 4-lane runs.)*

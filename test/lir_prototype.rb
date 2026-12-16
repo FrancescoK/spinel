@@ -670,4 +670,94 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   vtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", vsrc, "-o", vbin, err: [:child, :out]], &:read)
   puts "opw_ovr_ok=#{vtrace.include?("entry=sp_opw_ovr backend=lir")}"
   puts IO.popen([vbin], &:read)
+
+  # 7. Verify v4 regression fixes: protected runtime self check, wide 1 << 70 shift,
+  #    nil-receiver written selectors (first/last/at/append), and Array#append lowering.
+  v4_fixture = <<~'RUBY'
+    # frozen_string_literal: true
+    $v4log = []
+    class V4Base
+      def call_prot(o, i) = o.deep(i.tick)
+    end
+    class V4Lazy < V4Base
+      protected
+      def tick = ($v4log << :tick; 1)
+    end
+    class V4Deep < V4Lazy
+      protected
+      def deep(x) = ($v4log << :deep; x)
+    end
+    class V4Wide
+      def shift(f) = f ? (1 << 70) : nil
+    end
+    class V4Arr
+      def setup = (@a = [10, 20, 30])
+      def f_first = @a.first
+      def f_last  = @a.last
+      def f_at    = @a.at(1)
+      def f_app(x) = @a.append(x)
+    end
+    class V4Tag
+      def initialize = (@tag = "static")
+      def tag = @tag
+    end
+    def v4_sym_nil(flag)
+      s = flag ? :hello : nil
+      s
+    end
+    def v4_sym_unbox(x)
+      s = :seed
+      s = x if x.nil?
+      s
+    end
+    def v4_hash_at(h) = h.at(0)
+    def v4_try_prot(s)
+      $v4log = []
+      begin
+        r = s.call_prot(V4Deep.new, V4Lazy.new)
+        [r, $v4log]
+      rescue NoMethodError
+        [:nme, $v4log]
+      end
+    end
+    p v4_try_prot(V4Base.new)
+    p v4_try_prot(V4Lazy.new)
+    p v4_try_prot(V4Deep.new)
+    p [V4Wide.new.shift(true), V4Wide.new.shift(false)]
+    %i[f_first f_last f_at].each do |m|
+      begin
+        V4Arr.new.public_send(m)
+      rescue NoMethodError => e
+        puts e.message
+      end
+    end
+    begin
+      V4Arr.new.f_app(99)
+    rescue NoMethodError => e
+      puts e.message
+    end
+    va = V4Arr.new; va.setup
+    p [va.f_first, va.f_last, va.f_at, va.f_app(40)]
+    p V4Tag.new.tag
+    p [v4_sym_nil(true), v4_sym_nil(false)]
+    p [v4_sym_unbox(:ok), v4_sym_unbox(nil)]
+    begin
+      v4_hash_at({ 0 => 42 })
+    rescue NoMethodError => e
+      puts "hash_at_nme=#{e.message.include?("at")}"
+    end
+  RUBY
+  v4src = File.join(dir, "v4.rb")
+  v4bin = File.join(dir, "v4")
+  File.write(v4src, v4_fixture)
+  v4trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", v4src, "-o", v4bin, err: [:child, :out]], &:read)
+  puts "v4_prot_declined=#{v4trace.include?("entry=sp_V4Base_call_prot backend=legacy reason=visibility")}"
+  puts "v4_wide_declined=#{v4trace.include?("entry=sp_V4Wide_shift backend=legacy reason=int-wide")}"
+  puts "v4_arr_lir=#{v4trace.include?("entry=sp_V4Arr_f_first backend=lir") && v4trace.include?("entry=sp_V4Arr_f_app backend=lir")}"
+  puts "v4_sym_lir=#{v4trace.include?("entry=sp_v4_sym_nil backend=lir") && v4trace.include?("entry=sp_v4_sym_unbox backend=lir")}"
+  puts "v4_hash_at_declined=#{v4trace.include?("entry=sp_v4_hash_at backend=legacy reason=was-at")}"
+  v4out = IO.popen([v4bin], &:read)
+  v4gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v4bin], &:read)
+  puts "v4_gc2_match=#{v4out == v4gc2}"
+  puts v4out
 end

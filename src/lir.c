@@ -25,6 +25,7 @@ static void lir_edge_free(LirEdge *e) {
   free(e->args);
   e->args = NULL;
   e->nargs = 0;
+  e->target = -1;
 }
 
 void lir_func_free(LirFunc *fn) {
@@ -136,7 +137,7 @@ void lir_term_add_case(LirTerm *t, long long key, int target, const int *args, i
 }
 
 /* Structural safepoint predicate: can executing `in` allocate or invoke code
-   that may trigger GC? Builtin ops read their Layer 1 BuiltinOp.lir_flags
+   that may trigger GC? Builtin ops read their Layer 1 BuiltinOp.eff_flags
    directly instead of guessing from templates or duplicating a table. */
 int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
   switch (in->op) {
@@ -167,11 +168,13 @@ int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
       return 1;
     }
     case LIR_CALL_OP:
-      return (in->u.bop.row && (in->u.bop.row->lir_flags & BOP_LIR_NO_GC)) ? 0 : 1;
-    case LIR_UNBOX:
+      return (in->u.bop.row && (in->u.bop.row->eff_flags & BOP_EFF_NO_GC)) ? 0 : 1;
     case LIR_CONST_STR:
+      return in->u.str.frozen ? 0 : 1;
+    case LIR_UNBOX:
     case LIR_ARRAY_ALLOC:
     case LIR_ARRAY_SET:
+    case LIR_ARRAY_PUSH:
     case LIR_HASH_ALLOC:
     case LIR_HASH_GET:
     case LIR_HASH_SET:
@@ -238,6 +241,30 @@ void lir_simplify_cfg(LirFunc *fn) {
       lir_thread_edge(fn, bb->unwind_bb, &t->edge);
       for (int k = 0; k < t->ncases; k++)
         lir_thread_edge(fn, bb->unwind_bb, &t->cases[k].edge);
+    }
+  }
+
+  /* Fold return-only join blocks: `jmp bb_ret(v)` where `bb_ret(p): ret p`
+     becomes `ret v` directly, avoiding pointless phi temps and extra CFG hops. */
+  for (int bi = 0; bi < nb; bi++) {
+    LirBlock *bb = &fn->blocks[bi];
+    LirTerm *t = &bb->term;
+    if (t->kind != LIR_TERM_JMP) continue;
+    int d = t->edge.target;
+    if (d <= 0 || d >= nb) continue;
+    const LirBlock *tb = &fn->blocks[d];
+    if (tb->ninsts != 0 || tb->unwind_bb != bb->unwind_bb) continue;
+    if (tb->term.kind == LIR_TERM_RET && tb->nparams == 1 && t->edge.nargs == 1 &&
+        tb->term.ret_val == tb->params[0]) {
+      int rv = t->edge.args[0];
+      lir_edge_free(&t->edge);
+      t->kind = LIR_TERM_RET;
+      t->ret_val = rv;
+    }
+    else if (tb->term.kind == LIR_TERM_RET_VOID && tb->nparams == 0 && t->edge.nargs == 0) {
+      lir_edge_free(&t->edge);
+      t->kind = LIR_TERM_RET_VOID;
+      t->ret_val = -1;
     }
   }
 
@@ -424,7 +451,6 @@ static const char *lir_verify_slot(const Compiler *c, const LirFunc *fn, const L
   }
   if (have_actual) {
     if (actual_r.as_ty == TY_NIL) actual_r.kind = RK_BOXED;
-    if (actual_r.as_ty == TY_STRING && actual_r.kind == RK_PTR) actual_r.handle = 1;
     if (!lir_repr_compat(val_r, actual_r)) return "slot Repr disagrees with Layer 1 holder";
     if ((actual_r.kind == RK_OPT) != (sl->is_opt != 0)) return "slot is_opt disagrees with Layer 1 holder";
   }
@@ -460,7 +486,9 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL) return "bad const_bool dst";
       return NULL;
     case LIR_CONST_NIL:
-      if (!dv || (dv->repr.kind != RK_BOXED && dv->repr.kind != RK_OPT && dv->repr.kind != RK_PTR))
+      if (dv && dv->non_null) return "const_nil contradicts non_null";
+      if (!dv || (dv->repr.kind != RK_BOXED && dv->repr.kind != RK_OPT &&
+                  dv->repr.kind != RK_PTR && dv->repr.as_ty != TY_SYMBOL))
         return "bad const_nil dst";
       return NULL;
     case LIR_CONST_STR:
@@ -501,10 +529,9 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
         if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
           return "comparison binop must produce bool";
         TyKind t = av->repr.as_ty;
-        if (t != TY_INT && t != TY_FLOAT && t != TY_STRING)
+        if (t != TY_INT && t != TY_FLOAT)
           return "ordered comparison unsupported operand type";
-        if (t == TY_STRING ? (av->repr.kind != RK_PTR || bv->repr.kind != RK_PTR)
-                           : (av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR))
+        if (av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR)
           return "ordered comparison operand repr mismatch";
       }
       else if (is_bit) {
@@ -574,8 +601,8 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       if (bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT)
         return "array_get index is not int";
       TyKind et = lir_array_elem_ty(av->repr.as_ty);
-      if (in->u.opt ? (dv->repr.kind != RK_OPT || dv->repr.as_ty != et || (et != TY_INT && et != TY_FLOAT))
-                    : !lir_elem_repr_ok(dv->repr, et, 0))
+      if (in->u.get.opt ? (dv->repr.kind != RK_OPT || dv->repr.as_ty != et || (et != TY_INT && et != TY_FLOAT))
+                        : !lir_elem_repr_ok(dv->repr, et, 0))
         return "array_get dst Repr mismatch";
       return NULL;
     }
@@ -590,6 +617,32 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
         return "array_set value Repr mismatch";
       return NULL;
     }
+    case LIR_ARRAY_PUSH: {
+      if (in->dst >= 0 || !av || !bv || in->c_op != -1 || in->nargs != 0)
+        return "array_push arity error";
+      if (av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
+        return "array_push receiver is not an array";
+      if (!av->non_null && (!in->u.nil_msg || !in->u.nil_msg[0]))
+        return "array_push nullable receiver missing selector";
+      ArrayPushPlan p = repr_array_push(av->repr.as_ty, bv->repr);
+      switch (p.input) {
+        case AP_BOX:
+        case AP_CHECK:
+          if (bv->repr.kind != RK_BOXED) return "array_push checked/boxed value requires RK_BOXED";
+          return NULL;
+        case AP_OPTIONAL:
+          if (bv->repr.kind != RK_OPT || bv->repr.as_ty != p.element)
+            return "array_push optional value Repr mismatch";
+          return NULL;
+        case AP_HOLD:
+          if (!lir_elem_repr_ok(bv->repr, p.element, 1))
+            return "array_push value Repr mismatch";
+          return NULL;
+        case AP_UNRESOLVED:
+          return "array_push unresolved value unsupported in LIR";
+      }
+      return "array_push bad plan";
+    }
     case LIR_HASH_ALLOC:
       if (!dv || dv->repr.kind != RK_PTR || !lir_is_supported_hash_ty(in->u.ty) ||
           dv->repr.as_ty != in->u.ty)
@@ -602,8 +655,8 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       if (!lir_hash_key_repr_ok(bv->repr, ty_hash_key(av->repr.as_ty)))
         return "hash_get key Repr mismatch";
       TyKind vt = ty_hash_val(av->repr.as_ty);
-      if (in->u.opt ? (dv->repr.kind != RK_OPT || dv->repr.as_ty != vt || (vt != TY_INT && vt != TY_FLOAT))
-                    : !lir_elem_repr_ok(dv->repr, vt, 0))
+      if (in->u.get.opt ? (dv->repr.kind != RK_OPT || dv->repr.as_ty != vt || (vt != TY_INT && vt != TY_FLOAT))
+                        : !lir_elem_repr_ok(dv->repr, vt, 0))
         return "hash_get dst Repr mismatch";
       return NULL;
     }
@@ -651,13 +704,16 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
     case LIR_CALL_OP: {
       const BuiltinOp *row = in->u.bop.row;
       if (!row || row->prim == BP_NONE || !av) return "bad call_op row or receiver";
+      int takes_arg = (row->prim == BP_STR_PLUS);
+      if (in->nargs != 0 || in->c_op != -1 || (takes_arg ? !bv : in->b != -1))
+        return "unexpected call_op operands";
       switch (row->prim) {
         case BP_ARR_LEN:
-          if (!dv || dv->repr.as_ty != TY_INT || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
+          if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
             return "bad arr.len call_op";
           return NULL;
         case BP_ARR_EMPTY:
-          if (!dv || dv->repr.as_ty != TY_BOOL || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
+          if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
             return "bad arr.empty? call_op";
           return NULL;
         case BP_ARR_FIRST:
@@ -670,26 +726,22 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
             return "bad arr.first/last dst Repr";
           return NULL;
         }
-        case BP_ARR_PUSH:
-          if (in->dst >= 0 || !bv || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
-            return "bad arr.push call_op";
-          if (!lir_elem_repr_ok(bv->repr, lir_array_elem_ty(av->repr.as_ty), 1))
-            return "bad arr.push value Repr";
-          return NULL;
         case BP_HASH_LEN:
-          if (!dv || dv->repr.as_ty != TY_INT || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
+          if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
             return "bad hash.len call_op";
           return NULL;
         case BP_HASH_EMPTY:
-          if (!dv || dv->repr.as_ty != TY_BOOL || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
+          if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
             return "bad hash.empty? call_op";
           return NULL;
         case BP_STR_PLUS:
-          if (!dv || !bv || dv->repr.as_ty != TY_STRING || av->repr.as_ty != TY_STRING || bv->repr.as_ty != TY_STRING)
+          if (!dv || !bv || dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING ||
+              av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING ||
+              bv->repr.kind != RK_PTR || bv->repr.as_ty != TY_STRING)
             return "bad str.plus call_op";
           return NULL;
         case BP_STR_LEN:
-          if (!dv || dv->repr.as_ty != TY_INT || av->repr.as_ty != TY_STRING || av->repr.kind != RK_PTR)
+          if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.as_ty != TY_STRING || av->repr.kind != RK_PTR)
             return "bad str.len call_op";
           return NULL;
         case BP_ZERO_TEMPLATE:
@@ -1078,6 +1130,66 @@ int lir_verify_self_test(Compiler *c) {
     lir_func_free(fn);
   }
 
+  /* 7. Ordered String comparison (`<`) has no emitter and must be rejected. */
+  {
+    ScopeAbi bool_abi = {0};
+    bool_abi.ret = repr_storage(c, TY_BOOL);
+    LirFunc *fn = lir_func_new(&dummy_s, bool_abi);
+    int bb0 = lir_new_block(fn);
+    Repr sr = repr_storage(c, TY_STRING); sr.handle = 1;
+    int vx = lir_new_val(c, fn, sr);
+    int vy = lir_new_val(c, fn, repr_storage(c, TY_BOOL));
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
+    cs->u.str.bytes = "a"; cs->u.str.len = 1;
+    LirInst *op = lir_emit(fn, bb0, LIR_BINOP, vy, -1);
+    op->u.binop = LBIN_LT; op->a = vx; op->b = vx;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vy;
+    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject string < string\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 8. String#length with extra operand or RK_OPT dst must be rejected. */
+  {
+    const BuiltinOp *len_row = bop_find(TY_STRING, "length", 0, 0);
+    Repr sr = repr_storage(c, TY_STRING); sr.handle = 1;
+    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
+    int bb0 = lir_new_block(fn);
+    int vx = lir_new_val(c, fn, sr);
+    int vy = lir_new_val(c, fn, repr_storage(c, TY_INT));
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
+    cs->u.str.bytes = "a"; cs->u.str.len = 1;
+    LirInst *op = lir_emit(fn, bb0, LIR_CALL_OP, vy, -1);
+    op->u.bop.row = len_row; op->a = vx; op->b = vx;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vy;
+    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject str.len extra operand\n"); fails++; }
+    op->b = -1;
+    Repr oi = repr_storage(c, TY_INT); oi.kind = RK_OPT; oi.may_nil = 1;
+    fn->abi.ret = oi; fn->vals[vy].repr = oi;
+    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject str.len opt dst\n"); fails++; }
+    /* 9. LIR_CONST_NIL marked non_null=1 must be rejected. */
+    fn->abi.ret = repr_storage(c, TY_INT); fn->vals[vy].repr = repr_storage(c, TY_INT);
+    fn->blocks[bb0].insts[0].op = LIR_CONST_NIL;
+    fn->vals[vx].non_null = 1;
+    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject non_null const_nil\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 10. Jump to entry block bb0 must be rejected. */
+  {
+    ScopeAbi void_abi = {0}; void_abi.ret_void = 1;
+    LirFunc *fn = lir_func_new(&dummy_s, void_abi);
+    int bb0 = lir_new_block(fn);
+    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[bb0].term.edge, bb0, NULL, 0);
+    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject jmp bb0\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 11. Verify BuiltinOp BP_ZERO_TEMPLATE hygiene and BOP_EFF_NO_GC helper allowlist. */
+  fails += bop_check_contracts();
+
   return fails;
 }
 
@@ -1137,76 +1249,117 @@ static void lir_mark_inst_uses_m(uint64_t *bs, const int *val_to_m, const LirIns
   for (int i = 0; i < in->nargs; i++) mbs_set(bs, val_to_m, in->args[i]);
 }
 
+/* Only live-through values flow across an edge. Parameters are killed
+   at block entry, so the predecessor adds the edge's arguments directly. */
 static void lir_add_edge_live_m(const LirFunc *fn, const LirEdge *e, const int *val_to_m,
-                                const uint64_t *live_in, int mwords, uint64_t *out, uint64_t *tmp) {
+                                uint64_t *const *live_in, int mwords, uint64_t *out) {
   if (e->target < 0 || e->target >= fn->nblocks) return;
-  const LirBlock *tb = &fn->blocks[e->target];
-  memcpy(tmp, &live_in[(size_t)e->target * (size_t)mwords], sizeof(uint64_t) * (size_t)mwords);
-  for (int i = 0; i < tb->nparams; i++) mbs_clr(tmp, val_to_m, tb->params[i]);
-  for (int i = 0; i < e->nargs; i++) mbs_set(tmp, val_to_m, e->args[i]);
-  for (int w = 0; w < mwords; w++) out[w] |= tmp[w];
+  const uint64_t *in = live_in[e->target];
+  if (in) for (int w = 0; w < mwords; w++) out[w] |= in[w];
+  for (int i = 0; i < e->nargs; i++) mbs_set(out, val_to_m, e->args[i]);
 }
 
-static void lir_root_if_managed(LirFunc *fn, int vid) {
+static void lir_live_at_end(const LirFunc *fn, const LirBlock *bb, const int *val_to_m,
+                            uint64_t *const *live_in, int mwords, uint64_t *cur) {
+  memset(cur, 0, sizeof(uint64_t) * (size_t)mwords);
+  switch (bb->term.kind) {
+    case LIR_TERM_JMP:
+      lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
+      break;
+    case LIR_TERM_BRANCH:
+      lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
+      lir_add_edge_live_m(fn, &bb->term.else_edge, val_to_m, live_in, mwords, cur);
+      mbs_set(cur, val_to_m, bb->term.cond);
+      break;
+    case LIR_TERM_SWITCH:
+      lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur);
+      for (int k = 0; k < bb->term.ncases; k++)
+        lir_add_edge_live_m(fn, &bb->term.cases[k].edge, val_to_m, live_in, mwords, cur);
+      mbs_set(cur, val_to_m, bb->term.cond);
+      break;
+    case LIR_TERM_RET:
+      mbs_set(cur, val_to_m, bb->term.ret_val);
+      break;
+    case LIR_TERM_RET_VOID:
+    case LIR_TERM_UNREACHABLE:
+    case LIR_TERM_NONE:
+      break;
+  }
+}
+
+static void lir_root_if_managed(LirFunc *fn, const unsigned char *is_nil_const, int vid) {
   if (vid >= 0 && vid < fn->nvals &&
+      !is_nil_const[vid] &&
       fn->vals[vid].gc_kind != LIR_GC_NONE &&
       fn->vals[vid].alias_kind == LIR_ALIAS_NONE)
     fn->vals[vid].needs_root = 1;
 }
 
 /* Protect caller-owned operands at collecting ops using Layer 1 contract
-   metadata (BuiltinOp.lir_flags, ScopeAbi, OBJ_NEW) rather than hardcoding
-   individual opcodes inside the liveness loop. */
-static void lir_root_protected_operands(const Compiler *c, LirFunc *fn, const LirInst *in) {
+   metadata (BuiltinOp.eff_flags, OBJ_NEW, verified CALL_DIRECT receiver). */
+static void lir_root_protected_operands(LirFunc *fn, const unsigned char *is_nil_const, const LirInst *in) {
   if (in->op == LIR_CALL_OP && in->u.bop.row) {
-    unsigned lf = in->u.bop.row->lir_flags;
-    if (lf & BOP_LIR_PROTECT_RECV) lir_root_if_managed(fn, in->a);
-    if (lf & BOP_LIR_PROTECT_ARG0) lir_root_if_managed(fn, in->b);
+    unsigned ef = in->u.bop.row->eff_flags;
+    if (ef & BOP_EFF_PROTECT_RECV) lir_root_if_managed(fn, is_nil_const, in->a);
+    if (ef & BOP_EFF_PROTECT_ARG0) lir_root_if_managed(fn, is_nil_const, in->b);
     return;
   }
   if (in->op == LIR_CALL_DIRECT) {
-    ScopeAbi cabi = c ? repr_scope_abi((Compiler *)c, in->u.call.mi) : (ScopeAbi){0};
-    if (cabi.takes_self && cabi.self_kind == SA_SELF_PTR) lir_root_if_managed(fn, in->a);
-    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, in->args[k]);
+    /* Verification established that in->a is present iff callee takes pointer self. */
+    lir_root_if_managed(fn, is_nil_const, in->a);
+    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, is_nil_const, in->args[k]);
     return;
   }
   if (in->op == LIR_OBJ_NEW) {
-    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, in->args[k]);
+    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, is_nil_const, in->args[k]);
     return;
   }
-  if (in->op == LIR_HASH_GET) {
-    lir_root_if_managed(fn, in->a);
-    lir_root_if_managed(fn, in->b);
+  if (in->op == LIR_HASH_GET || in->op == LIR_ARRAY_PUSH) {
+    lir_root_if_managed(fn, is_nil_const, in->a);
+    lir_root_if_managed(fn, is_nil_const, in->b);
     return;
   }
   if (in->op == LIR_ARRAY_SET || in->op == LIR_HASH_SET) {
-    lir_root_if_managed(fn, in->a);
-    lir_root_if_managed(fn, in->b);
-    lir_root_if_managed(fn, in->c_op);
+    lir_root_if_managed(fn, is_nil_const, in->a);
+    lir_root_if_managed(fn, is_nil_const, in->b);
+    lir_root_if_managed(fn, is_nil_const, in->c_op);
   }
 }
 
 /* Compute entry-scoped GC roots across all basic blocks using managed-only
-   dense indices (0 allocations when a method has zero managed candidates)
-   and set-bit iteration at safepoints. */
-void lir_compute_gc_roots(const Compiler *c, LirFunc *fn) {
+   dense indices, lazy nonempty live-in allocation (0 allocations when a
+   method has zero managed candidates), and set-bit iteration at safepoints. */
+void lir_compute_gc_roots(LirFunc *fn) {
   if (!fn || fn->nvals == 0 || fn->nblocks == 0) return;
   lir_mark_readonly_aliases(fn);
   for (int i = 0; i < fn->nvals; i++) fn->vals[i].needs_root = 0;
 
-  /* Collect only non-aliased GC-managed values. */
+  /* Static values (LIR_CONST_NIL and frozen LIR_CONST_STR) live in static
+     storage and never need GC roots. */
+  unsigned char *is_static_const = sp_xcalloc((size_t)fn->nvals, 1);
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      if ((in->op == LIR_CONST_NIL || (in->op == LIR_CONST_STR && in->u.str.frozen)) &&
+          in->dst >= 0 && in->dst < fn->nvals)
+        is_static_const[in->dst] = 1;
+    }
+  }
+
+  /* Collect only non-aliased, non-static GC-managed values. */
   int nmanaged = 0;
   for (int v = 0; v < fn->nvals; v++) {
-    if (fn->vals[v].gc_kind != LIR_GC_NONE && fn->vals[v].alias_kind == LIR_ALIAS_NONE)
+    if (!is_static_const[v] && fn->vals[v].gc_kind != LIR_GC_NONE && fn->vals[v].alias_kind == LIR_ALIAS_NONE)
       nmanaged++;
   }
-  if (nmanaged == 0) return;
+  if (nmanaged == 0) { free(is_static_const); return; }
 
   int *val_to_m = sp_xmalloc(sizeof(int) * (size_t)fn->nvals);
   int *m_to_val = sp_xmalloc(sizeof(int) * (size_t)nmanaged);
   int mi = 0;
   for (int v = 0; v < fn->nvals; v++) {
-    if (fn->vals[v].gc_kind != LIR_GC_NONE && fn->vals[v].alias_kind == LIR_ALIAS_NONE) {
+    if (!is_static_const[v] && fn->vals[v].gc_kind != LIR_GC_NONE && fn->vals[v].alias_kind == LIR_ALIAS_NONE) {
       val_to_m[v] = mi;
       m_to_val[mi] = v;
       mi++;
@@ -1217,43 +1370,15 @@ void lir_compute_gc_roots(const Compiler *c, LirFunc *fn) {
   }
 
   int mwords = (nmanaged + 63) / 64;
-  size_t total = (size_t)fn->nblocks * (size_t)mwords;
-  uint64_t *live_in  = sp_xcalloc(total, sizeof(uint64_t));
-  uint64_t *live_out = sp_xcalloc(total, sizeof(uint64_t));
-  uint64_t *cur = sp_xcalloc((size_t)mwords, sizeof(uint64_t));
-  uint64_t *tmp = sp_xcalloc((size_t)mwords, sizeof(uint64_t));
+  uint64_t **live_in = sp_xcalloc((size_t)fn->nblocks, sizeof(*live_in));
+  uint64_t *cur = sp_xcalloc((size_t)mwords, sizeof(*cur));
 
   int changed = 1;
   while (changed) {
     changed = 0;
     for (int bi = fn->nblocks - 1; bi >= 0; bi--) {
       const LirBlock *bb = &fn->blocks[bi];
-      memset(cur, 0, sizeof(uint64_t) * (size_t)mwords);
-      switch (bb->term.kind) {
-        case LIR_TERM_JMP:
-          lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur, tmp);
-          break;
-        case LIR_TERM_BRANCH:
-          lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur, tmp);
-          lir_add_edge_live_m(fn, &bb->term.else_edge, val_to_m, live_in, mwords, cur, tmp);
-          mbs_set(cur, val_to_m, bb->term.cond);
-          break;
-        case LIR_TERM_SWITCH:
-          lir_add_edge_live_m(fn, &bb->term.edge, val_to_m, live_in, mwords, cur, tmp);
-          for (int k = 0; k < bb->term.ncases; k++)
-            lir_add_edge_live_m(fn, &bb->term.cases[k].edge, val_to_m, live_in, mwords, cur, tmp);
-          mbs_set(cur, val_to_m, bb->term.cond);
-          break;
-        case LIR_TERM_RET:
-          mbs_set(cur, val_to_m, bb->term.ret_val);
-          break;
-        case LIR_TERM_RET_VOID:
-        case LIR_TERM_UNREACHABLE:
-        case LIR_TERM_NONE:
-          break;
-      }
-      uint64_t *lo = &live_out[(size_t)bi * (size_t)mwords];
-      memcpy(lo, cur, sizeof(uint64_t) * (size_t)mwords);
+      lir_live_at_end(fn, bb, val_to_m, live_in, mwords, cur);
 
       for (int ii = bb->ninsts - 1; ii >= 0; ii--) {
         const LirInst *in = &bb->insts[ii];
@@ -1261,19 +1386,20 @@ void lir_compute_gc_roots(const Compiler *c, LirFunc *fn) {
         lir_mark_inst_uses_m(cur, val_to_m, in);
       }
 
-      uint64_t *li = &live_in[(size_t)bi * (size_t)mwords];
+      for (int k = 0; k < bb->nparams; k++) mbs_clr(cur, val_to_m, bb->params[k]);
       for (int w = 0; w < mwords; w++) {
-        if (li[w] != cur[w]) {
-          li[w] = cur[w];
-          changed = 1;
-        }
+        if (cur[w] == (live_in[bi] ? live_in[bi][w] : 0)) continue;
+        if (!live_in[bi]) live_in[bi] = sp_xmalloc((size_t)mwords * sizeof(*cur));
+        memcpy(live_in[bi], cur, (size_t)mwords * sizeof(*cur));
+        changed = 1;
+        break;
       }
     }
   }
 
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
-    memcpy(cur, &live_out[(size_t)bi * (size_t)mwords], sizeof(uint64_t) * (size_t)mwords);
+    lir_live_at_end(fn, bb, val_to_m, live_in, mwords, cur);
     for (int ii = bb->ninsts - 1; ii >= 0; ii--) {
       const LirInst *in = &bb->insts[ii];
       if (lir_inst_may_gc(fn, in)) {
@@ -1287,19 +1413,19 @@ void lir_compute_gc_roots(const Compiler *c, LirFunc *fn) {
             bits &= bits - 1;
           }
         }
-        lir_root_protected_operands(c, fn, in);
+        lir_root_protected_operands(fn, is_static_const, in);
       }
       mbs_clr(cur, val_to_m, in->dst);
       lir_mark_inst_uses_m(cur, val_to_m, in);
     }
   }
 
+  for (int bi = 0; bi < fn->nblocks; bi++) free(live_in[bi]);
   free(live_in);
-  free(live_out);
   free(cur);
-  free(tmp);
   free(m_to_val);
   free(val_to_m);
+  free(is_static_const);
 }
 
 /* ---- Textual LIR Dumper (--dump-lir) ---- */
@@ -1449,10 +1575,11 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_IS_NIL:        buf_printf(b, "is_nil v%d", in->a); break;
         case LIR_TRUTHY:        buf_printf(b, "truthy v%d", in->a); break;
         case LIR_ARRAY_ALLOC:   buf_printf(b, "array_alloc(%s, cap=%d)", ty_name(in->u.alloc.ty), in->u.alloc.cap); break;
-        case LIR_ARRAY_GET:     buf_printf(b, "array_get%s v%d, v%d", in->u.opt ? "_opt" : "", in->a, in->b); break;
+        case LIR_ARRAY_GET:     buf_printf(b, "array_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
         case LIR_ARRAY_SET:     buf_printf(b, "array_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;
+        case LIR_ARRAY_PUSH:    buf_printf(b, "array_push %s v%d, v%d", in->u.nil_msg ? in->u.nil_msg : "<init>", in->a, in->b); break;
         case LIR_HASH_ALLOC:    buf_printf(b, "hash_alloc(%s)", ty_name(in->u.ty)); break;
-        case LIR_HASH_GET:      buf_printf(b, "hash_get%s v%d, v%d", in->u.opt ? "_opt" : "", in->a, in->b); break;
+        case LIR_HASH_GET:      buf_printf(b, "hash_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
         case LIR_HASH_SET:      buf_printf(b, "hash_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;
         case LIR_CALL_DIRECT:
           buf_printf(b, "call %s(", mc_method((Compiler *)c, &c->scopes[in->u.call.mi]));

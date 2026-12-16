@@ -153,6 +153,24 @@ int repr_cell_capturable(const Compiler *c, const LocalVar *lv);
 /* An Array operand's stored representation. A subclass keeps its node's
    Array projection rather than its object's local-slot representation. */
 Repr repr_array_operand(Compiler *c, int node);
+
+/* One physical append after dispatch. The operation may grow the Array
+   and raise on a frozen receiver. Keep receiver and payload alive through
+   the store. A Ruby send returns that same receiver. Literal construction
+   performs the store without sending a method. */
+typedef enum {
+  AP_BOX,        /* heterogeneous Array: store an sp_RbVal */
+  AP_HOLD,       /* scalar or String handle */
+  AP_OPTIONAL,   /* numeric payload with a nil bit */
+  AP_CHECK,      /* check a box against the element kind, preserving nil */
+  AP_UNRESOLVED  /* legacy raise/void token */
+} ArrayPushInput;
+typedef struct {
+  TyKind array;
+  TyKind element;
+  ArrayPushInput input;
+} ArrayPushPlan;
+ArrayPushPlan repr_array_push(TyKind array, Repr value);
 /* Native storage without a specific holder, e.g. a synthesized field. */
 static inline Repr repr_storage(const Compiler *c, TyKind type) {
   return repr_rendered(c, type, repr_storage_is_handle(type));
@@ -228,6 +246,7 @@ typedef struct {
   unsigned takes_self_cls:1; /* class method taking `sp_Class _sp_cls` */
   unsigned has_blk_param:1;  /* escaping `&blk` passed as `sp_Proc *const` */
   unsigned ret_void:1;       /* C function returns `void` */
+  unsigned plain_positional:1; /* fixed required positional parameters only (no rest/kw/opt/blk/fwd) */
 } ScopeAbi;
 
 /* Pure parameter-shape summary for method scope `si` (analysis- and codegen-safe). */
