@@ -3118,7 +3118,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "detect",                0,   0, BF_REQUIRED, BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },
   { BOP_ANY_ARRAY, "bsearch",               0, 127, BF_REQUIRED, BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },  /* element or nil */
   { BOP_ANY_ARRAY, "bsearch_index",         0, 127, BF_REQUIRED, TY_INT,        BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },  /* index, or nil */
-  { BOP_ANY_ARRAY, "at",                    1,   1, BF_ANY,      BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },  /* like [i] */
+  { BOP_ANY_ARRAY, "at",                    1,   1, BF_ANY,      BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_ARR_GET },  /* like [i] */
   { BOP_ANY_ARRAY, "length",                0, 127, BF_ANY,      TY_INT,        BOPE_NONE, NULL, 0, 0, BOPF_NO_RAISE },
   { BOP_ANY_ARRAY, "size",                  0, 127, BF_ANY,      TY_INT,        BOPE_NONE, NULL, 0, 0, BOPF_NO_RAISE },
   { BOP_ANY_ARRAY, "count",                 0, 127, BF_ANY,      TY_INT,        BOPE_NONE },
@@ -5506,17 +5506,47 @@ int bop_check_contracts(void) {
                 r->name ? r->name : "?", r->arg);
         fails++;
       }
+      int uses_r = 0, uses_S = 0;
       for (const char *p = r->arg; *p; p++) {
         if (*p == '$') {
-          if (p[1] != 'r' && p[1] != 'S') {
+          if (p[1] == 'r') { uses_r = 1; p++; }
+          else if (p[1] == 'S') { uses_S = 1; p++; }
+          else {
             fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE uses unsupported placeholder $%c\n",
                     r->name ? r->name : "?", p[1] ? p[1] : '?');
             fails++;
           }
-          else {
-            p++;
-          }
         }
+      }
+      if (!uses_r && !uses_S) {
+        fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE missing receiver placeholder ($r/$S)\n",
+                r->name ? r->name : "?");
+        fails++;
+      }
+      if (uses_r && uses_S) {
+        fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE mixes $r and $S\n",
+                r->name ? r->name : "?");
+        fails++;
+      }
+      if (uses_S && (r->recv != TY_STRING || (r->eff_flags & BOP_EFF_RECV_CSTR))) {
+        fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE $S requires TY_STRING without BOP_EFF_RECV_CSTR\n",
+                r->name ? r->name : "?");
+        fails++;
+      }
+      if (uses_r && r->recv == TY_STRING && !(r->eff_flags & BOP_EFF_RECV_CSTR)) {
+        fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE TY_STRING $r requires BOP_EFF_RECV_CSTR\n",
+                r->name ? r->name : "?");
+        fails++;
+      }
+      if (r->recv != TY_STRING && (r->eff_flags & BOP_EFF_RECV_CSTR)) {
+        fprintf(stderr, "bop-contract-error: row %s BP_ZERO_TEMPLATE non-String row sets BOP_EFF_RECV_CSTR\n",
+                r->name ? r->name : "?");
+        fails++;
+      }
+      if ((r->eff_flags & BOP_EFF_NO_GC) && r->result == TY_STRING && !(r->flags & BOPF_RET_HANDLE)) {
+        fprintf(stderr, "bop-contract-error: row %s BOP_EFF_NO_GC requires allocating sp_String_new_fresh wrapper\n",
+                r->name ? r->name : "?");
+        fails++;
       }
       if (r->eff_flags & BOP_EFF_NO_GC) {
         /* Every C function call `ident(` in a NO_GC template must be on the audited allowlist. */

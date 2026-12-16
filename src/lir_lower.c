@@ -123,7 +123,7 @@ static int lir_supported_repr(Compiler *c, Repr r) {
 }
 
 static int lir_new_val_ty(LirBuild *b, TyKind t) {
-  return lir_new_val(b->c, b->fn, lir_val_repr(repr_storage(b->c, t)));
+  return lir_new_val(b->fn, lir_val_repr(repr_storage(b->c, t)));
 }
 
 static int lower_coerce(LirBuild *b, int vid, Repr want, int node);
@@ -149,7 +149,7 @@ static int lir_merge_param(LirBuild *b, int id, int want_val, int merge_bb, Repr
     if (!lir_supported_repr(b->c, r)) return lir_fail(b, "merge-repr");
   }
   *out_r = r;
-  return want_val ? lir_block_add_param(b->c, b->fn, merge_bb, r) : -1;
+  return want_val ? lir_block_add_param(b->fn, merge_bb, r) : -1;
 }
 
 static void lir_jmp_merge(LirBuild *b, int merge_bb, int val, int want_val, Repr res_r, int node) {
@@ -170,7 +170,7 @@ static int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
   if (have.kind == RK_BOXED && want.kind == RK_BOXED) return vid;
 
   if (want.kind == RK_BOXED) {
-    int d = lir_new_val(b->c, b->fn, want);
+    int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_BOX, d, node);
     in->a = vid;
     return d;
@@ -180,7 +180,7 @@ static int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
     if (have.as_ty == TY_NIL && (want.kind == RK_OPT || want.kind == RK_PTR || want.as_ty == TY_SYMBOL))
       return lower_const_nil_as(b, want, node);
     if (want.kind == RK_PTR || want.as_ty == TY_SYMBOL) want.may_nil = 1;
-    int d = lir_new_val(b->c, b->fn, want);
+    int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, d, node);
     in->a = vid;
     in->u.ty = want.as_ty;
@@ -188,19 +188,19 @@ static int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
   }
   if (have.as_ty == TY_INT && have.kind == RK_SCALAR &&
       want.as_ty == TY_FLOAT && want.kind == RK_SCALAR) {
-    int d = lir_new_val(b->c, b->fn, want);
+    int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_INT_TO_FLOAT, d, node);
     in->a = vid;
     return d;
   }
   if (have.as_ty == want.as_ty && have.kind == RK_SCALAR && want.kind == RK_OPT) {
-    int d = lir_new_val(b->c, b->fn, want);
+    int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OPT_WRAP, d, node);
     in->a = vid;
     return d;
   }
   if (have.as_ty == want.as_ty && have.kind == RK_OPT && want.kind == RK_SCALAR) {
-    int d = lir_new_val(b->c, b->fn, want);
+    int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OPT_UNWRAP, d, node);
     in->a = vid;
     return d;
@@ -236,25 +236,45 @@ static int lower_const_nil_as(LirBuild *b, Repr r, int node) {
   if (r.kind != RK_BOXED && r.kind != RK_OPT && r.kind != RK_PTR && r.as_ty != TY_SYMBOL)
     return lir_fail(b, "nil-repr");
   r.may_nil = 1;
-  int d = lir_new_val(b->c, b->fn, r);
+  int d = lir_new_val(b->fn, r);
   lir_emit(b->fn, b->cur_bb, LIR_CONST_NIL, d, node);
   return d;
 }
 
-static int lir_any_override(Compiler *c, const char *nm) {
-  return cplan_builtin_overridden(c, "Object", nm) ||
-         cplan_builtin_overridden(c, "BasicObject", nm) ||
-         cplan_builtin_overridden(c, "Kernel", nm);
+static int lir_val_may_be_nil(const LirFunc *fn, int vid, int recv_non_nil);
+
+/* Query Layer 1 cplan_implied_target + cplan_root_method for an implied call
+   (`===`, op-assign, index-op-write `[]`/`[]=`, or `!=` delegating to `==`)
+   without string class names or cplan_builtin_overridden. */
+static int lir_class_implied_override(Compiler *c, int site, int op_node, int core, const char *nm) {
+  const char *cls_nm = core_class_name(core);
+  const char *owner = cls_nm ? builtin_method_owner(cls_nm, nm) : NULL;
+  int own_builtin = (owner && builtin_core_class_slot(owner) == core);
+  int cid = comp_core_class(c, core);
+  if (cid >= 0) {
+    MethodLookup ml = { .def_class = -1 };
+    int mi = cplan_implied_target(c, site, op_node, cid, nm, 0, &ml);
+    if (ml.kind == ML_NONE && ml.why == MLW_RECORD) return 1;
+    if (mi >= 0) {
+      if (ml.def_class == cid || c->scopes[mi].is_prepend_copy || !own_builtin)
+        return 1;
+    }
+  }
+  /* Even when the leaf class itself was not reopened (cid < 0), walk its
+     builtin ancestor chain (Numeric/Comparable/Object/Kernel/BasicObject)
+     whenever the leaf class does not own the builtin method itself. */
+  if (!own_builtin && cls_nm && cplan_root_method(c, site, cls_nm, nm, NULL) >= 0)
+    return 1;
+  return 0;
 }
 
-static const char *lir_recv_class_name(TyKind t) {
-  if (t == TY_INT) return "Integer";
-  if (t == TY_FLOAT) return "Float";
-  if (t == TY_STRING) return "String";
-  if (t == TY_SYMBOL) return "Symbol";
-  if (ty_is_array(t)) return "Array";
-  if (ty_is_hash(t)) return "Hash";
-  return NULL;
+static int lir_implied_has_user(Compiler *c, int site, int op_node, TyKind t, const char *nm) {
+  if (t == TY_BOOL) {
+    return lir_class_implied_override(c, site, op_node, CORE_TRUECLASS, nm) ||
+           lir_class_implied_override(c, site, op_node, CORE_FALSECLASS, nm);
+  }
+  int core = core_of_type(t);
+  return core >= 0 && lir_class_implied_override(c, site, op_node, core, nm);
 }
 
 static int lir_coerce_elem(LirBuild *b, int vid, TyKind et, int node) {
@@ -308,66 +328,139 @@ static int lower_stmts(LirBuild *b, int stmts_id, int want_val) {
   return last;
 }
 
-/* ---- Unified HolderRef -> LirSlot Resolution ---- */
+/* ---- Unified HolderRef -> Frozen Method-Local LirSlotDesc Resolution ---- */
 
-static int lir_resolve_slot(LirBuild *b, int id, LirSlot *out, Repr *slot_repr) {
+static int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
   HolderRef h;
-  if (!holder_of_node(b->c, id, &h)) return 0;
-  memset(out, 0, sizeof *out);
-  out->kind = h.kind;
-  out->cid = -1;
-  out->idx = -1;
-
+  if (!holder_of_node(b->c, id, &h)) return -1;
   Repr r = lir_val_repr(h.r);
-  if (!lir_supported_repr(b->c, r)) return 0;
+  if (!lir_supported_repr(b->c, r)) return -1;
 
+  LirSlotDesc desc;
+  memset(&desc, 0, sizeof desc);
+  desc.kind = h.kind;
+  desc.cid = -1;
+  desc.idx = -1;
+  desc.ivar_nilbit_idx = -1;
+  desc.ty = r.as_ty;
+  desc.is_opt = (unsigned char)(r.kind == RK_OPT);
+  desc.repr = r;
+
+  char cbuf[256], mk[320], gdef[256];
+  Buf fg = {0};
+  const char *mark_p = NULL;
   if (h.kind == HK_LOCAL) {
-    if (!h.lv || h.lv->is_cell) return 0;
+    if (!h.lv || h.lv->is_cell) return -1;
     int idx = (int)(h.lv - b->scope->locals);
-    if (idx < 0 || idx >= b->scope->nlocals) return 0;
-    out->idx = idx;
+    if (idx < 0 || idx >= b->scope->nlocals) return -1;
+    desc.idx = idx;
+    snprintf(cbuf, sizeof cbuf, "lv_%s", rename_local(b->scope->locals[idx].name));
+    desc.c_name = cbuf;
+    desc.debug_name = b->scope->locals[idx].name;
   }
   else if (h.kind == HK_IVAR) {
-    if (h.cls_slot || h.cid != b->scope->class_id || h.cid < 0 || h.idx < 0) return 0;
+    if (h.cls_slot || h.cid != b->scope->class_id || h.cid < 0 || h.idx < 0) return -1;
     ClassInfo *ci = &b->c->classes[h.cid];
-    if (h.idx >= ci->nivars || (ci->is_struct && h.idx < ci->nmembers)) return 0;
-    if (ci->ivars[h.idx] && class_ivar_pinned(ci, ci->ivars[h.idx])) return 0;
-    out->cid = h.cid;
-    out->idx = h.idx;
+    if (h.idx >= ci->nivars || (ci->is_struct && h.idx < ci->nmembers)) return -1;
+    if (ci->ivars[h.idx] && class_ivar_pinned(ci, ci->ivars[h.idx])) return -1;
+    desc.cid = h.cid;
+    desc.idx = h.idx;
+    snprintf(cbuf, sizeof cbuf, "self->iv_%s", iv_c(ci->ivars[h.idx] + 1));
+    desc.c_name = cbuf;
+    desc.debug_name = ci->ivars[h.idx];
+    if (desc.is_opt) desc.ivar_nilbit_idx = ivar_nilbit_index(b->c, h.cid, h.idx);
+    emit_frozen_obj_guard(b->c, h.cid, "self", &fg);
+    desc.frozen_guard = (fg.p && fg.p[0]) ? fg.p : NULL;
+    mark_p = ci->ivars[h.idx] ? ivar_set_mark(b->c, h.cid, ci->ivars[h.idx], "self", "->", mk, sizeof mk) : NULL;
+    desc.ivar_mark = (char *)mark_p;
   }
   else if (h.kind == HK_GVAR) {
-    if (!h.lv || !h.lv->name || h.runtime_owned || strlen(h.lv->name) >= LIR_MAX_C_NAME_LEN) return 0;
+    if (!h.lv || !h.lv->name || h.runtime_owned || strlen(h.lv->name) >= LIR_MAX_C_NAME_LEN) return -1;
     int idx = (int)(h.lv - b->c->gvars);
-    if (idx < 0 || idx >= b->c->ngvars) return 0;
-    out->idx = idx;
+    if (idx < 0 || idx >= b->c->ngvars) return -1;
+    desc.idx = idx;
+    snprintf(cbuf, sizeof cbuf, "gv_%s", b->c->gvars[idx].name);
+    desc.c_name = cbuf;
+    desc.debug_name = b->c->gvars[idx].name;
+    char gn[256];
+    snprintf(gn, sizeof gn, "$%s", b->c->gvars[idx].name);
+    if (gvar_defined_probed(b->c, gn)) {
+      snprintf(gdef, sizeof gdef, "gvdef_%s", b->c->gvars[idx].name);
+      desc.gvar_def_flag = gdef;
+    }
   }
   else {
-    return 0;
+    return -1;
   }
-  out->ty = r.as_ty;
-  out->is_opt = (unsigned char)(r.kind == RK_OPT);
+
+  int sid = lir_add_slot(b->fn, &desc);
+  free(fg.p);
+  if (mark_p && mark_p != mk) free((void *)mark_p);
   *slot_repr = r;
-  return 1;
+  return sid;
+}
+
+static int lir_snapshot_callee(LirBuild *b, int mi) {
+  Scope *cal = &b->c->scopes[mi];
+  ScopeAbi cabi = repr_scope_abi(b->c, mi);
+  LirCalleeDesc cd;
+  memset(&cd, 0, sizeof cd);
+  cd.mi = mi;
+  cd.c_name = (char *)mc_method(b->c, cal);
+  cd.abi = cabi;
+  cd.self_ty = cal->class_id >= 0 ? ty_object(cal->class_id) : TY_UNKNOWN;
+  cd.nparams = cal->nparams;
+  Repr *prs = cal->nparams > 0 ? sp_xcalloc((size_t)cal->nparams, sizeof(Repr)) : NULL;
+  for (int k = 0; k < cal->nparams; k++) {
+    const LocalVar *plv = cal->pnames[k] ? scope_local(cal, cal->pnames[k]) : NULL;
+    prs[k] = plv ? lir_val_repr(repr_of_slot(b->c, plv)) : repr_storage(b->c, TY_POLY);
+  }
+  cd.param_reprs = prs;
+  int id = lir_add_callee(b->fn, &cd);
+  free(prs);
+  return id;
+}
+
+static int lir_snapshot_ctor(LirBuild *b, int cid, int initm) {
+  LirCtorDesc ct;
+  memset(&ct, 0, sizeof ct);
+  ct.cid = cid;
+  ct.initm = initm;
+  char cname[256];
+  snprintf(cname, sizeof cname, "sp_%s_new", b->c->classes[cid].c_name);
+  ct.c_name = cname;
+  ct.obj_ty = ty_object(cid);
+  Scope *isc = initm >= 0 ? &b->c->scopes[initm] : NULL;
+  ct.nparams = isc ? isc->nparams : 0;
+  Repr *prs = ct.nparams > 0 ? sp_xcalloc((size_t)ct.nparams, sizeof(Repr)) : NULL;
+  for (int k = 0; k < ct.nparams; k++) {
+    const LocalVar *plv = isc->pnames[k] ? scope_local(isc, isc->pnames[k]) : NULL;
+    prs[k] = plv ? lir_val_repr(repr_of_slot(b->c, plv)) : repr_storage(b->c, TY_POLY);
+  }
+  ct.param_reprs = prs;
+  int id = lir_add_ctor(b->fn, &ct);
+  free(prs);
+  return id;
 }
 
 static int lower_slot_read(LirBuild *b, int id) {
-  LirSlot sl;
   Repr sr;
-  if (!lir_resolve_slot(b, id, &sl, &sr)) return lir_fail(b, "slot-read");
-  int d = lir_new_val(b->c, b->fn, sr);
+  int sid = lir_snapshot_slot(b, id, &sr);
+  if (sid < 0) return lir_fail(b, "slot-read");
+  int d = lir_new_val(b->fn, sr);
   LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_LOAD_SLOT, d, id);
-  in->u.slot = sl;
+  in->u.slot_id = sid;
   return d;
 }
 
 static int lower_slot_write(LirBuild *b, int id, int val) {
-  LirSlot sl;
   Repr sr;
-  if (!lir_resolve_slot(b, id, &sl, &sr)) return lir_fail(b, "slot-write");
+  int sid = lir_snapshot_slot(b, id, &sr);
+  if (sid < 0) return lir_fail(b, "slot-write");
   int cv = lower_coerce(b, val, sr, id);
   if (b->failed) return -1;
   LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, id);
-  in->u.slot = sl;
+  in->u.slot_id = sid;
   in->a = cv;
   return val;
 }
@@ -409,7 +502,7 @@ static int lower_opt_unwrap_recv(LirBuild *b, int vid, const char *op_nm, int no
 
 static int emit_lir_call_op(LirBuild *b, int id, const BuiltinOp *row, const char *nil_msg,
                             int rv, int arg0, Repr ret_r, unsigned char opt) {
-  int d = (ret_r.kind == RK_NONE) ? -1 : lir_new_val(b->c, b->fn, lir_val_repr(ret_r));
+  int d = (ret_r.kind == RK_NONE) ? -1 : lir_new_val(b->fn, lir_val_repr(ret_r));
   LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_OP, d, id);
   in->u.bop.row = row;
   in->u.bop.nil_msg = nil_msg ? nil_msg : (row ? row->name : NULL);
@@ -417,12 +510,6 @@ static int emit_lir_call_op(LirBuild *b, int id, const BuiltinOp *row, const cha
   in->a = rv;
   in->b = arg0;
   return d;
-}
-
-static int lir_binop_overridden(Compiler *c, const char *cls, const char *nm, LirBinOp bop) {
-  if (cls && cplan_builtin_overridden(c, cls, nm)) return 1;
-  if (bop == LBIN_NE && cls && cplan_builtin_overridden(c, cls, "==")) return 1;
-  return 0;
 }
 
 static int lower_scalar_binop(LirBuild *b, int id, LirBinOp bop, const char *nm,
@@ -435,18 +522,15 @@ static int lower_scalar_binop(LirBuild *b, int id, LirBinOp bop, const char *nm,
   int is_bit = (bop == LBIN_BAND || bop == LBIN_BOR || bop == LBIN_BXOR ||
                 bop == LBIN_SHL || bop == LBIN_SHR);
 
-  if (is_eq && (lir_binop_overridden(b->c, "Object", nm, bop) ||
-                lir_binop_overridden(b->c, "BasicObject", nm, bop)))
-    return lir_fail(b, "eq-override");
-  if (is_eq && (lr.kind == RK_OPT || lr.kind == RK_PTR ||
-                (lr.as_ty == TY_SYMBOL && !b->fn->vals[lv].non_null)) &&
-      lir_binop_overridden(b->c, "NilClass", nm, bop))
-    return lir_fail(b, "nil-eq-override");
-  const char *rcls = lir_recv_class_name(lr.as_ty);
-  if (rcls && lir_binop_overridden(b->c, rcls, nm, bop)) return lir_fail(b, "binop-override");
-  if (lr.as_ty == TY_BOOL && (lir_binop_overridden(b->c, "TrueClass", nm, bop) ||
-                              lir_binop_overridden(b->c, "FalseClass", nm, bop)))
-    return lir_fail(b, "bool-eq-override");
+  /* BasicObject#!= delegates to `==` in Ruby: if a program defines `==` on the
+     receiver's class (or NilClass when nullable), decline `!=`. All other written
+     call overrides were already resolved by cplan_user() + cplan_nil_lookup(). */
+  if (bop == LBIN_NE) {
+    if (lir_implied_has_user(b->c, id, -1, lr.as_ty, "=="))
+      return lir_fail(b, "ne-eq-override");
+    if (lir_val_may_be_nil(b->fn, lv, 0) && cplan_nil_lookup(b->c, id, "==").mi >= 0)
+      return lir_fail(b, "nil-ne-eq-override");
+  }
 
   if (is_eq && (lr.kind == RK_OPT || rr.kind == RK_OPT)) {
     if (lr.as_ty == rr.as_ty && (lr.as_ty == TY_INT || lr.as_ty == TY_FLOAT) &&
@@ -551,10 +635,8 @@ static int lower_index_or_and_write(LirBuild *b, int id, int is_or, int want_val
   int is_hash = ty_is_hash(cr.as_ty);
   if (!is_arr && !is_hash) return lir_fail(b, "index-opw-recv");
 
-  const char *cls_nm = is_arr ? "Array" : "Hash";
-  if (cplan_builtin_overridden(b->c, cls_nm, "[]") ||
-      cplan_builtin_overridden(b->c, cls_nm, "[]=") ||
-      lir_any_override(b->c, "[]") || lir_any_override(b->c, "[]="))
+  if (lir_implied_has_user(b->c, id, -1, cr.as_ty, "[]") ||
+      lir_implied_has_user(b->c, id, -1, cr.as_ty, "[]="))
     return lir_fail(b, "index-opw-override");
   if (!b->fn->vals[rv].non_null) {
     if (cplan_has_method_missing(b->c, id, comp_core_class(b->c, CORE_NILCLASS), 0) ||
@@ -590,7 +672,7 @@ static int lower_index_or_and_write(LirBuild *b, int id, int is_or, int want_val
   int use_opt = (vt == TY_INT || vt == TY_FLOAT);
   Repr slot_r = use_opt ? lir_opt_repr(b->c, vt) : lir_val_repr(repr_storage(b->c, vt));
   if (!use_opt && (slot_r.kind == RK_PTR || slot_r.as_ty == TY_SYMBOL)) slot_r.may_nil = 1;
-  int cur_val = lir_new_val(b->c, b->fn, slot_r);
+  int cur_val = lir_new_val(b->fn, slot_r);
   LirInst *get = lir_emit(b->fn, b->cur_bb, is_arr ? LIR_ARRAY_GET : LIR_HASH_GET, cur_val, id);
   get->a = rv; get->b = kv;
   get->u.get.opt = (unsigned char)use_opt;
@@ -610,7 +692,7 @@ static int lower_index_or_and_write(LirBuild *b, int id, int is_or, int want_val
       res_r = repr_storage(b->c, TY_POLY);
     if (!lir_supported_repr(b->c, res_r)) return lir_fail(b, "index-opw-res");
   }
-  int merge_v = want_val ? lir_block_add_param(b->c, b->fn, merge_bb, res_r) : -1;
+  int merge_v = want_val ? lir_block_add_param(b->fn, merge_bb, res_r) : -1;
 
   lir_set_branch(b, cond, write_bb, keep_bb, id);
 
@@ -732,9 +814,9 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
         lir_set_branch(b, is_nil, nil_bb, hit_bb, id);
 
         b->cur_bb = nil_bb;
-        int nd = lir_new_val(b->c, b->fn, nret);
+        int nd = lir_new_val(b->fn, nret);
         LirInst *nc = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, nd, id);
-        nc->u.call.mi = nl.mi;
+        nc->u.call.callee_id = lir_snapshot_callee(b, nl.mi);
         nc->u.call.name = nm;
         lir_jmp_merge(b, merge_bb, nd, want_val, res_r, id);
         if (b->failed) return -1;
@@ -754,7 +836,7 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
     }
     return lir_fail(b, "nil-method");
   }
-  if (is_nil_method(nm) && (!allow_eq_builtin || !is_eq_or_ne(nm)))
+  if (is_nil_method(nm) && !allow_eq_builtin)
     return lir_fail(b, "nil-builtin");
   return -1;
 }
@@ -775,6 +857,12 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
 
   const char *written_nm = cplan_call_name(b->nt, id);
   if (!written_nm) written_nm = nm;
+
+  /* When cplan_nil_scalar_reach(id) is true, cplan_user() skips Object/Kernel/BasicObject
+     root overrides so legacy can split nil vs non-nil; decline if a root override exists. */
+  if (cplan_nil_scalar_reach(b->c, id) &&
+      cplan_root_method(b->c, id, core_class_name(CORE_OBJECT), written_nm, NULL) >= 0)
+    return lir_fail(b, "nil-scalar-root");
 
   /* Visibility & runtime protected-self/vis-cell guard directly from Layer 1
      cplan_call_vis. Inside lower_call_core any `&.` nil split has already run,
@@ -821,9 +909,9 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       free(arg_vals);
       return lir_fail(b, "callee-ret");
     }
-    int d = (!is_setter && want_val) ? lir_new_val(b->c, b->fn, cret) : -1;
+    int d = (!is_setter && want_val) ? lir_new_val(b->fn, cret) : -1;
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
-    in->u.call.mi = cp.mi;
+    in->u.call.callee_id = lir_snapshot_callee(b, cp.mi);
     in->u.call.name = written_nm;
     in->a = cabi.takes_self ? rv : -1;
     if (ac > 0) lir_inst_set_args(in, arg_vals, ac);
@@ -849,8 +937,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     int d = lir_new_val_ty(b, ty_object(cid));
     b->fn->vals[d].non_null = 1;
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_NEW, d, id);
-    in->u.obj_new.cid = cid;
-    in->u.obj_new.initm = imi;
+    in->u.ctor_id = lir_snapshot_ctor(b, cid, imi);
     if (ac > 0) lir_inst_set_args(in, arg_vals, ac);
     free(arg_vals);
     return d;
@@ -859,35 +946,34 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
   if (rv < 0 || !nm) return lir_fail(b, "no-recv");
   Repr rr = b->fn->vals[rv].repr;
 
-  /* 3. Universal predicates (`nil?` and `!`) via BOP_ANY_RECV BuiltinOp rows
-        (Review 1 N2 — zero name-matching chains). */
-  if (ac == 0) {
-    const BuiltinOp *any_row = bop_find(BOP_ANY_RECV, nm, 0, 0);
-    if (any_row && (any_row->prim == BP_NIL_Q || any_row->prim == BP_NOT) &&
-        !lir_any_override(b->c, nm) && !cplan_builtin_overridden(b->c, "NilClass", nm)) {
-      if (any_row->prim == BP_NIL_Q) return lower_is_nil(b, rv, id);
-      return lir_negate_bool(b, lower_truthy(b, rv, id), id);
-    }
-  }
-
-  /* 4. Resolve nil-receiver behavior via Layer 1 cplan_nil_lookup BEFORE
-        lowering any builtin op so program-defined NilClass#* methods run
-        instead of trapping with sp_nil_recv (Review 2 §1). */
+  /* 3. Resolve nil-receiver behavior via Layer 1 cplan_nil_lookup BEFORE
+        lowering any builtin op (including nil? and !) so program-defined
+        NilClass#* methods run instead of trapping or using builtin rules. */
+  const BuiltinOp *any_row = (ac == 0) ? bop_find(BOP_ANY_RECV, written_nm, 0, 0) : NULL;
+  int is_any_pred = any_row && (any_row->prim == BP_NIL_Q || any_row->prim == BP_NOT);
   {
     int nil_handled = 0;
-    int nil_res = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, 1, &nil_handled);
+    int allow_nil_bi = is_any_pred || is_eq_or_ne(written_nm);
+    int nil_res = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, allow_nil_bi, &nil_handled);
     if (b->failed || nil_handled) return nil_res;
   }
 
-  /* Desugared `.at(i)` rewritten to `[]` is only valid on Arrays (Hash#at raises NoMethodError). */
-  if (nt_int(b->nt, id, "was_at", 0) && !ty_is_array(rr.as_ty))
-    return lir_fail(b, "was-at");
+  /* 4. Universal predicates (`nil?` and `!`) via BOP_ANY_RECV BuiltinOp rows.
+        cplan_user() at step 1 and cplan_nil_lookup() at step 3 already handled
+        all user/Object/Kernel/BasicObject/NilClass overrides. */
+  if (is_any_pred) {
+    if (any_row->prim == BP_NIL_Q) return lower_is_nil(b, rv, id);
+    return lir_negate_bool(b, lower_truthy(b, rv, id), id);
+  }
 
-  /* 5. Single Layer 1 BuiltinOp row dispatch (zero name-matching chains,
-        zero second table, zero << shift-vs-append collision).
-        CallPlan already answered overrides before this point (Review 1 N1). */
+  /* 5. Single Layer 1 BuiltinOp row dispatch by written selector (zero name
+        chains, zero second table, zero was_at hack, zero << shift-vs-append).
+        Desugared Array#first / Array#last rewrite 0-arg calls into 1-arg `[]`
+        on Arrays, so retry the desugared selector only on Arrays. */
   int row_ac = 0;
-  const BuiltinOp *row = cplan_builtin_op_row(b->c, id, rr.as_ty, nm, 0, &row_ac);
+  const BuiltinOp *row = cplan_builtin_op_row(b->c, id, rr.as_ty, written_nm, 0, &row_ac);
+  if ((!row || row->prim == BP_NONE || row_ac != ac) && written_nm != nm && ty_is_array(rr.as_ty))
+    row = cplan_builtin_op_row(b->c, id, rr.as_ty, nm, 0, &row_ac);
   if (!row || row->prim == BP_NONE || row_ac != ac) return lir_fail(b, "builtin-row");
 
   LirBinOp binop;
@@ -967,7 +1053,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       int opt = (et == TY_INT || et == TY_FLOAT) && nr.opt_producer;
       Repr res_r = opt ? lir_opt_repr(b->c, et) : lir_val_repr(repr_storage(b->c, et));
       if (!opt && (res_r.kind == RK_PTR || res_r.as_ty == TY_SYMBOL)) res_r.may_nil = 1;
-      int d = lir_new_val(b->c, b->fn, res_r);
+      int d = lir_new_val(b->fn, res_r);
       LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_GET, d, id);
       in->a = rv; in->b = iv;
       in->u.get.opt = (unsigned char)opt;
@@ -1029,7 +1115,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       int opt = (vt == TY_INT || vt == TY_FLOAT) && nr.opt_producer;
       Repr res_r = opt ? lir_opt_repr(b->c, vt) : lir_val_repr(repr_storage(b->c, vt));
       if (!opt && (res_r.kind == RK_PTR || res_r.as_ty == TY_SYMBOL)) res_r.may_nil = 1;
-      int d = lir_new_val(b->c, b->fn, res_r);
+      int d = lir_new_val(b->fn, res_r);
       LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_HASH_GET, d, id);
       in->a = rv; in->b = kv;
       in->u.get.opt = (unsigned char)opt;
@@ -1066,7 +1152,8 @@ static int lower_int_case(LirBuild *b, int id, int want_val) {
   if (conds_n <= 0) return lir_fail(b, "case-empty");
   int else_n = nt_ref(b->nt, id, "else_clause");
 
-  if (cplan_builtin_overridden(b->c, "Integer", "===") || lir_any_override(b->c, "==="))
+  if (lir_implied_has_user(b->c, id, -1, TY_INT, "===") ||
+      lir_implied_has_user(b->c, id, -1, TY_INT, "=="))
     return lir_fail(b, "case-eqq-override");
 
   int total_keys = 0;
@@ -1247,8 +1334,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       LirBinOp bop;
       if (row && row->prim == BP_STR_PLUS) bop = LBIN_ADD;
       else if (!row || !lir_prim_to_binop(row->prim, &bop)) return lir_fail(b, "opw-binop");
-      const char *rcls = lir_recv_class_name(ct);
-      if ((rcls && cplan_builtin_overridden(b->c, rcls, op)) || lir_any_override(b->c, op))
+      if (lir_implied_has_user(b->c, id, -1, ct, op))
         return lir_fail(b, "opw-override");
       if (lir_val_may_be_nil(b->fn, cur, 0)) {
         if (cplan_has_method_missing(b->c, id, comp_core_class(b->c, CORE_NILCLASS), 0) ||
@@ -1275,7 +1361,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       int cond = is_or ? lir_negate_bool(b, tr, id) : tr;
       int write_bb = lir_new_block(b->fn);
       int merge_bb = lir_new_block(b->fn);
-      int merge_v = want_val ? lir_block_add_param(b->c, b->fn, merge_bb, sr) : -1;
+      int merge_v = want_val ? lir_block_add_param(b->fn, merge_bb, sr) : -1;
       LirTerm *br = &b->fn->blocks[b->cur_bb].term;
       br->kind = LIR_TERM_BRANCH;
       br->cond = cond;
@@ -1470,7 +1556,15 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       b->loops[b->loop_depth++] = (LirLoop){ hdr_bb, exit_bb, want_val, res_r };
 
       b->cur_bb = hdr_bb;
-      lir_emit(b->fn, b->cur_bb, LIR_LOOP_POLL, -1, body_n >= 0 ? body_n : id);
+      {
+        int pnode = body_n >= 0 ? body_n : id;
+        unsigned char pf = 0;
+        if (g_uses_threads) pf |= LIR_POLL_THREADS;
+        if (g_uses_finalizers) pf |= LIR_POLL_FINALIZERS;
+        if (sig_polls() && !poll_in_pure(b->c, pnode)) pf |= LIR_POLL_SIGNALS;
+        LirInst *poll = lir_emit(b->fn, b->cur_bb, LIR_LOOP_POLL, -1, pnode);
+        poll->u.poll_flags = pf;
+      }
       int pv = lower_expr(b, pred_n, 1);
       if (b->failed) { b->loop_depth--; return -1; }
       if (!lir_terminated(b)) {
@@ -1660,7 +1754,15 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
     abi.ret = ret_r;
   }
 
-  LirFunc *fn = lir_func_new(s, abi);
+  LirFunc *fn = lir_func_new(s, abi, s->nlocals);
+  fn->has_prologue_roots = abi.takes_self ? 1 : 0;
+  for (int i = 0; i < s->nlocals; i++) {
+    char lbuf[256];
+    snprintf(lbuf, sizeof lbuf, "lv_%s", rename_local(s->locals[i].name));
+    lir_set_local_cname(fn, i, lbuf);
+    if (!fn->has_prologue_roots && lir_gc_kind_for(repr_of_slot(c, &s->locals[i])) != LIR_GC_NONE)
+      fn->has_prologue_roots = 1;
+  }
   LirBuild b;
   memset(&b, 0, sizeof b);
   b.c = c;
@@ -1694,9 +1796,13 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
       lir_set_ret(&b, res, -1);
     }
   }
-  lir_simplify_cfg(fn);
-  /* Verifier failure is a compiler bug, never a silent fallback (Review 1 D4, Review 2 §1). */
-  const char *verr = lir_verify(c, fn);
+  /* Pre-simplify structural check (IDs, counts, edge targets/arity), then simplify,
+     then full SSA/dominance/type/proof verification. Any failure is a compiler bug. */
+  const char *verr = lir_verify_structure(fn);
+  if (!verr) {
+    lir_simplify_cfg(fn);
+    verr = lir_verify(fn);
+  }
   if (verr) {
     fprintf(stderr, "spinel: LIR verification failed in %s (%s): %s\n",
             s->name, mc_method(c, s), verr);
@@ -1705,6 +1811,19 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
     if (dmp.p) { fputs(dmp.p, stderr); free(dmp.p); }
     lir_func_free(fn);
     exit(1);
+  }
+  /* Intern frozen string literal IDs once on committed LIR so lir_emit_c is pure
+     and deterministic (never mutating compiler tables at print time). */
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      LirInst *in = &bb->insts[ii];
+      if (in->op == LIR_CONST_STR && in->u.str.frozen) {
+        int fid = fzl_intern_raw(in->u.str.bytes ? in->u.str.bytes : "",
+                                 in->u.str.bytes ? (size_t)in->u.str.len : 0);
+        in->u.str.fzl_name = fzl_id_name(fid);
+      }
+    }
   }
   return fn;
 }

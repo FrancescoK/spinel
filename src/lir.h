@@ -4,13 +4,17 @@
    Built directly on Layer 1's settled contracts (Repr, ScopeAbi, HolderRef,
    CallPlan, BuiltinOp) and #11391's single-face sp_String * representation:
    - Strict SSA on virtual values via block parameters (zero LIR_MOV/LIR_NOP).
-   - Integer-indexed slots via HolderRef (locals, ivars, globals) with zero
-     string comparisons inside LIR passes.
+   - Method-local frozen descriptors (slots, callees, ctors, local C names,
+     poll flags, frozen string literal IDs): lir_verify_structure, lir_verify,
+     lir_simplify_cfg, lir_compute_gc_roots, lir_plan_frame, and
+     lir_verify_frame_plan operate solely on LirFunc with zero Compiler/Scope
+     or AST access and link without compiler/codegen objects.
    - Zero second builtin table: LIR_CALL_OP carries Layer 1's `const BuiltinOp *`
      row directly, reading primitive ID, GC class, and operand-survival flags
      from the row.
    - Zero g_pre hoisting, zero GNU statement expressions, managed-only backward
-     liveness for GC rooting, Cooper-Harvey-Kennedy dominators, and a strict
+     liveness for GC rooting, separated physical frame planning with verified
+     intra-block home reuse, Cooper-Harvey-Kennedy dominators, and a strict
      verifier that aborts on invalid graphs under --lir. */
 #ifndef SPINEL_LIR_H
 #define SPINEL_LIR_H
@@ -23,7 +27,7 @@
 extern int g_opt_lir;          /* --lir: compile eligible methods via LIR */
 extern int g_dump_lir;         /* --dump-lir: dump lowered LIR on actual emission path */
 extern int g_lir_trace;        /* --lir-trace: report backend + refusal reason per method */
-extern int g_check_lir_verify; /* --check-lir-verify: run negative verifier self-tests and exit */
+extern int g_check_lir_verify; /* --check-lir-verify: run verifier/frame/contract self-tests and exit */
 
 typedef enum {
   LIR_GC_NONE = 0,
@@ -36,27 +40,75 @@ typedef enum {
 typedef enum {
   LIR_ALIAS_NONE = 0,
   LIR_ALIAS_SELF,  /* emitted directly as `self` */
-  LIR_ALIAS_LOCAL  /* emitted directly as `lv_<scope->locals[alias_slot].name>` */
+  LIR_ALIAS_LOCAL  /* emitted directly as `fn->local_c_names[alias_slot]` */
 } LirAliasKind;
+
+enum {
+  LIR_POLL_THREADS    = 1u << 0,
+  LIR_POLL_FINALIZERS = 1u << 1,
+  LIR_POLL_SIGNALS    = 1u << 2
+};
+
+enum {
+  LIR_PROT_A    = 1u << 0,
+  LIR_PROT_B    = 1u << 1,
+  LIR_PROT_C    = 1u << 2,
+  LIR_PROT_ARGS = 1u << 3
+};
+
+/* Unified per-instruction effect summary consumed by liveness, rooting,
+   frame planning, and future exception edges. */
+typedef struct {
+  unsigned char may_gc;
+  unsigned char may_raise;
+  unsigned char protect_mask; /* bitmask of LIR_PROT_* caller-protected operands */
+} LirEffects;
 
 typedef struct {
   int id;
   Repr repr;                  /* settled Layer 1 representation (ty/as_ty/kind/may_nil/...) */
-  unsigned char gc_kind;      /* LirGcKind */
+  unsigned char gc_kind;      /* LirGcKind (verified against repr) */
   unsigned char needs_root;   /* computed by lir_compute_gc_roots */
   unsigned char non_null;     /* 1: proved non-NULL pointer (fresh alloc / self) */
   unsigned char alias_kind;   /* LirAliasKind */
-  int alias_slot;             /* LIR_ALIAS_LOCAL: index in fn->scope->locals */
+  int alias_slot;             /* LIR_ALIAS_LOCAL: index in [0, fn->nlocals) */
 } LirVal;
 
-/* Integer-indexed storage slot resolved from HolderRef (no strings in IR). */
+/* Frozen method-local slot descriptor snapshotted from HolderRef during lowering. */
 typedef struct {
-  unsigned char kind;     /* HolderKind: HK_LOCAL, HK_IVAR, HK_GVAR, HK_CVAR, HK_CONST */
-  unsigned char is_opt;   /* slot stores sp_oint/sp_ofloat (or ivar nil-bit) */
-  int cid;                /* HK_IVAR / HK_CVAR: owning class index */
-  int idx;                /* slot index in Scope.locals / ClassInfo.ivars / c->gvars / c->consts */
-  TyKind ty;              /* slot storage TyKind */
-} LirSlot;
+  unsigned char kind;       /* HolderKind: HK_LOCAL, HK_IVAR, HK_GVAR */
+  unsigned char is_opt;     /* slot stores sp_oint/sp_ofloat (or ivar nil-bit) */
+  int cid;                  /* HK_IVAR: owning class index (-1 otherwise) */
+  int idx;                  /* local / ivar / gvar ordinal */
+  int ivar_nilbit_idx;      /* HK_IVAR opt: index in self->iv__nilb[], or -1 */
+  TyKind ty;                /* slot storage TyKind */
+  Repr repr;                /* settled Layer 1 holder Repr */
+  char *c_name;             /* C lvalue: lv_x / self->iv_x / gv_x */
+  char *frozen_guard;       /* HK_IVAR: pre-rendered frozen guard C stmt, or NULL */
+  char *ivar_mark;          /* HK_IVAR: optional ivar-defined mark C stmt, or NULL */
+  char *gvar_def_flag;      /* HK_GVAR: optional gvdef_<name> C identifier, or NULL */
+  const char *debug_name;   /* Ruby name for --dump-lir (borrowed) */
+} LirSlotDesc;
+
+/* Frozen method-local direct callee signature snapshotted during lowering. */
+typedef struct {
+  int mi;                   /* callee scope id (dedup key) */
+  char *c_name;             /* C function symbol (mc_method) */
+  ScopeAbi abi;             /* settled callee ABI */
+  TyKind self_ty;           /* expected receiver TyKind when SA_SELF_PTR */
+  int nparams;
+  Repr *param_reprs;        /* [nparams] expected parameter Reprs */
+} LirCalleeDesc;
+
+/* Frozen method-local direct constructor signature snapshotted during lowering. */
+typedef struct {
+  int cid;                  /* class id (dedup key) */
+  int initm;                /* initialize scope id (-1 if none) */
+  char *c_name;             /* C constructor symbol (sp_<Cls>_new) */
+  TyKind obj_ty;            /* ty_object(cid) */
+  int nparams;
+  Repr *param_reprs;        /* [nparams] expected initialize parameter Reprs */
+} LirCtorDesc;
 
 typedef enum {
   /* constants */
@@ -64,9 +116,9 @@ typedef enum {
   LIR_CONST_FLOAT,
   LIR_CONST_BOOL,
   LIR_CONST_NIL,
-  LIR_CONST_STR,    /* frozen or fresh mutable sp_String * literal */
+  LIR_CONST_STR,    /* frozen (static fzl_name) or fresh mutable sp_String * literal */
   LIR_CONST_SYM,
-  /* self & unified slots (HolderRef-backed) */
+  /* self & unified slots (method-local LirSlotDesc-backed) */
   LIR_LOAD_SELF,
   LIR_LOAD_SLOT,
   LIR_STORE_SLOT,
@@ -87,13 +139,13 @@ typedef enum {
   LIR_ARRAY_SET,    /* a[b] = c_op */
   LIR_ARRAY_PUSH,   /* physical one-value append a << b (u.nil_msg selector, NULL for literal init) */
   LIR_HASH_ALLOC,   /* allocate empty typed or poly Hash (u.ty) */
-  LIR_HASH_GET,     /* a[b] (u.opt=1 -> RK_OPT for Int/Float) */
-  LIR_HASH_SET,     /* a[b] = c_op (u.skip_frozen for fresh literal init) */
+  LIR_HASH_GET,     /* a[b] (u.get.opt=1 -> RK_OPT for Int/Float) */
+  LIR_HASH_SET,     /* a[b] = c_op (u.skip_frozen requires fresh LIR_HASH_ALLOC receiver) */
   /* calls & safepoints */
-  LIR_CALL_DIRECT,  /* direct user method call (cplan_user CP_DIRECT or cplan_nil_lookup) */
+  LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
-  LIR_OBJ_NEW,      /* Cls.new(args...) via CtorPlan.direct_new */
-  LIR_LOOP_POLL     /* safepoint / finalizer / signal poll at loop header/body */
+  LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
+  LIR_LOOP_POLL     /* safepoint / finalizer / signal poll (u.poll_flags) */
 } LirOp;
 
 typedef enum {
@@ -116,23 +168,24 @@ typedef struct {
   union {
     long long i;          /* CONST_INT, CONST_BOOL */
     double f;             /* CONST_FLOAT */
-    struct { const char *bytes; int len; unsigned char frozen; } str; /* CONST_STR */
+    struct { const char *bytes; int len; unsigned char frozen; const char *fzl_name; } str; /* CONST_STR */
     struct { long long id; const char *name; } sym;                   /* CONST_SYM */
-    LirSlot slot;         /* LOAD_SLOT, STORE_SLOT */
+    int slot_id;          /* LOAD_SLOT, STORE_SLOT: index into fn->slots[] */
     LirBinOp binop;       /* BINOP (always non-GC / non-allocating) */
     LirUnOp unop;         /* UNOP */
     TyKind ty;            /* UNBOX target, HASH_ALLOC container type */
     struct { TyKind ty; int cap; } alloc;                             /* ARRAY_ALLOC */
     struct { unsigned char opt; const char *nil_msg; } get;           /* ARRAY_GET, HASH_GET */
-    unsigned char skip_frozen; /* HASH_SET (1 => fresh literal init) */
-    const char *nil_msg;  /* OPT_UNWRAP method name (NULL => TypeError) */
-    struct { int mi; const char *name; } call;                        /* CALL_DIRECT */
+    unsigned char skip_frozen; /* HASH_SET (1 => fresh LIR_HASH_ALLOC literal init) */
+    const char *nil_msg;  /* OPT_UNWRAP / ARRAY_PUSH selector name */
+    struct { int callee_id; const char *name; } call;                 /* CALL_DIRECT */
     struct {
       const BuiltinOp *row;  /* Layer 1 BuiltinOp row (prim, eff_flags, arg, name) */
       const char *nil_msg;   /* written selector for nil receiver diagnostics */
       unsigned char opt;     /* 1 => RK_OPT element result (arr.first/last) */
     } bop;                                                            /* CALL_OP */
-    struct { int cid; int initm; } obj_new;                           /* OBJ_NEW */
+    int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
+    unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
   } u;
 } LirInst;
 
@@ -180,35 +233,73 @@ typedef struct {
 } LirBlock;
 
 typedef struct {
-  Scope *scope;
+  Scope *scope;           /* borrowed back-reference for lowering/dump only; unused by lir.c core */
   ScopeAbi abi;           /* settled Layer 1 method ABI (self, return Repr, void) */
+  unsigned char has_prologue_roots; /* 1 if method prologue already roots self/params/locals */
+  int nlocals;            /* frozen local count for core passes */
+  char **local_c_names;   /* [nlocals] frozen C local names (`lv_<renamed>`) */
+  LirSlotDesc *slots;
+  int nslots, cap_slots;
+  LirCalleeDesc *callees;
+  int ncallees, cap_callees;
+  LirCtorDesc *ctors;
+  int nctors, cap_ctors;
   LirVal *vals;
   int nvals, cap_vals;
   LirBlock *blocks;
   int nblocks, cap_blocks;
 } LirFunc;
 
-/* Core IR construction, verification & analysis (src/lir.c) */
-LirFunc *lir_func_new(Scope *s, ScopeAbi abi);
+/* Separated physical frame & expression-inlining plan (computed and verified
+   independently of the C printer). */
+typedef struct {
+  int nvals;
+  const LirInst **def_inst; /* [nvals] defining instruction, or NULL for params/dead */
+  unsigned char *defined;   /* [nvals] 1 if value is defined in a live block */
+  unsigned char *inlined;   /* [nvals] 1 if value is inlined as a C expression */
+  int *home;                /* [nvals] physical C variable id (_lt<home[v]>) */
+  int *def_bb;              /* [nvals] defining block id (-1 if dead) */
+  int *def_ii;              /* [nvals] defining inst index (-1 for block param / dead) */
+  int *end_ii;              /* [nvals] exclusive last-use index for intra-block values */
+  int n_logical_roots;      /* distinct non-aliased values with needs_root == 1 */
+  int n_physical_roots;     /* distinct physical homes emitting SP_GC_ROOT* */
+} LirFramePlan;
+
+/* Compiler-free core IR construction, verification, rooting & frame planning (src/lir.c) */
+LirFunc *lir_func_new(Scope *s, ScopeAbi abi, int nlocals);
 void lir_func_free(LirFunc *fn);
+void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name);
+int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc);
+int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc);
+int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc);
 int lir_new_block(LirFunc *fn);
-int lir_block_add_param(Compiler *c, LirFunc *fn, int bb_id, Repr repr);
-int lir_new_val(Compiler *c, LirFunc *fn, Repr repr);
+int lir_block_add_param(LirFunc *fn, int bb_id, Repr repr);
+int lir_new_val(LirFunc *fn, Repr repr);
 LirInst *lir_emit(LirFunc *fn, int bb_id, LirOp op, int dst, int node);
 void lir_inst_set_args(LirInst *in, const int *args, int nargs);
 void lir_edge_set(LirEdge *e, int target, const int *args, int nargs);
 void lir_term_add_case(LirTerm *t, long long key, int target, const int *args, int nargs);
+LirGcKind lir_gc_kind_for(Repr r);
+LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in);
 int lir_inst_may_gc(const LirFunc *fn, const LirInst *in);
 void lir_simplify_cfg(LirFunc *fn);
-/* Returns NULL when valid, or a static diagnostic string naming the first invariant violation. */
-const char *lir_verify(const Compiler *c, const LirFunc *fn);
-/* Negative counterexample self-tests for lir_verify(); returns 0 on pass, >0 on failure. */
-int lir_verify_self_test(Compiler *c);
+/* Lightweight structural check (IDs, counts, edge targets/arity) safe before CFG simplification. */
+const char *lir_verify_structure(const LirFunc *fn);
+/* Full SSA, dominance, Repr, non_null, GC-kind, slot, callee, and ctor verifier. */
+const char *lir_verify(const LirFunc *fn);
 void lir_compute_gc_roots(LirFunc *fn);
+/* Pure inlining & physical frame home planner + overlap verifier. */
+int lir_inst_is_pure_const(const LirInst *in);
+int lir_inst_is_pure_inline_op(const LirFunc *fn, const LirInst *in);
+void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan);
+const char *lir_verify_frame_plan(const LirFunc *fn, const LirFramePlan *plan);
+void lir_frame_plan_free(LirFramePlan *plan);
+/* Compiler-free verifier & frame-planner self-tests; returns 0 on pass, >0 on failure. */
+int lir_verify_self_test(void);
 
 /* AST -> LIR lowering (src/lir_lower.c).
    On unsupported method, returns NULL and sets *reason_out (if non-NULL).
-   On invalid lowered graph, lir_verify() aborts compilation loudly under --lir. */
+   On invalid lowered graph, lir_verify_structure()/lir_verify() aborts compilation loudly under --lir. */
 LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out);
 
 #ifdef SPINEL_CODEGEN_INTERNAL_H

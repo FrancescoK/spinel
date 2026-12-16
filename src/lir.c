@@ -1,12 +1,15 @@
-/* lir.c -- Strict-SSA typed CFG LIR construction, Cooper-Harvey-Kennedy
-   dominators, strict role/Repr/slot/signature verifier, managed-only
-   backward-liveness GC rooting, and textual dumper.
+/* lir.c -- Compiler-free strict-SSA typed CFG LIR core: construction,
+   method-local frozen descriptors, pre-simplify structural verifier,
+   Cooper-Harvey-Kennedy dominators + strict verifier, unified effect queries,
+   managed-only backward-liveness GC rooting, and separated physical frame
+   planning with verified intra-block home reuse.
+   Links with ONLY types.o (zero compiler/AST/codegen/analyzer objects).
    See docs/internals/lir-design.md. */
-#include "codegen_internal.h"
 #include "lir.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int g_opt_lir = 0;
@@ -14,11 +17,82 @@ int g_dump_lir = 0;
 int g_lir_trace = 0;
 int g_check_lir_verify = 0;
 
-LirFunc *lir_func_new(Scope *s, ScopeAbi abi) {
+static char *lir_strdup_opt(const char *s) {
+  if (!s) return NULL;
+  size_t n = strlen(s) + 1;
+  char *d = sp_xmalloc(n);
+  memcpy(d, s, n);
+  return d;
+}
+
+LirFunc *lir_func_new(Scope *s, ScopeAbi abi, int nlocals) {
   LirFunc *fn = sp_xcalloc(1, sizeof *fn);
   fn->scope = s;
   fn->abi = abi;
+  fn->nlocals = nlocals > 0 ? nlocals : 0;
+  if (fn->nlocals > 0) fn->local_c_names = sp_xcalloc((size_t)fn->nlocals, sizeof(char *));
   return fn;
+}
+
+void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name) {
+  if (!fn || idx < 0 || idx >= fn->nlocals) return;
+  free(fn->local_c_names[idx]);
+  fn->local_c_names[idx] = lir_strdup_opt(c_name);
+}
+
+int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
+  for (int i = 0; i < fn->nslots; i++) {
+    const LirSlotDesc *s = &fn->slots[i];
+    if (s->kind == desc->kind && s->cid == desc->cid && s->idx == desc->idx)
+      return i;
+  }
+  SP_VEC_ENSURE(fn->slots, fn->cap_slots, fn->nslots + 1, 8);
+  int id = fn->nslots++;
+  LirSlotDesc *d = &fn->slots[id];
+  *d = *desc;
+  d->c_name = lir_strdup_opt(desc->c_name);
+  d->frozen_guard = lir_strdup_opt(desc->frozen_guard);
+  d->ivar_mark = lir_strdup_opt(desc->ivar_mark);
+  d->gvar_def_flag = lir_strdup_opt(desc->gvar_def_flag);
+  return id;
+}
+
+int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc) {
+  for (int i = 0; i < fn->ncallees; i++) {
+    if (fn->callees[i].mi == desc->mi) return i;
+  }
+  SP_VEC_ENSURE(fn->callees, fn->cap_callees, fn->ncallees + 1, 4);
+  int id = fn->ncallees++;
+  LirCalleeDesc *d = &fn->callees[id];
+  *d = *desc;
+  d->c_name = lir_strdup_opt(desc->c_name);
+  if (desc->nparams > 0 && desc->param_reprs) {
+    d->param_reprs = sp_xmalloc(sizeof(Repr) * (size_t)desc->nparams);
+    memcpy(d->param_reprs, desc->param_reprs, sizeof(Repr) * (size_t)desc->nparams);
+  }
+  else {
+    d->param_reprs = NULL;
+  }
+  return id;
+}
+
+int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc) {
+  for (int i = 0; i < fn->nctors; i++) {
+    if (fn->ctors[i].cid == desc->cid && fn->ctors[i].initm == desc->initm) return i;
+  }
+  SP_VEC_ENSURE(fn->ctors, fn->cap_ctors, fn->nctors + 1, 4);
+  int id = fn->nctors++;
+  LirCtorDesc *d = &fn->ctors[id];
+  *d = *desc;
+  d->c_name = lir_strdup_opt(desc->c_name);
+  if (desc->nparams > 0 && desc->param_reprs) {
+    d->param_reprs = sp_xmalloc(sizeof(Repr) * (size_t)desc->nparams);
+    memcpy(d->param_reprs, desc->param_reprs, sizeof(Repr) * (size_t)desc->nparams);
+  }
+  else {
+    d->param_reprs = NULL;
+  }
+  return id;
 }
 
 static void lir_edge_free(LirEdge *e) {
@@ -30,6 +104,25 @@ static void lir_edge_free(LirEdge *e) {
 
 void lir_func_free(LirFunc *fn) {
   if (!fn) return;
+  for (int i = 0; i < fn->nlocals; i++) free(fn->local_c_names[i]);
+  free(fn->local_c_names);
+  for (int i = 0; i < fn->nslots; i++) {
+    free(fn->slots[i].c_name);
+    free(fn->slots[i].frozen_guard);
+    free(fn->slots[i].ivar_mark);
+    free(fn->slots[i].gvar_def_flag);
+  }
+  free(fn->slots);
+  for (int i = 0; i < fn->ncallees; i++) {
+    free(fn->callees[i].c_name);
+    free(fn->callees[i].param_reprs);
+  }
+  free(fn->callees);
+  for (int i = 0; i < fn->nctors; i++) {
+    free(fn->ctors[i].c_name);
+    free(fn->ctors[i].param_reprs);
+  }
+  free(fn->ctors);
   for (int i = 0; i < fn->nblocks; i++) {
     LirBlock *bb = &fn->blocks[i];
     free(bb->params);
@@ -61,30 +154,32 @@ int lir_new_block(LirFunc *fn) {
   return id;
 }
 
-static LirGcKind lir_gc_kind_for(Compiler *c, Repr r) {
+LirGcKind lir_gc_kind_for(Repr r) {
   if (r.kind == RK_BOXED || r.as_ty == TY_POLY) return LIR_GC_RBVAL;
   if (r.kind == RK_OPT || r.kind == RK_SCALAR || r.kind == RK_NONE) return LIR_GC_NONE;
+  if (r.kind == RK_VOBJ) return LIR_GC_VOBJ;
   if (r.as_ty == TY_STRING) return LIR_GC_PTR;
   if (r.as_ty == TY_STR_RANGE) return LIR_GC_SRANGE;
-  if (c && comp_ty_value_obj(c, r.as_ty)) return ty_gc_holds_refs(c, r.as_ty) ? LIR_GC_VOBJ : LIR_GC_NONE;
-  if (needs_root(r.as_ty)) return LIR_GC_PTR;
+  const TyTraits *tr = ty_traits_of(r.as_ty);
+  if (tr ? tr->needs_root : (ty_is_object(r.as_ty) || ty_is_obj_array(r.as_ty)))
+    return LIR_GC_PTR;
   return LIR_GC_NONE;
 }
 
-int lir_new_val(Compiler *c, LirFunc *fn, Repr repr) {
+int lir_new_val(LirFunc *fn, Repr repr) {
   SP_VEC_ENSURE(fn->vals, fn->cap_vals, fn->nvals + 1, 16);
   int id = fn->nvals++;
   LirVal *v = &fn->vals[id];
   memset(v, 0, sizeof *v);
   v->id = id;
   v->repr = repr;
-  v->gc_kind = (unsigned char)lir_gc_kind_for(c, repr);
+  v->gc_kind = (unsigned char)lir_gc_kind_for(repr);
   v->alias_slot = -1;
   return id;
 }
 
-int lir_block_add_param(Compiler *c, LirFunc *fn, int bb_id, Repr repr) {
-  int vid = lir_new_val(c, fn, repr);
+int lir_block_add_param(LirFunc *fn, int bb_id, Repr repr) {
+  int vid = lir_new_val(fn, repr);
   LirBlock *bb = &fn->blocks[bb_id];
   SP_VEC_ENSURE(bb->params, bb->cap_params, bb->nparams + 1, 4);
   bb->params[bb->nparams++] = vid;
@@ -102,10 +197,9 @@ LirInst *lir_emit(LirFunc *fn, int bb_id, LirOp op, int dst, int node) {
   in->b = -1;
   in->c_op = -1;
   in->node = node;
-  if (op == LIR_LOAD_SLOT || op == LIR_STORE_SLOT) {
-    in->u.slot.cid = -1;
-    in->u.slot.idx = -1;
-  }
+  if (op == LIR_LOAD_SLOT || op == LIR_STORE_SLOT) in->u.slot_id = -1;
+  else if (op == LIR_CALL_DIRECT) in->u.call.callee_id = -1;
+  else if (op == LIR_OBJ_NEW) in->u.ctor_id = -1;
   return in;
 }
 
@@ -136,10 +230,10 @@ void lir_term_add_case(LirTerm *t, long long key, int target, const int *args, i
   lir_edge_set(&sc->edge, target, args, nargs);
 }
 
-/* Structural safepoint predicate: can executing `in` allocate or invoke code
-   that may trigger GC? Builtin ops read their Layer 1 BuiltinOp.eff_flags
-   directly instead of guessing from templates or duplicating a table. */
-int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
+/* ---- Unified Per-Instruction Effect & Protected-Operand Contract ---- */
+
+LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
+  LirEffects ef = { 0, 0, 0 };
   switch (in->op) {
     case LIR_CONST_INT:
     case LIR_CONST_FLOAT:
@@ -152,38 +246,114 @@ int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
     case LIR_OPT_WRAP:
     case LIR_IS_NIL:
     case LIR_TRUTHY:
-    case LIR_BINOP:
-    case LIR_UNOP:
-      return 0;
-    case LIR_STORE_SLOT:
-      return in->u.slot.kind == HK_IVAR ? 1 : 0;
-    case LIR_OPT_UNWRAP:
-    case LIR_ARRAY_GET:
-      return 0;
-    case LIR_BOX: {
-      if (in->a < 0 || in->a >= fn->nvals) return 1;
-      const Repr sr = fn->vals[in->a].repr;
-      if (sr.kind == RK_SCALAR || sr.kind == RK_OPT || sr.kind == RK_BOXED || sr.kind == RK_PTR)
-        return 0;
-      return 1;
-    }
-    case LIR_CALL_OP:
-      return (in->u.bop.row && (in->u.bop.row->eff_flags & BOP_EFF_NO_GC)) ? 0 : 1;
+      return ef;
     case LIR_CONST_STR:
-      return in->u.str.frozen ? 0 : 1;
+      ef.may_gc = in->u.str.frozen ? 0 : 1;
+      return ef;
+    case LIR_STORE_SLOT: {
+      if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
+        const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
+        if (sl->kind == HK_IVAR) {
+          ef.may_gc = 1;
+          ef.may_raise = sl->frozen_guard != NULL;
+        }
+      }
+      return ef;
+    }
+    case LIR_BINOP: {
+      if (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.as_ty == TY_INT) {
+        LirBinOp op = in->u.binop;
+        if (op == LBIN_ADD || op == LBIN_SUB || op == LBIN_MUL ||
+            op == LBIN_DIV || op == LBIN_MOD || op == LBIN_SHL || op == LBIN_SHR)
+          ef.may_raise = 1;
+      }
+      else if (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.as_ty == TY_FLOAT &&
+               in->u.binop == LBIN_MOD) {
+        ef.may_raise = 1;
+      }
+      return ef;
+    }
+    case LIR_UNOP:
+      if (in->u.unop == LUN_NEG && in->a >= 0 && in->a < fn->nvals &&
+          fn->vals[in->a].repr.as_ty == TY_INT)
+        ef.may_raise = 1;
+      return ef;
+    case LIR_OPT_UNWRAP:
+      ef.may_raise = 1;
+      return ef;
+    case LIR_ARRAY_GET:
+      if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
+        ef.may_raise = 1;
+      return ef;
+    case LIR_BOX: {
+      if (in->a < 0 || in->a >= fn->nvals) { ef.may_gc = 1; return ef; }
+      const Repr sr = fn->vals[in->a].repr;
+      if (sr.kind != RK_SCALAR && sr.kind != RK_OPT && sr.kind != RK_BOXED && sr.kind != RK_PTR)
+        ef.may_gc = 1;
+      return ef;
+    }
     case LIR_UNBOX:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      return ef;
     case LIR_ARRAY_ALLOC:
-    case LIR_ARRAY_SET:
-    case LIR_ARRAY_PUSH:
     case LIR_HASH_ALLOC:
+      ef.may_gc = 1;
+      return ef;
+    case LIR_ARRAY_PUSH:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
+      return ef;
+    case LIR_ARRAY_SET:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_B | LIR_PROT_C;
+      return ef;
     case LIR_HASH_GET:
+      ef.may_gc = 1;
+      ef.may_raise = (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null) ? 1 : 0;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
+      return ef;
     case LIR_HASH_SET:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_B | LIR_PROT_C;
+      return ef;
+    case LIR_CALL_OP: {
+      const BuiltinOp *row = in->u.bop.row;
+      if (!row) { ef.may_gc = 1; ef.may_raise = 1; return ef; }
+      int wraps_fresh = (row->prim == BP_ZERO_TEMPLATE && row->result == TY_STRING &&
+                         !(row->flags & BOPF_RET_HANDLE));
+      ef.may_gc = ((row->eff_flags & BOP_EFF_NO_GC) && !wraps_fresh) ? 0 : 1;
+      ef.may_raise = (!(row->flags & BOPF_NO_RAISE) ||
+                      (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
+      if (row->eff_flags & BOP_EFF_PROTECT_RECV) ef.protect_mask |= LIR_PROT_A;
+      if (row->eff_flags & BOP_EFF_PROTECT_ARG0) ef.protect_mask |= LIR_PROT_B;
+      return ef;
+    }
     case LIR_CALL_DIRECT:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_ARGS;
+      return ef;
     case LIR_OBJ_NEW:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_ARGS;
+      return ef;
     case LIR_LOOP_POLL:
-      return 1;
+      ef.may_gc = in->u.poll_flags != 0;
+      ef.may_raise = in->u.poll_flags != 0;
+      return ef;
   }
-  return 1;
+  ef.may_gc = 1;
+  ef.may_raise = 1;
+  return ef;
+}
+
+int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
+  return lir_inst_effects(fn, in).may_gc;
 }
 
 /* ---- CFG Simplification (Jump Threading & Dead Block Compaction) ---- */
@@ -335,12 +505,97 @@ void lir_simplify_cfg(LirFunc *fn) {
   free(reach);
 }
 
-/* ---- Cooper-Harvey-Kennedy Dominators + Strict Role/Repr/Slot Verifier ---- */
+/* ---- Pre-Simplify Structural Verifier & Full SSA/Type/Proof Verifier ---- */
 
 static int lir_repr_compat(Repr a, Repr b) {
   if (a.kind != b.kind) return 0;
   if (a.kind == RK_BOXED) return 1;
   return a.as_ty == b.as_ty;
+}
+
+static const char *lir_verify_edge_structure(const LirFunc *fn, const LirEdge *e) {
+  if (e->target <= 0 || e->target >= fn->nblocks) return "edge target out of range";
+  if (e->nargs < 0 || e->nargs != fn->blocks[e->target].nparams) return "edge argument count mismatch";
+  for (int i = 0; i < e->nargs; i++) {
+    int av = e->args[i];
+    if (av < 0 || av >= fn->nvals) return "edge argument out of range";
+  }
+  return NULL;
+}
+
+/* Lightweight structural check safe before CFG simplification (permits dead
+   blocks, checks block/value/edge/operand indices and unique SSA definitions). */
+const char *lir_verify_structure(const LirFunc *fn) {
+  if (!fn || fn->nblocks <= 0) return "empty function";
+  if (fn->blocks[0].nparams != 0) return "entry block has parameters";
+  unsigned char *def_seen = fn->nvals > 0 ? sp_xcalloc((size_t)fn->nvals, 1) : NULL;
+  const char *err = NULL;
+
+  for (int bi = 0; bi < fn->nblocks && !err; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    if (bb->id != bi) { err = "block id mismatch"; break; }
+    if (bb->nparams < 0 || bb->ninsts < 0) { err = "negative block counts"; break; }
+    for (int pi = 0; pi < bb->nparams; pi++) {
+      int pv = bb->params[pi];
+      if (pv < 0 || pv >= fn->nvals) { err = "block param out of range"; break; }
+      if (def_seen[pv]) { err = "duplicate SSA definition (param)"; break; }
+      def_seen[pv] = 1;
+    }
+    for (int ii = 0; ii < bb->ninsts && !err; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      if (in->dst >= 0) {
+        if (in->dst >= fn->nvals) { err = "instruction dst out of range"; break; }
+        if (def_seen[in->dst]) { err = "duplicate SSA definition (inst)"; break; }
+        def_seen[in->dst] = 1;
+      }
+      if (in->a >= fn->nvals || in->a < -1 || in->b >= fn->nvals || in->b < -1 ||
+          in->c_op >= fn->nvals || in->c_op < -1 || in->nargs < 0) {
+        err = "instruction operand out of range";
+        break;
+      }
+      for (int k = 0; k < in->nargs; k++) {
+        if (in->args[k] < 0 || in->args[k] >= fn->nvals) {
+          err = "instruction arg out of range";
+          break;
+        }
+      }
+    }
+    if (err) break;
+    const LirTerm *t = &bb->term;
+    switch (t->kind) {
+      case LIR_TERM_NONE:
+        /* Dead blocks before CFG simplification may be untargeted empty shells;
+           entry block must always terminate. */
+        if (bi == 0) err = "entry block missing terminator";
+        break;
+      case LIR_TERM_UNREACHABLE:
+      case LIR_TERM_RET_VOID:
+        break;
+      case LIR_TERM_RET:
+        if (t->ret_val < 0 || t->ret_val >= fn->nvals) err = "ret value out of range";
+        break;
+      case LIR_TERM_JMP:
+        err = lir_verify_edge_structure(fn, &t->edge);
+        break;
+      case LIR_TERM_BRANCH:
+        if (t->cond < 0 || t->cond >= fn->nvals) err = "branch cond out of range";
+        else if ((err = lir_verify_edge_structure(fn, &t->edge)) == NULL)
+          err = lir_verify_edge_structure(fn, &t->else_edge);
+        break;
+      case LIR_TERM_SWITCH:
+        if (t->cond < 0 || t->cond >= fn->nvals || t->ncases < 0) err = "switch cond out of range";
+        else if ((err = lir_verify_edge_structure(fn, &t->edge)) == NULL) {
+          for (int k = 0; k < t->ncases && !err; k++)
+            err = lir_verify_edge_structure(fn, &t->cases[k].edge);
+        }
+        break;
+      default:
+        err = "unknown terminator kind";
+        break;
+    }
+  }
+  free(def_seen);
+  return err;
 }
 
 static int lir_chk_intersect(int b1, int b2, const int *idom, const int *rpo_num) {
@@ -381,6 +636,8 @@ static const char *lir_verify_edge(const LirFunc *fn, int src_bb, const LirEdge 
       return "edge argument does not dominate edge";
     if (!lir_repr_compat(fn->vals[av].repr, fn->vals[pv].repr))
       return "edge argument Repr mismatch";
+    if (fn->vals[pv].non_null && !fn->vals[av].non_null)
+      return "edge cannot establish non-null parameter";
   }
   return NULL;
 }
@@ -418,42 +675,35 @@ static int lir_hash_key_repr_ok(Repr r, TyKind kt) {
   return 0;
 }
 
-static const char *lir_verify_slot(const Compiler *c, const LirFunc *fn, const LirSlot *sl, Repr val_r) {
+static int lir_zero_template_dst_ok(Repr dv_r, TyKind res_ty) {
+  if (res_ty == TY_UNKNOWN || (int)res_ty <= 0) return 1;
+  if (res_ty == TY_POLY) return dv_r.kind == RK_BOXED;
+  if (res_ty == TY_STRING) return dv_r.kind == RK_PTR && dv_r.as_ty == TY_STRING && dv_r.handle;
+  if (res_ty == TY_INT || res_ty == TY_FLOAT || res_ty == TY_BOOL || res_ty == TY_SYMBOL)
+    return dv_r.kind == RK_SCALAR && dv_r.as_ty == res_ty;
+  return dv_r.as_ty == res_ty && dv_r.kind != RK_OPT;
+}
+
+static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r) {
+  if (slot_id < 0 || slot_id >= fn->nslots) return "slot descriptor out of range";
+  const LirSlotDesc *sl = &fn->slots[slot_id];
   if (sl->idx < 0) return "negative slot index";
-  Repr actual_r = {0};
-  int have_actual = 0;
   switch ((HolderKind)sl->kind) {
     case HK_LOCAL:
-      if (!fn->scope || sl->idx >= fn->scope->nlocals) return "local slot index out of range";
-      if (c) { actual_r = repr_of_slot(c, &fn->scope->locals[sl->idx]); have_actual = 1; }
+      if (sl->idx >= fn->nlocals) return "local slot index out of range";
       break;
-    case HK_IVAR: {
-      if (!c || sl->cid < 0 || sl->cid >= c->nclasses || sl->idx >= c->classes[sl->cid].nivars)
-        return "ivar slot out of range";
-      HolderRef h;
-      if (holder_ivar_named(c, sl->cid, c->classes[sl->cid].ivars[sl->idx], IVS_INST, &h)) {
-        actual_r = h.r;
-        have_actual = 1;
-      }
+    case HK_IVAR:
+      if (sl->cid < 0) return "ivar slot missing class id";
       break;
-    }
-    case HK_GVAR: {
-      if (!c || sl->idx >= c->ngvars) return "gvar slot index out of range";
-      HolderRef h;
-      if (holder_gvar(c, c->gvars[sl->idx].name, &h)) {
-        actual_r = h.r;
-        have_actual = 1;
-      }
+    case HK_GVAR:
       break;
-    }
     default:
       return "unsupported slot kind";
   }
-  if (have_actual) {
-    if (actual_r.as_ty == TY_NIL) actual_r.kind = RK_BOXED;
-    if (!lir_repr_compat(val_r, actual_r)) return "slot Repr disagrees with Layer 1 holder";
-    if ((actual_r.kind == RK_OPT) != (sl->is_opt != 0)) return "slot is_opt disagrees with Layer 1 holder";
-  }
+  Repr actual_r = sl->repr;
+  if (actual_r.as_ty == TY_NIL) actual_r.kind = RK_BOXED;
+  if (!lir_repr_compat(val_r, actual_r)) return "slot Repr disagrees with Layer 1 holder";
+  if ((actual_r.kind == RK_OPT) != (sl->is_opt != 0)) return "slot is_opt disagrees with Layer 1 holder";
   if (sl->is_opt) {
     if (val_r.kind != RK_OPT || val_r.as_ty != sl->ty) return "opt slot Repr mismatch";
   }
@@ -469,7 +719,8 @@ static const char *lir_verify_slot(const Compiler *c, const LirFunc *fn, const L
   return NULL;
 }
 
-static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const LirInst *in) {
+static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
+                                   const LirInst *const *def_inst) {
   const LirVal *dv = (in->dst >= 0 && in->dst < fn->nvals) ? &fn->vals[in->dst] : NULL;
   const LirVal *av = (in->a >= 0 && in->a < fn->nvals) ? &fn->vals[in->a] : NULL;
   const LirVal *bv = (in->b >= 0 && in->b < fn->nvals) ? &fn->vals[in->b] : NULL;
@@ -477,37 +728,53 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
 
   switch (in->op) {
     case LIR_CONST_INT:
-      if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT) return "bad const_int dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT)
+        return "bad const_int";
       return NULL;
     case LIR_CONST_FLOAT:
-      if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT) return "bad const_float dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT)
+        return "bad const_float";
       return NULL;
     case LIR_CONST_BOOL:
-      if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL) return "bad const_bool dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "bad const_bool";
       return NULL;
     case LIR_CONST_NIL:
+      if (in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "const_nil arity error";
       if (dv && dv->non_null) return "const_nil contradicts non_null";
       if (!dv || (dv->repr.kind != RK_BOXED && dv->repr.kind != RK_OPT &&
                   dv->repr.kind != RK_PTR && dv->repr.as_ty != TY_SYMBOL))
         return "bad const_nil dst";
       return NULL;
     case LIR_CONST_STR:
-      if (!dv || dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING) return "bad const_str dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING)
+        return "bad const_str";
       return NULL;
     case LIR_CONST_SYM:
-      if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_SYMBOL) return "bad const_sym dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_SYMBOL)
+        return "bad const_sym";
       return NULL;
     case LIR_LOAD_SELF:
-      if (!dv || dv->repr.kind != RK_PTR || !ty_is_object(dv->repr.as_ty)) return "bad load_self dst";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_PTR || !ty_is_object(dv->repr.as_ty))
+        return "bad load_self";
       return NULL;
     case LIR_LOAD_SLOT:
-      if (!dv) return "load_slot missing dst";
-      return lir_verify_slot(c, fn, &in->u.slot, dv->repr);
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "load_slot arity error";
+      return lir_verify_slot(fn, in->u.slot_id, dv->repr);
     case LIR_STORE_SLOT:
-      if (in->dst >= 0 || !av) return "store_slot arity error";
-      return lir_verify_slot(c, fn, &in->u.slot, av->repr);
+      if (in->dst >= 0 || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "store_slot arity error";
+      return lir_verify_slot(fn, in->u.slot_id, av->repr);
     case LIR_BINOP: {
-      if (!dv || !av || !bv) return "binop arity error";
+      if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "binop arity error";
       int is_eq = (in->u.binop == LBIN_EQ || in->u.binop == LBIN_NE);
       int is_ord = (in->u.binop >= LBIN_LT && in->u.binop <= LBIN_GE);
       int is_bit = (in->u.binop >= LBIN_BAND && in->u.binop <= LBIN_SHR);
@@ -517,6 +784,8 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       if (is_eq) {
         if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
           return "comparison binop must produce bool";
+        if (av->repr.kind == RK_BOXED || bv->repr.kind == RK_BOXED)
+          return "eq/ne does not accept boxed operands";
         TyKind t = av->repr.as_ty;
         if (t != TY_INT && t != TY_FLOAT && t != TY_STRING && t != TY_BOOL && t != TY_SYMBOL)
           return "eq/ne unsupported operand type";
@@ -548,54 +817,64 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       return NULL;
     }
     case LIR_UNOP:
-      if (!dv || !av) return "unop arity error";
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "unop arity error";
+      if (in->u.unop != LUN_NOT && in->u.unop != LUN_BNOT && in->u.unop != LUN_NEG)
+        return "unknown unop";
+      if (av->repr.kind != RK_SCALAR || dv->repr.kind != RK_SCALAR)
+        return "unop requires scalar operands";
       if (in->u.unop == LUN_NOT && (av->repr.as_ty != TY_BOOL || dv->repr.as_ty != TY_BOOL))
         return "not unop requires bool";
       if (in->u.unop == LUN_BNOT && (av->repr.as_ty != TY_INT || dv->repr.as_ty != TY_INT))
         return "bnot unop requires int";
       if (in->u.unop == LUN_NEG &&
-          (av->repr.kind != RK_SCALAR || dv->repr.kind != RK_SCALAR ||
-           av->repr.as_ty != dv->repr.as_ty ||
+          (av->repr.as_ty != dv->repr.as_ty ||
            (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT)))
         return "neg unop requires matching scalar int/float";
       return NULL;
     case LIR_BOX:
-      if (!dv || !av || dv->repr.kind != RK_BOXED) return "bad box";
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 || dv->repr.kind != RK_BOXED)
+        return "bad box";
       return NULL;
     case LIR_UNBOX:
-      if (!dv || !av || av->repr.kind != RK_BOXED ||
-          dv->repr.kind == RK_BOXED || dv->repr.as_ty != in->u.ty)
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.kind != RK_BOXED || dv->repr.kind == RK_BOXED || dv->repr.as_ty != in->u.ty)
         return "bad unbox";
       return NULL;
     case LIR_INT_TO_FLOAT:
-      if (!dv || !av || av->repr.as_ty != TY_INT || av->repr.kind != RK_SCALAR ||
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.as_ty != TY_INT || av->repr.kind != RK_SCALAR ||
           dv->repr.as_ty != TY_FLOAT || dv->repr.kind != RK_SCALAR)
         return "bad int_to_float";
       return NULL;
     case LIR_OPT_WRAP:
-      if (!dv || !av || av->repr.kind != RK_SCALAR || dv->repr.kind != RK_OPT ||
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.kind != RK_SCALAR || dv->repr.kind != RK_OPT ||
           av->repr.as_ty != dv->repr.as_ty ||
           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
         return "bad opt_wrap";
       return NULL;
     case LIR_OPT_UNWRAP:
-      if (!dv || !av || av->repr.kind != RK_OPT || dv->repr.kind != RK_SCALAR ||
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.kind != RK_OPT || dv->repr.kind != RK_SCALAR ||
           av->repr.as_ty != dv->repr.as_ty ||
           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
         return "bad opt_unwrap";
       return NULL;
     case LIR_IS_NIL:
     case LIR_TRUTHY:
-      if (!dv || !av || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
         return "predicate must produce bool";
       return NULL;
     case LIR_ARRAY_ALLOC:
-      if (!dv || dv->repr.kind != RK_PTR || !lir_is_supported_array_ty(in->u.alloc.ty) ||
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_PTR || !lir_is_supported_array_ty(in->u.alloc.ty) ||
           dv->repr.as_ty != in->u.alloc.ty || in->u.alloc.cap < 0)
         return "bad array_alloc";
       return NULL;
     case LIR_ARRAY_GET: {
-      if (!dv || !av || !bv) return "array_get arity error";
+      if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "array_get arity error";
       if (av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
         return "array_get receiver is not an array";
       if (bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT)
@@ -607,7 +886,7 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       return NULL;
     }
     case LIR_ARRAY_SET: {
-      if (in->dst >= 0 || !av || !bv || !cv) return "array_set arity error";
+      if (in->dst >= 0 || !av || !bv || !cv || in->nargs != 0) return "array_set arity error";
       if (av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
         return "array_set receiver is not an array";
       if (bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT)
@@ -644,12 +923,13 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       return "array_push bad plan";
     }
     case LIR_HASH_ALLOC:
-      if (!dv || dv->repr.kind != RK_PTR || !lir_is_supported_hash_ty(in->u.ty) ||
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+          dv->repr.kind != RK_PTR || !lir_is_supported_hash_ty(in->u.ty) ||
           dv->repr.as_ty != in->u.ty)
         return "bad hash_alloc";
       return NULL;
     case LIR_HASH_GET: {
-      if (!dv || !av || !bv) return "hash_get arity error";
+      if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "hash_get arity error";
       if (av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
         return "hash_get receiver is not a hash";
       if (!lir_hash_key_repr_ok(bv->repr, ty_hash_key(av->repr.as_ty)))
@@ -661,43 +941,46 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       return NULL;
     }
     case LIR_HASH_SET: {
-      if (in->dst >= 0 || !av || !bv || !cv) return "hash_set arity error";
+      if (in->dst >= 0 || !av || !bv || !cv || in->nargs != 0) return "hash_set arity error";
       if (av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
         return "hash_set receiver is not a hash";
       if (!lir_hash_key_repr_ok(bv->repr, ty_hash_key(av->repr.as_ty)))
         return "hash_set key Repr mismatch";
       if (!lir_elem_repr_ok(cv->repr, ty_hash_val(av->repr.as_ty), 1))
         return "hash_set value Repr mismatch";
+      if (in->u.skip_frozen) {
+        const LirInst *da = def_inst ? def_inst[in->a] : NULL;
+        if (!da || da->op != LIR_HASH_ALLOC)
+          return "hash_set skip_frozen requires fresh hash_alloc receiver";
+      }
       return NULL;
     }
     case LIR_CALL_DIRECT: {
-      if (!c || in->u.call.mi < 0 || in->u.call.mi >= c->nscopes) return "bad call_direct scope";
-      Scope *cal = &c->scopes[in->u.call.mi];
-      ScopeAbi cabi = repr_scope_abi((Compiler *)c, in->u.call.mi);
-      if (cabi.takes_self && cabi.self_kind == SA_SELF_PTR) {
-        if (!av || av->repr.kind != RK_PTR || av->repr.as_ty != ty_object(cal->class_id))
+      if (in->b != -1 || in->c_op != -1) return "call_direct unexpected operand";
+      if (in->u.call.callee_id < 0 || in->u.call.callee_id >= fn->ncallees)
+        return "bad call_direct callee descriptor";
+      const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
+      if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_PTR) {
+        if (!av || av->repr.kind != RK_PTR || av->repr.as_ty != cd->self_ty)
           return "call_direct self Repr mismatch";
       }
-      else if (cabi.takes_self && cabi.self_kind == SA_SELF_NIL) {
+      else if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_NIL) {
         if (in->a >= 0) return "call_direct nil-self should not pass pointer receiver";
       }
-      else if (cabi.takes_self) {
+      else if (cd->abi.takes_self) {
         return "call_direct unsupported self kind";
       }
       else if (in->a >= 0) {
         return "call_direct unexpected self operand";
       }
-      if (in->nargs != cal->nparams) return "call_direct arg count mismatch";
+      if (in->nargs != cd->nparams) return "call_direct arg count mismatch";
       for (int k = 0; k < in->nargs; k++) {
         int arg_v = in->args[k];
         if (arg_v < 0 || arg_v >= fn->nvals) return "call_direct arg out of range";
-        const LocalVar *plv = cal->pnames[k] ? scope_local(cal, cal->pnames[k]) : NULL;
-        if (plv) {
-          Repr pr = repr_of_slot(c, plv);
-          if (!lir_repr_compat(fn->vals[arg_v].repr, pr)) return "call_direct arg Repr mismatch";
-        }
+        if (cd->param_reprs && !lir_repr_compat(fn->vals[arg_v].repr, cd->param_reprs[k]))
+          return "call_direct arg Repr mismatch";
       }
-      if (dv && !cabi.ret_void && !lir_repr_compat(dv->repr, cabi.ret))
+      if (dv && !cd->abi.ret_void && !lir_repr_compat(dv->repr, cd->abi.ret))
         return "call_direct return Repr mismatch";
       return NULL;
     }
@@ -747,9 +1030,9 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
         case BP_ZERO_TEMPLATE:
           if (!dv || !row->arg || av->repr.as_ty != row->recv)
             return "bad zero_template call_op";
-          if (av->repr.kind == RK_OPT) return "zero_template requires unwrapped receiver";
-          if (row->result != TY_UNKNOWN && (int)row->result > 0 &&
-              !lir_repr_compat(dv->repr, repr_storage(c, row->result)))
+          if (av->repr.kind == RK_OPT || av->repr.kind == RK_BOXED)
+            return "zero_template requires unboxed unwrapped receiver";
+          if (!lir_zero_template_dst_ok(dv->repr, row->result))
             return "zero_template dst Repr mismatch";
           return NULL;
         default:
@@ -757,29 +1040,23 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
       }
     }
     case LIR_OBJ_NEW: {
-      if (!c || !dv || in->u.obj_new.cid < 0 || in->u.obj_new.cid >= c->nclasses ||
-          dv->repr.kind != RK_PTR || dv->repr.as_ty != ty_object(in->u.obj_new.cid))
-        return "bad obj_new";
-      int imi = in->u.obj_new.initm;
-      if (imi >= 0) {
-        if (imi >= c->nscopes) return "obj_new initm out of range";
-        Scope *isc = &c->scopes[imi];
-        if (in->nargs != isc->nparams) return "obj_new arg count mismatch";
-        for (int k = 0; k < in->nargs; k++) {
-          int arg_v = in->args[k];
-          if (arg_v < 0 || arg_v >= fn->nvals) return "obj_new arg out of range";
-          const LocalVar *plv = isc->pnames[k] ? scope_local(isc, isc->pnames[k]) : NULL;
-          if (plv && !lir_repr_compat(fn->vals[arg_v].repr, repr_of_slot(c, plv)))
-            return "obj_new arg Repr mismatch";
-        }
-      }
-      else if (in->nargs != 0) {
-        return "obj_new unexpected args without initialize";
+      if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1) return "bad obj_new";
+      if (in->u.ctor_id < 0 || in->u.ctor_id >= fn->nctors) return "bad obj_new ctor descriptor";
+      const LirCtorDesc *ct = &fn->ctors[in->u.ctor_id];
+      if (dv->repr.kind != RK_PTR || dv->repr.as_ty != ct->obj_ty)
+        return "bad obj_new dst Repr";
+      if (in->nargs != ct->nparams) return "obj_new arg count mismatch";
+      for (int k = 0; k < in->nargs; k++) {
+        int arg_v = in->args[k];
+        if (arg_v < 0 || arg_v >= fn->nvals) return "obj_new arg out of range";
+        if (ct->param_reprs && !lir_repr_compat(fn->vals[arg_v].repr, ct->param_reprs[k]))
+          return "obj_new arg Repr mismatch";
       }
       return NULL;
     }
     case LIR_LOOP_POLL:
-      if (in->dst >= 0) return "loop_poll cannot have dst";
+      if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "loop_poll arity error";
       return NULL;
   }
   return "unknown instruction op";
@@ -787,12 +1064,13 @@ static const char *lir_verify_inst(const Compiler *c, const LirFunc *fn, const L
 
 /* Cooper-Harvey-Kennedy immediate dominators over RPO (O(V+E)).
    Returns NULL on valid graph, or a static error string on the first violation. */
-const char *lir_verify(const Compiler *c, const LirFunc *fn) {
+const char *lir_verify(const LirFunc *fn) {
   if (!fn || fn->nblocks <= 0) return "empty function";
   if (fn->blocks[0].nparams != 0) return "entry block has parameters";
   int nb = fn->nblocks;
   int *def_bb  = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
   int *def_pos = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
+  const LirInst **def_inst = fn->nvals > 0 ? sp_xcalloc((size_t)fn->nvals, sizeof *def_inst) : NULL;
   for (int i = 0; i < fn->nvals; i++) { def_bb[i] = -1; def_pos[i] = -1; }
 
   const char *err = NULL;
@@ -800,6 +1078,8 @@ const char *lir_verify(const Compiler *c, const LirFunc *fn) {
     const Repr vr = fn->vals[i].repr;
     if (vr.as_ty == TY_STRING && vr.kind == RK_PTR && !vr.handle)
       err = "string value missing handle=1";
+    else if (fn->vals[i].gc_kind != lir_gc_kind_for(vr))
+      err = "GC kind disagrees with value Repr";
   }
   for (int bi = 0; bi < nb && !err; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
@@ -817,9 +1097,14 @@ const char *lir_verify(const Compiler *c, const LirFunc *fn) {
         if (def_bb[dv] >= 0) { err = "duplicate SSA definition (inst)"; break; }
         def_bb[dv] = bi;
         def_pos[dv] = ii;
+        def_inst[dv] = &bb->insts[ii];
       }
-      err = lir_verify_inst(c, fn, &bb->insts[ii]);
     }
+  }
+  for (int bi = 0; bi < nb && !err; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts && !err; ii++)
+      err = lir_verify_inst(fn, &bb->insts[ii], def_inst);
   }
 
   /* Iterative DFS to compute RPO order + compact predecessor CSR lists. */
@@ -1008,203 +1293,26 @@ const char *lir_verify(const Compiler *c, const LirFunc *fn) {
   free(rpo);
   free(post);
   free(seen);
+  free(def_inst);
   free(def_bb);
   free(def_pos);
   return err;
 }
 
-/* Negative counterexample self-tests proving lir_verify() rejects malformed
-   graphs (including the exact Review 2 counterexamples: Integer as array
-   receiver, load from slot -1, non-dominating use, edge arity mismatch). */
-int lir_verify_self_test(Compiler *c) {
-  int fails = 0;
-  Scope dummy_s = {0};
-  ScopeAbi int_abi = {0};
-  int_abi.ret = repr_storage(c, TY_INT);
-
-  /* 1. Integer passed as LIR_ARRAY_GET receiver must be rejected. */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int vi = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    int vd = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *c0 = lir_emit(fn, bb0, LIR_CONST_INT, vi, -1);
-    c0->u.i = 7;
-    LirInst *ag = lir_emit(fn, bb0, LIR_ARRAY_GET, vd, -1);
-    ag->a = vi;
-    ag->b = vi;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vd;
-    if (lir_verify(c, fn) == NULL) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (accepted int as array_get receiver)\n");
-      fails++;
-    }
-    lir_func_free(fn);
-  }
-
-  /* 2. Load from slot -1 must be rejected. */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int vd = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *ld = lir_emit(fn, bb0, LIR_LOAD_SLOT, vd, -1);
-    ld->u.slot.kind = HK_LOCAL;
-    ld->u.slot.idx = -1;
-    ld->u.slot.ty = TY_INT;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vd;
-    if (lir_verify(c, fn) == NULL) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (accepted load_slot idx=-1)\n");
-      fails++;
-    }
-    lir_func_free(fn);
-  }
-
-  /* 3. Self-use (non-dominating intra-block use) must be rejected. */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int vd = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *op = lir_emit(fn, bb0, LIR_BINOP, vd, -1);
-    op->u.binop = LBIN_ADD;
-    op->a = vd;
-    op->b = vd;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vd;
-    if (lir_verify(c, fn) == NULL) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (accepted self-use binop)\n");
-      fails++;
-    }
-    lir_func_free(fn);
-  }
-
-  /* 4. Edge arity mismatch must be rejected. */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int bb1 = lir_new_block(fn);
-    int pv = lir_block_add_param(c, fn, bb1, repr_storage(c, TY_INT));
-    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
-    lir_edge_set(&fn->blocks[bb0].term.edge, bb1, NULL, 0);
-    fn->blocks[bb1].term.kind = LIR_TERM_RET;
-    fn->blocks[bb1].term.ret_val = pv;
-    if (lir_verify(c, fn) == NULL) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (accepted edge arity mismatch)\n");
-      fails++;
-    }
-    lir_func_free(fn);
-  }
-
-  /* 5. Valid minimal graph must pass. */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int vi = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *c0 = lir_emit(fn, bb0, LIR_CONST_INT, vi, -1);
-    c0->u.i = 42;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vi;
-    const char *e = lir_verify(c, fn);
-    if (e != NULL) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (rejected valid graph: %s)\n", e);
-      fails++;
-    }
-    lir_func_free(fn);
-  }
-
-  /* 6. TY_STRING value with handle == 0 must be rejected (B1). */
-  {
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    Repr bad_str = repr_storage(c, TY_STRING);
-    bad_str.handle = 0;
-    int vs = lir_new_val(c, fn, bad_str);
-    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vs, -1);
-    cs->u.str.bytes = "hi"; cs->u.str.len = 2;
-    int vi = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *ci = lir_emit(fn, bb0, LIR_CONST_INT, vi, -1);
-    ci->u.i = 0;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vi;
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject handle=0 TY_STRING\n"); fails++; }
-    lir_func_free(fn);
-  }
-
-  /* 7. Ordered String comparison (`<`) has no emitter and must be rejected. */
-  {
-    ScopeAbi bool_abi = {0};
-    bool_abi.ret = repr_storage(c, TY_BOOL);
-    LirFunc *fn = lir_func_new(&dummy_s, bool_abi);
-    int bb0 = lir_new_block(fn);
-    Repr sr = repr_storage(c, TY_STRING); sr.handle = 1;
-    int vx = lir_new_val(c, fn, sr);
-    int vy = lir_new_val(c, fn, repr_storage(c, TY_BOOL));
-    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
-    cs->u.str.bytes = "a"; cs->u.str.len = 1;
-    LirInst *op = lir_emit(fn, bb0, LIR_BINOP, vy, -1);
-    op->u.binop = LBIN_LT; op->a = vx; op->b = vx;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vy;
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject string < string\n"); fails++; }
-    lir_func_free(fn);
-  }
-
-  /* 8. String#length with extra operand or RK_OPT dst must be rejected. */
-  {
-    const BuiltinOp *len_row = bop_find(TY_STRING, "length", 0, 0);
-    Repr sr = repr_storage(c, TY_STRING); sr.handle = 1;
-    LirFunc *fn = lir_func_new(&dummy_s, int_abi);
-    int bb0 = lir_new_block(fn);
-    int vx = lir_new_val(c, fn, sr);
-    int vy = lir_new_val(c, fn, repr_storage(c, TY_INT));
-    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
-    cs->u.str.bytes = "a"; cs->u.str.len = 1;
-    LirInst *op = lir_emit(fn, bb0, LIR_CALL_OP, vy, -1);
-    op->u.bop.row = len_row; op->a = vx; op->b = vx;
-    fn->blocks[bb0].term.kind = LIR_TERM_RET;
-    fn->blocks[bb0].term.ret_val = vy;
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject str.len extra operand\n"); fails++; }
-    op->b = -1;
-    Repr oi = repr_storage(c, TY_INT); oi.kind = RK_OPT; oi.may_nil = 1;
-    fn->abi.ret = oi; fn->vals[vy].repr = oi;
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject str.len opt dst\n"); fails++; }
-    /* 9. LIR_CONST_NIL marked non_null=1 must be rejected. */
-    fn->abi.ret = repr_storage(c, TY_INT); fn->vals[vy].repr = repr_storage(c, TY_INT);
-    fn->blocks[bb0].insts[0].op = LIR_CONST_NIL;
-    fn->vals[vx].non_null = 1;
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject non_null const_nil\n"); fails++; }
-    lir_func_free(fn);
-  }
-
-  /* 10. Jump to entry block bb0 must be rejected. */
-  {
-    ScopeAbi void_abi = {0}; void_abi.ret_void = 1;
-    LirFunc *fn = lir_func_new(&dummy_s, void_abi);
-    int bb0 = lir_new_block(fn);
-    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
-    lir_edge_set(&fn->blocks[bb0].term.edge, bb0, NULL, 0);
-    if (!lir_verify(c, fn)) { fprintf(stderr, "lir_verify_self_test: failed to reject jmp bb0\n"); fails++; }
-    lir_func_free(fn);
-  }
-
-  /* 11. Verify BuiltinOp BP_ZERO_TEMPLATE hygiene and BOP_EFF_NO_GC helper allowlist. */
-  fails += bop_check_contracts();
-
-  return fails;
-}
-
 /* ---- O(1) Read-only Local & Self Alias Identification ---- */
 
 static void lir_mark_readonly_aliases(LirFunc *fn) {
-  int nlocals = fn->scope ? fn->scope->nlocals : 0;
+  int nlocals = fn->nlocals;
   unsigned char *written = nlocals > 0 ? sp_xcalloc((size_t)nlocals, 1) : NULL;
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
     for (int ii = 0; ii < bb->ninsts; ii++) {
       const LirInst *in = &bb->insts[ii];
-      if (in->op == LIR_STORE_SLOT && in->u.slot.kind == HK_LOCAL &&
-          in->u.slot.idx >= 0 && in->u.slot.idx < nlocals)
-        written[in->u.slot.idx] = 1;
+      if (in->op == LIR_STORE_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
+        const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
+        if (sl->kind == HK_LOCAL && sl->idx >= 0 && sl->idx < nlocals)
+          written[sl->idx] = 1;
+      }
     }
   }
   for (int bi = 0; bi < fn->nblocks; bi++) {
@@ -1216,10 +1324,12 @@ static void lir_mark_readonly_aliases(LirFunc *fn) {
       if (in->op == LIR_LOAD_SELF) {
         dv->alias_kind = LIR_ALIAS_SELF;
       }
-      else if (in->op == LIR_LOAD_SLOT && in->u.slot.kind == HK_LOCAL &&
-               in->u.slot.idx >= 0 && in->u.slot.idx < nlocals && !written[in->u.slot.idx]) {
-        dv->alias_kind = LIR_ALIAS_LOCAL;
-        dv->alias_slot = in->u.slot.idx;
+      else if (in->op == LIR_LOAD_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
+        const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
+        if (sl->kind == HK_LOCAL && sl->idx >= 0 && sl->idx < nlocals && !written[sl->idx]) {
+          dv->alias_kind = LIR_ALIAS_LOCAL;
+          dv->alias_slot = sl->idx;
+        }
       }
     }
   }
@@ -1287,48 +1397,24 @@ static void lir_live_at_end(const LirFunc *fn, const LirBlock *bb, const int *va
   }
 }
 
-static void lir_root_if_managed(LirFunc *fn, const unsigned char *is_nil_const, int vid) {
+static void lir_root_if_managed(LirFunc *fn, const unsigned char *is_static_const, int vid) {
   if (vid >= 0 && vid < fn->nvals &&
-      !is_nil_const[vid] &&
+      !is_static_const[vid] &&
       fn->vals[vid].gc_kind != LIR_GC_NONE &&
       fn->vals[vid].alias_kind == LIR_ALIAS_NONE)
     fn->vals[vid].needs_root = 1;
 }
 
-/* Protect caller-owned operands at collecting ops using Layer 1 contract
-   metadata (BuiltinOp.eff_flags, OBJ_NEW, verified CALL_DIRECT receiver). */
-static void lir_root_protected_operands(LirFunc *fn, const unsigned char *is_nil_const, const LirInst *in) {
-  if (in->op == LIR_CALL_OP && in->u.bop.row) {
-    unsigned ef = in->u.bop.row->eff_flags;
-    if (ef & BOP_EFF_PROTECT_RECV) lir_root_if_managed(fn, is_nil_const, in->a);
-    if (ef & BOP_EFF_PROTECT_ARG0) lir_root_if_managed(fn, is_nil_const, in->b);
-    return;
-  }
-  if (in->op == LIR_CALL_DIRECT) {
-    /* Verification established that in->a is present iff callee takes pointer self. */
-    lir_root_if_managed(fn, is_nil_const, in->a);
-    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, is_nil_const, in->args[k]);
-    return;
-  }
-  if (in->op == LIR_OBJ_NEW) {
-    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, is_nil_const, in->args[k]);
-    return;
-  }
-  if (in->op == LIR_HASH_GET || in->op == LIR_ARRAY_PUSH) {
-    lir_root_if_managed(fn, is_nil_const, in->a);
-    lir_root_if_managed(fn, is_nil_const, in->b);
-    return;
-  }
-  if (in->op == LIR_ARRAY_SET || in->op == LIR_HASH_SET) {
-    lir_root_if_managed(fn, is_nil_const, in->a);
-    lir_root_if_managed(fn, is_nil_const, in->b);
-    lir_root_if_managed(fn, is_nil_const, in->c_op);
+static void lir_root_protected_operands(LirFunc *fn, const unsigned char *is_static_const,
+                                        const LirInst *in, unsigned char protect_mask) {
+  if (protect_mask & LIR_PROT_A) lir_root_if_managed(fn, is_static_const, in->a);
+  if (protect_mask & LIR_PROT_B) lir_root_if_managed(fn, is_static_const, in->b);
+  if (protect_mask & LIR_PROT_C) lir_root_if_managed(fn, is_static_const, in->c_op);
+  if (protect_mask & LIR_PROT_ARGS) {
+    for (int k = 0; k < in->nargs; k++) lir_root_if_managed(fn, is_static_const, in->args[k]);
   }
 }
 
-/* Compute entry-scoped GC roots across all basic blocks using managed-only
-   dense indices, lazy nonempty live-in allocation (0 allocations when a
-   method has zero managed candidates), and set-bit iteration at safepoints. */
 void lir_compute_gc_roots(LirFunc *fn) {
   if (!fn || fn->nvals == 0 || fn->nblocks == 0) return;
   lir_mark_readonly_aliases(fn);
@@ -1347,7 +1433,6 @@ void lir_compute_gc_roots(LirFunc *fn) {
     }
   }
 
-  /* Collect only non-aliased, non-static GC-managed values. */
   int nmanaged = 0;
   for (int v = 0; v < fn->nvals; v++) {
     if (!is_static_const[v] && fn->vals[v].gc_kind != LIR_GC_NONE && fn->vals[v].alias_kind == LIR_ALIAS_NONE)
@@ -1402,7 +1487,8 @@ void lir_compute_gc_roots(LirFunc *fn) {
     lir_live_at_end(fn, bb, val_to_m, live_in, mwords, cur);
     for (int ii = bb->ninsts - 1; ii >= 0; ii--) {
       const LirInst *in = &bb->insts[ii];
-      if (lir_inst_may_gc(fn, in)) {
+      LirEffects ef = lir_inst_effects(fn, in);
+      if (ef.may_gc) {
         int dst_m = (in->dst >= 0) ? val_to_m[in->dst] : -1;
         for (int w = 0; w < mwords; w++) {
           uint64_t bits = cur[w];
@@ -1413,7 +1499,7 @@ void lir_compute_gc_roots(LirFunc *fn) {
             bits &= bits - 1;
           }
         }
-        lir_root_protected_operands(fn, is_static_const, in);
+        lir_root_protected_operands(fn, is_static_const, in, ef.protect_mask);
       }
       mbs_clr(cur, val_to_m, in->dst);
       lir_mark_inst_uses_m(cur, val_to_m, in);
@@ -1428,210 +1514,705 @@ void lir_compute_gc_roots(LirFunc *fn) {
   free(is_static_const);
 }
 
-/* ---- Textual LIR Dumper (--dump-lir) ---- */
+/* ---- Separated Expression-Inlining & Physical Frame Planner ---- */
 
-static const char *lir_binop_name(LirBinOp op) {
-  switch (op) {
-    case LBIN_ADD: return "add"; case LBIN_SUB: return "sub";
-    case LBIN_MUL: return "mul"; case LBIN_DIV: return "div";
-    case LBIN_MOD: return "mod"; case LBIN_EQ:  return "eq";
-    case LBIN_NE:  return "ne";  case LBIN_LT:  return "lt";
-    case LBIN_LE:  return "le";  case LBIN_GT:  return "gt";
-    case LBIN_GE:  return "ge";  case LBIN_BAND:return "band";
-    case LBIN_BOR: return "bor"; case LBIN_BXOR:return "bxor";
-    case LBIN_SHL: return "shl"; case LBIN_SHR: return "shr";
-  }
-  return "?";
-}
-
-static const char *lir_unop_name(LirUnOp op) {
-  switch (op) {
-    case LUN_NEG:  return "neg";
-    case LUN_NOT:  return "not";
-    case LUN_BNOT: return "bnot";
-  }
-  return "?";
-}
-
-static void lir_dump_repr(const Compiler *c, Repr r, Buf *b) {
-  if (r.kind == RK_OPT) buf_printf(b, "opt %s", ty_name(r.as_ty));
-  else if (r.kind == RK_BOXED) buf_puts(b, "poly");
-  else if (ty_is_object(r.as_ty)) {
-    int cid = ty_object_class(r.as_ty);
-    buf_puts(b, (cid >= 0 && cid < c->nclasses && c->classes[cid].name) ? c->classes[cid].name : "Object");
-  }
-  else buf_puts(b, ty_name(r.as_ty));
-}
-
-static void lir_dump_slot(const Compiler *c, const LirFunc *fn, const LirSlot *sl, Buf *b) {
-  switch ((HolderKind)sl->kind) {
-    case HK_LOCAL:
-      buf_printf(b, "local#%d(%s)", sl->idx,
-                 (fn->scope && sl->idx >= 0 && sl->idx < fn->scope->nlocals && fn->scope->locals[sl->idx].name)
-                   ? fn->scope->locals[sl->idx].name : "?");
-      break;
-    case HK_IVAR:
-      buf_printf(b, "ivar#%d.%d(%s)", sl->cid, sl->idx,
-                 (sl->cid >= 0 && sl->idx >= 0 && sl->idx < c->classes[sl->cid].nivars)
-                   ? c->classes[sl->cid].ivars[sl->idx] : "?");
-      break;
-    case HK_GVAR:
-      buf_printf(b, "gvar#%d($%s)", sl->idx,
-                 (sl->idx >= 0 && sl->idx < c->ngvars) ? c->gvars[sl->idx].name : "?");
-      break;
-    case HK_CVAR:
-      buf_printf(b, "cvar#%d.%d(%s)", sl->cid, sl->idx,
-                 (sl->cid >= 0 && sl->idx >= 0 && sl->idx < c->classes[sl->cid].ncvars)
-                   ? c->classes[sl->cid].cvars[sl->idx] : "?");
-      break;
-    case HK_CONST:
-      buf_printf(b, "const#%d(%s)", sl->idx,
-                 (sl->idx >= 0 && sl->idx < c->nconsts) ? c->consts[sl->idx].name : "?");
-      break;
+int lir_inst_is_pure_const(const LirInst *in) {
+  switch (in->op) {
+    case LIR_CONST_INT:
+    case LIR_CONST_FLOAT:
+    case LIR_CONST_BOOL:
+    case LIR_CONST_NIL:
+    case LIR_CONST_SYM:
+      return 1;
+    case LIR_CONST_STR:
+      return in->u.str.frozen != 0;
     default:
-      buf_puts(b, "slot?");
-      break;
+      return 0;
   }
 }
 
-static void lir_dump_edge(const LirEdge *e, Buf *b) {
-  buf_printf(b, "bb%d", e->target);
-  if (e->nargs > 0) {
-    buf_puts(b, "(");
-    for (int i = 0; i < e->nargs; i++) buf_printf(b, "%sv%d", i ? ", " : "", e->args[i]);
-    buf_puts(b, ")");
+int lir_inst_is_pure_inline_op(const LirFunc *fn, const LirInst *in) {
+  switch (in->op) {
+    case LIR_INT_TO_FLOAT:
+    case LIR_OPT_WRAP:
+    case LIR_IS_NIL:
+    case LIR_TRUTHY:
+      return 1;
+    case LIR_UNOP:
+      if (in->u.unop == LUN_NOT || in->u.unop == LUN_BNOT) return 1;
+      if (in->u.unop == LUN_NEG && fn->vals[in->a].repr.as_ty == TY_FLOAT) return 1;
+      return 0;
+    case LIR_BINOP: {
+      const LirVal *av = &fn->vals[in->a];
+      const LirVal *bv = &fn->vals[in->b];
+      LirBinOp bop = in->u.binop;
+      if (av->repr.kind == RK_OPT || bv->repr.kind == RK_OPT) return 0;
+      if (av->repr.as_ty == TY_STRING) return 0;
+      if (av->repr.as_ty == TY_INT && bv->repr.as_ty == TY_INT) {
+        return bop == LBIN_EQ || bop == LBIN_NE || bop == LBIN_LT || bop == LBIN_LE ||
+               bop == LBIN_GT || bop == LBIN_GE || bop == LBIN_BAND || bop == LBIN_BOR ||
+               bop == LBIN_BXOR;
+      }
+      if (av->repr.as_ty == TY_FLOAT && bv->repr.as_ty == TY_FLOAT)
+        return bop != LBIN_MOD;
+      if (av->repr.as_ty == TY_BOOL || av->repr.as_ty == TY_SYMBOL)
+        return bop == LBIN_EQ || bop == LBIN_NE;
+      return 0;
+    }
+    default:
+      return 0;
   }
 }
 
-void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
-  Scope *s = fn->scope;
-  buf_printf(b, "fn %s(", mc_method((Compiler *)c, s));
-  int first = 1;
-  if (fn->abi.takes_self) {
-    buf_printf(b, "self: %s", s->class_id >= 0 ? c->classes[s->class_id].name : "Object");
-    first = 0;
+static void lir_mark_use(int vid, int bb_id, int *use_cnt, int *use_bb,
+                         unsigned char *multi_print, int is_multi) {
+  if (vid < 0) return;
+  use_cnt[vid]++;
+  if (use_bb[vid] == -1) use_bb[vid] = bb_id;
+  else if (use_bb[vid] != bb_id) use_bb[vid] = -2;
+  if (is_multi) multi_print[vid] = 1;
+}
+
+void lir_frame_plan_free(LirFramePlan *plan) {
+  if (!plan) return;
+  free(plan->def_inst);
+  free(plan->defined);
+  free(plan->inlined);
+  free(plan->home);
+  free(plan->def_bb);
+  free(plan->def_ii);
+  free(plan->end_ii);
+  memset(plan, 0, sizeof *plan);
+}
+
+/* Compute safe pure C expression inlining AND physical home assignments with
+   exact intra-block materialized last-use intervals.
+   - An intra-block rooted value v defined at def_ii[v] and consumed only by
+     materialized instructions in the same block has interval [def_ii[v], last+1).
+     Using last+1 keeps operands alive and protected through their last consuming
+     instruction (even when that instruction allocates and writes a new result).
+   - Any use in a terminator or an inlined expression pins end_ii[v] to bb->ninsts.
+   - Block parameters and cross-block values always keep dedicated physical homes. */
+void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
+  memset(plan, 0, sizeof *plan);
+  int nv = fn ? fn->nvals : 0;
+  plan->nvals = nv;
+  if (nv <= 0) return;
+
+  plan->def_inst = sp_xcalloc((size_t)nv, sizeof *plan->def_inst);
+  plan->defined  = sp_xcalloc((size_t)nv, 1);
+  plan->inlined  = sp_xcalloc((size_t)nv, 1);
+  plan->home     = sp_xmalloc(sizeof(int) * (size_t)nv);
+  plan->def_bb   = sp_xmalloc(sizeof(int) * (size_t)nv);
+  plan->def_ii   = sp_xmalloc(sizeof(int) * (size_t)nv);
+  plan->end_ii   = sp_xmalloc(sizeof(int) * (size_t)nv);
+
+  int *use_cnt = sp_xcalloc((size_t)nv, sizeof(int));
+  int *use_bb  = sp_xmalloc(sizeof(int) * (size_t)nv);
+  unsigned char *multi = sp_xcalloc((size_t)nv, 1);
+  for (int i = 0; i < nv; i++) {
+    plan->home[i] = i;
+    plan->def_bb[i] = -1;
+    plan->def_ii[i] = -1;
+    plan->end_ii[i] = -1;
+    use_bb[i] = -1;
   }
-  for (int i = 0; i < s->nparams; i++) {
-    const LocalVar *lv = s->pnames[i] ? scope_local(s, s->pnames[i]) : NULL;
-    if (!first) buf_puts(b, ", ");
-    first = 0;
-    buf_printf(b, "%s: ", s->pnames[i] ? s->pnames[i] : "_");
-    if (lv) lir_dump_repr(c, repr_of_slot(c, lv), b);
-    else buf_puts(b, "poly");
-  }
-  buf_puts(b, ") -> ");
-  if (fn->abi.ret_void) buf_puts(b, "void");
-  else lir_dump_repr(c, fn->abi.ret, b);
-  int nroots = 0;
-  for (int i = 0; i < fn->nvals; i++) if (fn->vals[i].needs_root) nroots++;
-  buf_printf(b, "  # vals=%d blocks=%d roots=%d\n", fn->nvals, fn->nblocks, nroots);
 
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
-    buf_printf(b, "  bb%d", bb->id);
-    if (bb->nparams > 0) {
-      buf_puts(b, "(");
-      for (int pi = 0; pi < bb->nparams; pi++) {
-        const LirVal *pv = &fn->vals[bb->params[pi]];
-        if (pi) buf_puts(b, ", ");
-        buf_printf(b, "v%d: ", pv->id);
-        lir_dump_repr(c, pv->repr, b);
-        if (pv->needs_root) buf_puts(b, " [root]");
-      }
-      buf_puts(b, ")");
+    for (int pi = 0; pi < bb->nparams; pi++) {
+      int pv = bb->params[pi];
+      plan->defined[pv] = 1;
+      plan->def_bb[pv] = bi;
+      plan->def_ii[pv] = -1;
     }
-    if (bb->unwind_bb >= 0) buf_printf(b, " unwind->bb%d", bb->unwind_bb);
-    buf_puts(b, ":\n");
     for (int ii = 0; ii < bb->ninsts; ii++) {
       const LirInst *in = &bb->insts[ii];
-      buf_puts(b, "    ");
       if (in->dst >= 0) {
-        const LirVal *dv = &fn->vals[in->dst];
-        buf_printf(b, "v%d: ", dv->id);
-        lir_dump_repr(c, dv->repr, b);
-        if (dv->needs_root) buf_puts(b, " [root]");
-        if (dv->alias_kind == LIR_ALIAS_SELF) buf_puts(b, " [alias=self]");
-        else if (dv->alias_kind == LIR_ALIAS_LOCAL && dv->alias_slot >= 0)
-          buf_printf(b, " [alias=lv#%d]", dv->alias_slot);
-        buf_puts(b, " = ");
+        plan->def_inst[in->dst] = in;
+        plan->defined[in->dst] = 1;
+        plan->def_bb[in->dst] = bi;
+        plan->def_ii[in->dst] = ii;
       }
+      int ma = 0, mb = 0;
       switch (in->op) {
-        case LIR_CONST_INT:     buf_printf(b, "const_int %lld", in->u.i); break;
-        case LIR_CONST_FLOAT:   buf_printf(b, "const_float %.17g", in->u.f); break;
-        case LIR_CONST_BOOL:    buf_printf(b, "const_bool %s", in->u.i ? "true" : "false"); break;
-        case LIR_CONST_NIL:     buf_puts(b, "const_nil"); break;
-        case LIR_CONST_STR:     buf_printf(b, "const_str%s \"%s\"", in->u.str.frozen ? "_frozen" : "", in->u.str.bytes ? in->u.str.bytes : ""); break;
-        case LIR_CONST_SYM:     buf_printf(b, "const_sym :%s", in->u.sym.name ? in->u.sym.name : ""); break;
-        case LIR_LOAD_SELF:     buf_puts(b, "load_self"); break;
-        case LIR_LOAD_SLOT:     buf_puts(b, "load_slot "); lir_dump_slot(c, fn, &in->u.slot, b); break;
-        case LIR_STORE_SLOT:    buf_puts(b, "store_slot "); lir_dump_slot(c, fn, &in->u.slot, b); buf_printf(b, ", v%d", in->a); break;
-        case LIR_BINOP:         buf_printf(b, "binop %s v%d, v%d", lir_binop_name(in->u.binop), in->a, in->b); break;
-        case LIR_UNOP:          buf_printf(b, "unop %s v%d", lir_unop_name(in->u.unop), in->a); break;
-        case LIR_BOX:           buf_printf(b, "box v%d", in->a); break;
-        case LIR_UNBOX:         buf_printf(b, "unbox(%s) v%d", ty_name(in->u.ty), in->a); break;
-        case LIR_INT_TO_FLOAT:  buf_printf(b, "int_to_float v%d", in->a); break;
-        case LIR_OPT_WRAP:      buf_printf(b, "opt_wrap v%d", in->a); break;
-        case LIR_OPT_UNWRAP:    buf_printf(b, "opt_unwrap v%d", in->a); break;
-        case LIR_IS_NIL:        buf_printf(b, "is_nil v%d", in->a); break;
-        case LIR_TRUTHY:        buf_printf(b, "truthy v%d", in->a); break;
-        case LIR_ARRAY_ALLOC:   buf_printf(b, "array_alloc(%s, cap=%d)", ty_name(in->u.alloc.ty), in->u.alloc.cap); break;
-        case LIR_ARRAY_GET:     buf_printf(b, "array_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
-        case LIR_ARRAY_SET:     buf_printf(b, "array_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;
-        case LIR_ARRAY_PUSH:    buf_printf(b, "array_push %s v%d, v%d", in->u.nil_msg ? in->u.nil_msg : "<init>", in->a, in->b); break;
-        case LIR_HASH_ALLOC:    buf_printf(b, "hash_alloc(%s)", ty_name(in->u.ty)); break;
-        case LIR_HASH_GET:      buf_printf(b, "hash_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
-        case LIR_HASH_SET:      buf_printf(b, "hash_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;
+        case LIR_BINOP:
+          if (fn->vals[in->a].repr.kind == RK_OPT || fn->vals[in->b].repr.kind == RK_OPT) { ma = 1; mb = 1; }
+          break;
+        case LIR_OPT_UNWRAP:
+        case LIR_BOX:
+        case LIR_UNBOX:
+          ma = 1;
+          break;
+        case LIR_STORE_SLOT:
+          if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots &&
+              fn->slots[in->u.slot_id].kind == HK_IVAR && fn->slots[in->u.slot_id].is_opt)
+            ma = 1;
+          break;
+        case LIR_ARRAY_GET:
+        case LIR_ARRAY_SET:
+        case LIR_ARRAY_PUSH:
+        case LIR_HASH_GET:
+          if (!fn->vals[in->a].non_null) ma = 1;
+          break;
+        case LIR_HASH_SET:
+          if (!fn->vals[in->a].non_null || !in->u.skip_frozen) ma = 1;
+          break;
         case LIR_CALL_DIRECT:
-          buf_printf(b, "call %s(", mc_method((Compiler *)c, &c->scopes[in->u.call.mi]));
-          if (in->a >= 0) buf_printf(b, "v%d%s", in->a, in->nargs ? ", " : "");
-          for (int k = 0; k < in->nargs; k++) buf_printf(b, "%sv%d", k ? ", " : "", in->args[k]);
-          buf_puts(b, ")");
+          if (in->a >= 0 && !fn->vals[in->a].non_null) ma = 1;
           break;
         case LIR_CALL_OP: {
           const BuiltinOp *row = in->u.bop.row;
-          buf_printf(b, "call_op %s.%s%s(v%d",
-                     ty_name(fn->vals[in->a].repr.as_ty),
-                     row && row->name ? row->name : "?",
-                     in->u.bop.opt ? "_opt" : "", in->a);
-          if (in->b >= 0) buf_printf(b, ", v%d", in->b);
-          buf_puts(b, ")");
+          if (!row || row->prim == BP_ZERO_TEMPLATE || !fn->vals[in->a].non_null) ma = 1;
+          if (row && row->prim == BP_STR_PLUS && in->b >= 0 && !fn->vals[in->b].non_null) mb = 1;
           break;
         }
-        case LIR_OBJ_NEW:
-          buf_printf(b, "obj_new %s(", c->classes[in->u.obj_new.cid].c_name);
-          for (int k = 0; k < in->nargs; k++) buf_printf(b, "%sv%d", k ? ", " : "", in->args[k]);
-          buf_puts(b, ")");
-          break;
-        case LIR_LOOP_POLL:
-          buf_puts(b, "loop_poll");
+        default:
           break;
       }
-      buf_puts(b, "\n");
+      lir_mark_use(in->a, bi, use_cnt, use_bb, multi, ma);
+      lir_mark_use(in->b, bi, use_cnt, use_bb, multi, mb);
+      lir_mark_use(in->c_op, bi, use_cnt, use_bb, multi, 0);
+      for (int k = 0; k < in->nargs; k++)
+        lir_mark_use(in->args[k], bi, use_cnt, use_bb, multi, 0);
     }
-    buf_puts(b, "    ");
-    switch (bb->term.kind) {
-      case LIR_TERM_NONE:     buf_puts(b, "<unterminated>\n"); break;
-      case LIR_TERM_JMP:      buf_puts(b, "jmp "); lir_dump_edge(&bb->term.edge, b); buf_puts(b, "\n"); break;
-      case LIR_TERM_BRANCH:
-        buf_printf(b, "br v%d ? ", bb->term.cond);
-        lir_dump_edge(&bb->term.edge, b);
-        buf_puts(b, " : ");
-        lir_dump_edge(&bb->term.else_edge, b);
-        buf_puts(b, "\n");
-        break;
-      case LIR_TERM_SWITCH:
-        buf_printf(b, "switch v%d [", bb->term.cond);
-        for (int k = 0; k < bb->term.ncases; k++) {
-          buf_printf(b, "%s%lld => ", k ? ", " : "", bb->term.cases[k].key);
-          lir_dump_edge(&bb->term.cases[k].edge, b);
-        }
-        buf_printf(b, "%sdefault => ", bb->term.ncases ? ", " : "");
-        lir_dump_edge(&bb->term.edge, b);
-        buf_puts(b, "]\n");
-        break;
-      case LIR_TERM_RET:         buf_printf(b, "ret v%d\n", bb->term.ret_val); break;
-      case LIR_TERM_RET_VOID:    buf_puts(b, "ret\n"); break;
-      case LIR_TERM_UNREACHABLE: buf_puts(b, "unreachable\n"); break;
+    const LirTerm *t = &bb->term;
+    if (t->kind == LIR_TERM_JMP) {
+      for (int k = 0; k < t->edge.nargs; k++)
+        lir_mark_use(t->edge.args[k], bi, use_cnt, use_bb, multi, 1);
+    }
+    else if (t->kind == LIR_TERM_BRANCH) {
+      lir_mark_use(t->cond, bi, use_cnt, use_bb, multi, 0);
+      for (int k = 0; k < t->edge.nargs; k++)
+        lir_mark_use(t->edge.args[k], bi, use_cnt, use_bb, multi, 1);
+      for (int k = 0; k < t->else_edge.nargs; k++)
+        lir_mark_use(t->else_edge.args[k], bi, use_cnt, use_bb, multi, 1);
+    }
+    else if (t->kind == LIR_TERM_SWITCH) {
+      lir_mark_use(t->cond, bi, use_cnt, use_bb, multi, 0);
+      for (int k = 0; k < t->edge.nargs; k++)
+        lir_mark_use(t->edge.args[k], bi, use_cnt, use_bb, multi, 1);
+      for (int c = 0; c < t->ncases; c++)
+        for (int k = 0; k < t->cases[c].edge.nargs; k++)
+          lir_mark_use(t->cases[c].edge.args[k], bi, use_cnt, use_bb, multi, 1);
+    }
+    else if (t->kind == LIR_TERM_RET) {
+      lir_mark_use(t->ret_val, bi, use_cnt, use_bb, multi, 0);
     }
   }
+
+  unsigned char *depth = sp_xcalloc((size_t)nv, 1);
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      int v = in->dst;
+      if (v < 0 || fn->vals[v].alias_kind != LIR_ALIAS_NONE || fn->vals[v].needs_root) continue;
+      if (lir_inst_is_pure_const(in)) {
+        plan->inlined[v] = 1;
+        depth[v] = 0;
+        continue;
+      }
+      if (use_cnt[v] == 1 && use_bb[v] == bi && !multi[v] && lir_inst_is_pure_inline_op(fn, in)) {
+        unsigned char da = (in->a >= 0 && plan->inlined[in->a]) ? depth[in->a] : 0;
+        unsigned char db = (in->b >= 0 && plan->inlined[in->b]) ? depth[in->b] : 0;
+        unsigned char d = (da > db ? da : db) + 1;
+        if (d <= 3) {
+          plan->inlined[v] = 1;
+          depth[v] = d;
+        }
+      }
+    }
+  }
+
+  /* Compute conservative materialized last-use index per value within its defining block. */
+  int *last_mat = sp_xcalloc((size_t)nv, sizeof(int));
+  int *seen_mat = sp_xcalloc((size_t)nv, sizeof(int));
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      if (in->dst >= 0 && plan->inlined[in->dst]) continue;
+      for (int k = -3; k < in->nargs; k++) {
+        int a = k == -3 ? in->a : k == -2 ? in->b : k == -1 ? in->c_op : in->args[k];
+        if (a < 0) continue;
+        seen_mat[a]++;
+        last_mat[a] = ii + 1;
+      }
+    }
+  }
+
+  /* Assign physical homes for intra-block values (both rooted and non-rooted,
+     keeping rooted and non-rooted pools disjoint), reusing a free home of exact
+     matching C storage type once its previous occupant's last materialized use
+     has completed (`until[p] <= ii`). */
+  int *pool = sp_xmalloc(sizeof(int) * (size_t)nv);
+  int *until = sp_xcalloc((size_t)nv, sizeof(int));
+  int pool_sz = 0;
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    int n_used = 0;
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      int v = bb->insts[ii].dst;
+      if (v < 0 || use_bb[v] != bi ||
+          fn->vals[v].alias_kind != LIR_ALIAS_NONE || plan->inlined[v])
+        continue;
+      int end_pos = (seen_mat[v] == use_cnt[v] && use_cnt[v] > 0) ? last_mat[v] : bb->ninsts;
+      if (end_pos <= ii) end_pos = ii + 1;
+      plan->end_ii[v] = end_pos;
+      const LirVal *vv = &fn->vals[v];
+      int found = -1;
+      for (int p = 0; p < pool_sz; p++) {
+        if (until[p] > ii) continue;
+        const LirVal *pv = &fn->vals[pool[p]];
+        if (pv->needs_root == vv->needs_root &&
+            pv->gc_kind == vv->gc_kind &&
+            pv->repr.as_ty == vv->repr.as_ty &&
+            pv->repr.kind == vv->repr.kind) {
+          found = p;
+          break;
+        }
+      }
+      if (found < 0) {
+        found = pool_sz++;
+        pool[found] = v;
+      }
+      until[found] = end_pos;
+      plan->home[v] = pool[found];
+      n_used++;
+    }
+    if (n_used > 0) memset(until, 0, (size_t)pool_sz * sizeof(int));
+  }
+
+  for (int v = 0; v < nv; v++) {
+    const LirVal *vv = &fn->vals[v];
+    if (!plan->defined[v] || !vv->needs_root || vv->alias_kind != LIR_ALIAS_NONE) continue;
+    plan->n_logical_roots++;
+    if (plan->home[v] == v) plan->n_physical_roots++;
+  }
+
+  free(until);
+  free(pool);
+  free(seen_mat);
+  free(last_mat);
+  free(depth);
+  free(multi);
+  free(use_bb);
+  free(use_cnt);
+}
+
+/* Independent frame-plan invariant checker: re-walks every instruction, inlined
+   use, terminator, and edge in `fn` to prove that physical home reuse never
+   aliases mismatched storage types/root flags, block parameters, cross-block
+   values, or overlapping live intervals (checking both canonical homes and
+   their aliases). */
+static const char *lir_vfp_check_use(const LirFramePlan *plan, const int *home_cnt,
+                                     int vid, int use_bb, int use_pos) {
+  if (vid < 0) return NULL;
+  if (vid >= plan->nvals) return "frame plan use out of range";
+  int h = plan->home[vid];
+  if (home_cnt[h] <= 1) return NULL;
+  if (plan->def_bb[vid] != use_bb) return "shared home used outside defining block";
+  if (use_pos >= plan->end_ii[vid]) return "shared home used past recorded interval end";
+  return NULL;
+}
+
+const char *lir_verify_frame_plan(const LirFunc *fn, const LirFramePlan *plan) {
+  if (!fn || !plan || plan->nvals != fn->nvals) return "frame plan size mismatch";
+  int nv = fn->nvals;
+  if (nv == 0) return NULL;
+
+  int *home_cnt = sp_xcalloc((size_t)nv, sizeof(int));
+  const char *err = NULL;
+  for (int v = 0; v < nv && !err; v++) {
+    int h = plan->home[v];
+    if (h < 0 || h >= nv) { err = "frame home out of range"; break; }
+    if (plan->home[h] != h) { err = "frame home is not canonical"; break; }
+    home_cnt[h]++;
+    if (h != v) {
+      const LirVal *vv = &fn->vals[v], *hv = &fn->vals[h];
+      if (vv->needs_root != hv->needs_root ||
+          vv->gc_kind != hv->gc_kind || vv->repr.as_ty != hv->repr.as_ty ||
+          vv->repr.kind != hv->repr.kind)
+        err = "frame home C storage type mismatch";
+    }
+  }
+  /* Every member of a shared home (including the canonical home itself!) must be
+     an instruction-defined, non-inlined, non-aliased intra-block value with a
+     valid interval [def_ii, end_ii). */
+  for (int v = 0; v < nv && !err; v++) {
+    if (home_cnt[plan->home[v]] <= 1) continue;
+    if (!plan->defined[v] || plan->inlined[v] || fn->vals[v].alias_kind != LIR_ALIAS_NONE ||
+        plan->def_bb[v] < 0 || plan->def_ii[v] < 0 || plan->end_ii[v] <= plan->def_ii[v])
+      err = "shared home includes block param, cross-block, inlined, or invalid-interval value";
+  }
+  /* Re-verify every actual use in fn against the recorded [def_ii, end_ii). */
+  for (int bi = 0; bi < fn->nblocks && !err; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    int bb_end_use = bb->ninsts > 0 ? bb->ninsts - 1 : 0;
+    for (int ii = 0; ii < bb->ninsts && !err; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      int upos = (in->dst >= 0 && plan->inlined[in->dst]) ? bb_end_use : ii;
+      if ((err = lir_vfp_check_use(plan, home_cnt, in->a, bi, upos))) break;
+      if ((err = lir_vfp_check_use(plan, home_cnt, in->b, bi, upos))) break;
+      if ((err = lir_vfp_check_use(plan, home_cnt, in->c_op, bi, upos))) break;
+      for (int k = 0; k < in->nargs && !err; k++)
+        err = lir_vfp_check_use(plan, home_cnt, in->args[k], bi, upos);
+    }
+    if (err) break;
+    const LirTerm *t = &bb->term;
+    if (t->kind == LIR_TERM_JMP) {
+      for (int k = 0; k < t->edge.nargs && !err; k++)
+        err = lir_vfp_check_use(plan, home_cnt, t->edge.args[k], bi, bb_end_use);
+    }
+    else if (t->kind == LIR_TERM_BRANCH) {
+      if (!(err = lir_vfp_check_use(plan, home_cnt, t->cond, bi, bb_end_use))) {
+        for (int k = 0; k < t->edge.nargs && !err; k++)
+          err = lir_vfp_check_use(plan, home_cnt, t->edge.args[k], bi, bb_end_use);
+        for (int k = 0; k < t->else_edge.nargs && !err; k++)
+          err = lir_vfp_check_use(plan, home_cnt, t->else_edge.args[k], bi, bb_end_use);
+      }
+    }
+    else if (t->kind == LIR_TERM_SWITCH) {
+      if (!(err = lir_vfp_check_use(plan, home_cnt, t->cond, bi, bb_end_use))) {
+        for (int k = 0; k < t->edge.nargs && !err; k++)
+          err = lir_vfp_check_use(plan, home_cnt, t->edge.args[k], bi, bb_end_use);
+        for (int c = 0; c < t->ncases && !err; c++)
+          for (int k = 0; k < t->cases[c].edge.nargs && !err; k++)
+            err = lir_vfp_check_use(plan, home_cnt, t->cases[c].edge.args[k], bi, bb_end_use);
+      }
+    }
+    else if (t->kind == LIR_TERM_RET) {
+      err = lir_vfp_check_use(plan, home_cnt, t->ret_val, bi, bb_end_use);
+    }
+  }
+  /* Verify no two distinct values sharing a home in the same block have
+     overlapping intervals [def_ii, end_ii). */
+  int *active_end = sp_xcalloc((size_t)nv, sizeof(int));
+  for (int bi = 0; bi < fn->nblocks && !err; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    for (int ii = 0; ii < bb->ninsts && !err; ii++) {
+      int v = bb->insts[ii].dst;
+      if (v < 0 || home_cnt[plan->home[v]] <= 1) continue;
+      int h = plan->home[v];
+      if (active_end[h] > ii) {
+        err = "frame home reused across overlapping live intervals";
+        break;
+      }
+      active_end[h] = plan->end_ii[v];
+    }
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      int v = bb->insts[ii].dst;
+      if (v >= 0) active_end[plan->home[v]] = 0;
+    }
+  }
+  free(active_end);
+  free(home_cnt);
+  return err;
+}
+
+/* ---- Compiler-Free Verifier & Frame-Planner Self-Tests ---- */
+
+static Repr lir_test_repr(TyKind t, ReprKind k, int handle, int may_nil) {
+  Repr r;
+  memset(&r, 0, sizeof r);
+  r.ty = r.as_ty = t;
+  r.narrowed = TY_UNKNOWN;
+  r.kind = (unsigned char)k;
+  r.handle = (unsigned char)handle;
+  r.may_nil = (unsigned char)may_nil;
+  return r;
+}
+
+int lir_verify_self_test(void) {
+  int fails = 0;
+  Repr ri = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+  Repr rb = lir_test_repr(TY_BOOL, RK_SCALAR, 0, 0);
+  Repr ro = lir_test_repr(TY_INT, RK_OPT, 0, 1);
+  Repr rs = lir_test_repr(TY_STRING, RK_PTR, 1, 0);
+  Repr rsn = lir_test_repr(TY_STRING, RK_PTR, 1, 1);
+  Repr rh = lir_test_repr(TY_STR_INT_HASH, RK_PTR, 0, 0);
+  ScopeAbi int_abi = {0};
+  int_abi.ret = ri;
+  const BuiltinOp str_len_row = {
+    TY_STRING, "length", 0, 0, BF_ANY, TY_INT, BOPE_TEMPLATE,
+    "sp_str_length($r)", 0, 0, BOPF_NO_RAISE,
+    .prim = BP_STR_LEN, .eff_flags = BOP_EFF_NO_GC | BOP_EFF_RECV_CSTR
+  };
+  const BuiltinOp str_plus_row = {
+    TY_STRING, "+", 1, 1, BF_ANY, TY_STRING, BOPE_NONE,
+    NULL, 0, 0, 0,
+    .prim = BP_STR_PLUS, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0
+  };
+
+  /* 1. Integer passed as LIR_ARRAY_GET receiver must be rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vi = lir_new_val(fn, ri);
+    int vd = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_CONST_INT, vi, -1)->u.i = 7;
+    LirInst *ag = lir_emit(fn, bb0, LIR_ARRAY_GET, vd, -1);
+    ag->a = vi; ag->b = vi;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vd;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#1 int array_get)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 2. Load from slot -1 must be rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vd = lir_new_val(fn, ri);
+    LirInst *ld = lir_emit(fn, bb0, LIR_LOAD_SLOT, vd, -1);
+    ld->u.slot_id = -1;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vd;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#2 slot -1)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 3. Self-use (non-dominating intra-block use) must be rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vd = lir_new_val(fn, ri);
+    LirInst *op = lir_emit(fn, bb0, LIR_BINOP, vd, -1);
+    op->u.binop = LBIN_ADD; op->a = vd; op->b = vd;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vd;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#3 self-use)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 4. Edge arity mismatch must be rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int bb1 = lir_new_block(fn);
+    int pv = lir_block_add_param(fn, bb1, ri);
+    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[bb0].term.edge, bb1, NULL, 0);
+    fn->blocks[bb1].term.kind = LIR_TERM_RET;
+    fn->blocks[bb1].term.ret_val = pv;
+    if (!lir_verify_structure(fn) || !lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#4 edge arity)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+
+  /* 5. Valid minimal graph must pass structure + full verifier. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vi = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_CONST_INT, vi, -1)->u.i = 42;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vi;
+    const char *e1 = lir_verify_structure(fn), *e2 = lir_verify(fn);
+    if (e1 || e2) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#5 valid graph: %s)\n", e1 ? e1 : e2);
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+
+  /* 6. TY_STRING value with handle == 0 must be rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    Repr bad_str = lir_test_repr(TY_STRING, RK_PTR, 0, 0);
+    int vs = lir_new_val(fn, bad_str);
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vs, -1);
+    cs->u.str.bytes = "hi"; cs->u.str.len = 2;
+    int vi = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_CONST_INT, vi, -1)->u.i = 0;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vi;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#6 handle=0 string)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 7. Ordered String comparison (`<`) has no emitter and must be rejected. */
+  {
+    ScopeAbi bool_abi = {0}; bool_abi.ret = rb;
+    LirFunc *fn = lir_func_new(NULL, bool_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vx = lir_new_val(fn, rs), vy = lir_new_val(fn, rb);
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
+    cs->u.str.bytes = "a"; cs->u.str.len = 1;
+    LirInst *op = lir_emit(fn, bb0, LIR_BINOP, vy, -1);
+    op->u.binop = LBIN_LT; op->a = vx; op->b = vx;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vy;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#7 string <)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 8 & 9. String#length extra operand, RK_OPT dst, and non_null const_nil. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vx = lir_new_val(fn, rs), vy = lir_new_val(fn, ri);
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vx, -1);
+    cs->u.str.bytes = "a"; cs->u.str.len = 1;
+    LirInst *op = lir_emit(fn, bb0, LIR_CALL_OP, vy, -1);
+    op->u.bop.row = &str_len_row; op->a = vx; op->b = vx;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vy;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#8a str.len extra op)\n"); fails++; }
+    op->b = -1;
+    fn->abi.ret = ro; fn->vals[vy].repr = ro; fn->vals[vy].gc_kind = (unsigned char)lir_gc_kind_for(ro);
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#8b str.len opt dst)\n"); fails++; }
+    fn->abi.ret = ri; fn->vals[vy].repr = ri;
+    fn->blocks[bb0].insts[0].op = LIR_CONST_NIL;
+    fn->vals[vx].non_null = 1;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#9 non_null const_nil)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 10. Jump to entry block bb0 must be rejected. */
+  {
+    ScopeAbi void_abi = {0}; void_abi.ret_void = 1;
+    LirFunc *fn = lir_func_new(NULL, void_abi, 0);
+    int bb0 = lir_new_block(fn);
+    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[bb0].term.edge, bb0, NULL, 0);
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#10 jmp bb0)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 11. Review v4 §2.1: LIR_UNOP on RK_OPT, extra operand, or unknown unop rejected. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int vx = lir_new_val(fn, ri), vo = lir_new_val(fn, ro), vz = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_CONST_INT, vx, -1)->u.i = 0;
+    lir_emit(fn, bb0, LIR_OPT_WRAP, vo, -1)->a = vx;
+    LirInst *op = lir_emit(fn, bb0, LIR_UNOP, vz, -1);
+    op->u.unop = LUN_BNOT; op->a = vx;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = vz;
+    if (lir_verify(fn) != NULL) { fprintf(stderr, "lir-verify-self-test: FAIL (#11a valid ~scalar)\n"); fails++; }
+    op->a = vo;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#11b ~optional)\n"); fails++; }
+    op->a = vx; op->b = vx;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#11c unop extra op)\n"); fails++; }
+    op->b = -1; op->u.unop = (LirUnOp)99;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#11d unknown unop)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 12 & 13. Review v4 §2.1: nil -> non_null param and String param with gc_kind=NONE. */
+  {
+    LirFunc *fn = lir_func_new(NULL, int_abi, 0);
+    int bb0 = lir_new_block(fn);
+    int bb1 = lir_new_block(fn);
+    int vx = lir_new_val(fn, rsn);
+    int vy = lir_block_add_param(fn, bb1, rsn);
+    int vz = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_CONST_NIL, vx, -1);
+    fn->blocks[bb0].term.kind = LIR_TERM_JMP;
+    lir_edge_set(&fn->blocks[bb0].term.edge, bb1, &vx, 1);
+    LirInst *op = lir_emit(fn, bb1, LIR_CALL_OP, vz, -1);
+    op->u.bop.row = &str_len_row; op->a = vy;
+    fn->blocks[bb1].term.kind = LIR_TERM_RET;
+    fn->blocks[bb1].term.ret_val = vz;
+    if (lir_verify(fn) != NULL) { fprintf(stderr, "lir-verify-self-test: FAIL (#12a valid nil->nullable)\n"); fails++; }
+    fn->vals[vy].non_null = 1;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#12b nil->non_null param)\n"); fails++; }
+    fn->vals[vy].non_null = 0;
+    fn->vals[vy].gc_kind = LIR_GC_NONE;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#13 string gc_kind=NONE)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 14. Review v4 §2.1: LIR_HASH_SET skip_frozen requires fresh LIR_HASH_ALLOC receiver. */
+  {
+    ScopeAbi void_abi = {0}; void_abi.ret_void = 1;
+    LirFunc *fn = lir_func_new(NULL, void_abi, 1);
+    LirSlotDesc sl = { .kind = HK_LOCAL, .cid = -1, .idx = 0, .ivar_nilbit_idx = -1,
+                       .ty = TY_STR_INT_HASH, .repr = rh, .c_name = "lv_h" };
+    int sid = lir_add_slot(fn, &sl);
+    int bb0 = lir_new_block(fn);
+    int vh = lir_new_val(fn, rh), vk = lir_new_val(fn, rs), vv = lir_new_val(fn, ri);
+    lir_emit(fn, bb0, LIR_LOAD_SLOT, vh, -1)->u.slot_id = sid;
+    LirInst *cs = lir_emit(fn, bb0, LIR_CONST_STR, vk, -1);
+    cs->u.str.bytes = "k"; cs->u.str.len = 1; cs->u.str.frozen = 1;
+    lir_emit(fn, bb0, LIR_CONST_INT, vv, -1)->u.i = 1;
+    LirInst *hs = lir_emit(fn, bb0, LIR_HASH_SET, -1, -1);
+    hs->a = vh; hs->b = vk; hs->c_op = vv; hs->u.skip_frozen = 1;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET_VOID;
+    if (!lir_verify(fn)) { fprintf(stderr, "lir-verify-self-test: FAIL (#14 hash skip_frozen on slot)\n"); fails++; }
+    lir_func_free(fn);
+  }
+
+  /* 15. Review v4 §2.3: Straight-line frame home reuse + overlapping live args + pinned inline use. */
+  {
+    ScopeAbi str_abi = {0}; str_abi.ret = rs;
+    LirFunc *fn = lir_func_new(NULL, str_abi, 1);
+    LirSlotDesc sl = { .kind = HK_LOCAL, .cid = -1, .idx = 0, .ivar_nilbit_idx = -1,
+                       .ty = TY_STRING, .repr = rs, .c_name = "lv_s" };
+    int sid = lir_add_slot(fn, &sl);
+    int bb0 = lir_new_block(fn);
+    int bang = lir_new_val(fn, rs);
+    LirInst *cb = lir_emit(fn, bb0, LIR_CONST_STR, bang, -1);
+    cb->u.str.bytes = "!"; cb->u.str.len = 1; cb->u.str.frozen = 1;
+    for (int k = 0; k < 20; k++) {
+      int cur = lir_new_val(fn, rs);
+      lir_emit(fn, bb0, LIR_LOAD_SLOT, cur, -1)->u.slot_id = sid;
+      int nxt = lir_new_val(fn, rs);
+      LirInst *add = lir_emit(fn, bb0, LIR_CALL_OP, nxt, -1);
+      add->u.bop.row = &str_plus_row; add->a = cur; add->b = bang;
+      LirInst *st = lir_emit(fn, bb0, LIR_STORE_SLOT, -1, -1);
+      st->u.slot_id = sid; st->a = nxt;
+    }
+    int fin = lir_new_val(fn, rs);
+    lir_emit(fn, bb0, LIR_LOAD_SLOT, fin, -1)->u.slot_id = sid;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = fin;
+    lir_compute_gc_roots(fn);
+    LirFramePlan plan;
+    lir_plan_frame(fn, &plan);
+    const char *fe = lir_verify_frame_plan(fn, &plan);
+    if (fe || plan.n_physical_roots > 2) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#15a straight-line reuse: err=%s phys=%d)\n",
+              fe ? fe : "-", plan.n_physical_roots);
+      fails++;
+    }
+    lir_frame_plan_free(&plan);
+    lir_func_free(fn);
+
+    /* 15b. Two live strings simultaneously passed to str.+ must NOT share a home. */
+    fn = lir_func_new(NULL, str_abi, 0);
+    bb0 = lir_new_block(fn);
+    int s1 = lir_new_val(fn, rs), s2 = lir_new_val(fn, rs), s3 = lir_new_val(fn, rs);
+    LirInst *c1 = lir_emit(fn, bb0, LIR_CONST_STR, s1, -1);
+    c1->u.str.bytes = "a"; c1->u.str.len = 1;
+    LirInst *c2 = lir_emit(fn, bb0, LIR_CONST_STR, s2, -1);
+    c2->u.str.bytes = "b"; c2->u.str.len = 1;
+    LirInst *cat = lir_emit(fn, bb0, LIR_CALL_OP, s3, -1);
+    cat->u.bop.row = &str_plus_row; cat->a = s1; cat->b = s2;
+    fn->blocks[bb0].term.kind = LIR_TERM_RET;
+    fn->blocks[bb0].term.ret_val = s3;
+    lir_compute_gc_roots(fn);
+    lir_plan_frame(fn, &plan);
+    fe = lir_verify_frame_plan(fn, &plan);
+    if (fe || plan.home[s1] == plan.home[s2]) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#15b overlapping args shared home)\n");
+      fails++;
+    }
+    /* 15c. Tampering the frame plan to alias overlapping s2 onto s1 must be rejected. */
+    plan.home[s2] = plan.home[s1];
+    if (!lir_verify_frame_plan(fn, &plan)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#15c verifier accepted overlapping alias)\n");
+      fails++;
+    }
+    lir_frame_plan_free(&plan);
+    lir_func_free(fn);
+  }
+
+  return fails;
 }

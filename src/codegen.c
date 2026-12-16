@@ -30420,7 +30420,7 @@ char *codegen_program(const NodeTable *nt) {
   /* --dump-order: the record, printed the same way */
   char *order_text = g_dump_order ? order_dump(c) : NULL;
   if (g_check_traits) exit(ty_traits_check(c) ? 1 : 0);
-  if (g_check_lir_verify) exit(lir_verify_self_test(c) ? 1 : 0);
+  if (g_check_lir_verify) exit((lir_verify_self_test() + bop_check_contracts()) ? 1 : 0);
   g_scopes_settled = 1;   /* scope_is_shadowed may answer from its table now */
   comp_freeze_top_level_names(c);
   g_spliced_known = 0;

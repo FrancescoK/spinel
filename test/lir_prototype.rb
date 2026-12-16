@@ -755,7 +755,7 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   puts "v4_wide_declined=#{v4trace.include?("entry=sp_V4Wide_shift backend=legacy reason=int-wide")}"
   puts "v4_arr_lir=#{v4trace.include?("entry=sp_V4Arr_f_first backend=lir") && v4trace.include?("entry=sp_V4Arr_f_app backend=lir")}"
   puts "v4_sym_lir=#{v4trace.include?("entry=sp_v4_sym_nil backend=lir") && v4trace.include?("entry=sp_v4_sym_unbox backend=lir")}"
-  puts "v4_hash_at_declined=#{v4trace.include?("entry=sp_v4_hash_at backend=legacy reason=was-at")}"
+  puts "v4_hash_at_declined=#{v4trace.include?("entry=sp_v4_hash_at backend=legacy reason=builtin-row")}"
   v4out = IO.popen([v4bin], &:read)
   v4gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v4bin], &:read)
   puts "v4_gc2_match=#{v4out == v4gc2}"
