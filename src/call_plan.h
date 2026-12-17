@@ -3703,6 +3703,10 @@ typedef struct {
   unsigned char has_dyn_cls;
 } CplanAttrAccess;
 
+/* For one receiver class, does the generated writer win over an explicit
+   setter? On success *defc is its owner, or -1 for the receiver class. */
+int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc);
+
 int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
                       int is_write, int allow_private, CplanAttrAccess *out);
 
@@ -3719,8 +3723,6 @@ int cplan_nil_builtin_altered(Compiler *c, int id, const char *name);
 /* Layer 1 Math module float-returning call plan (`Math.sqrt`, `Math.sin`, etc.). */
 typedef struct {
   BopMathOp op;
-  unsigned char argc;
-  unsigned char may_raise;
 } CplanMathCall;
 
 int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out);

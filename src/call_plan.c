@@ -30073,6 +30073,19 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
   return 1;
 }
 
+int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
+  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
+  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
+  *defc = awins ? wml.def_class : -1;
+  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
+    for (int k = arc; k >= 0; k = c->classes[k].parent) {
+      if (k == ml.def_class) { awins = 0; break; }
+      if (k == *defc) { awins = 1; break; }
+    }
+  }
+  return awins;
+}
+
 int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
                       int is_write, int allow_private, CplanAttrAccess *out) {
   if (!out) return 0;
@@ -30093,16 +30106,8 @@ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
   if (is_write) {
     char *b = setter_base_of(name, base_buf, sizeof base_buf);
     if (!b) return 0;
-    MethodLookup wml = { .def_class = -1 }, ml = { .def_class = -1 };
-    int awins = call_attr_target(c, id, cid, b, CT_ATTR | CT_WRITER, &wml);
-    int defc = awins ? wml.def_class : -1;
-    if (awins && cplan_method_target(c, id, cid, name, 0, &ml) >= 0) {
-      for (int k = cid; k >= 0; k = c->classes[k].parent) {
-        if (k == ml.def_class) { awins = 0; break; }
-        if (k == defc) { awins = 1; break; }
-      }
-    }
-    if (!awins) {
+    int defc;
+    if (!cplan_attr_writer_field(c, id, cid, b, name, &defc)) {
       if (b != base_buf) free(b);
       return 0;
     }
@@ -30289,39 +30294,10 @@ int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out) {
   if (!name) return 0;
   int mci = comp_core_class(c, CORE_MATH);
   if (mci >= 0 && cplan_undefined(c, mci, 1, name)) return 0;
-  static const struct { const char *name; unsigned char argc; BopMathOp op; unsigned char may_raise; } tbl[] = {
-    { "sqrt",   1, BMATH_SQRT,     1 },
-    { "sin",    1, BMATH_SIN,      0 },
-    { "cos",    1, BMATH_COS,      0 },
-    { "tan",    1, BMATH_TAN,      0 },
-    { "asin",   1, BMATH_ASIN,     1 },
-    { "acos",   1, BMATH_ACOS,     1 },
-    { "atan",   1, BMATH_ATAN,     0 },
-    { "sinh",   1, BMATH_SINH,     0 },
-    { "cosh",   1, BMATH_COSH,     0 },
-    { "tanh",   1, BMATH_TANH,     0 },
-    { "asinh",  1, BMATH_ASINH,    0 },
-    { "acosh",  1, BMATH_ACOSH,    1 },
-    { "atanh",  1, BMATH_ATANH,    1 },
-    { "exp",    1, BMATH_EXP,      0 },
-    { "cbrt",   1, BMATH_CBRT,     0 },
-    { "expm1",  1, BMATH_EXPM1,    0 },
-    { "log1p",  1, BMATH_LOG1P,    1 },
-    { "erf",    1, BMATH_ERF,      0 },
-    { "erfc",   1, BMATH_ERFC,     0 },
-    { "gamma",  1, BMATH_GAMMA,    1 },
-    { "log",    1, BMATH_LOG,      1 },
-    { "log2",   1, BMATH_LOG2,     1 },
-    { "log10",  1, BMATH_LOG10,    1 },
-    { "atan2",  2, BMATH_ATAN2,    0 },
-    { "hypot",  2, BMATH_HYPOT,    0 },
-    { "log",    2, BMATH_LOG_BASE, 1 },
-  };
-  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-    if ((int)tbl[i].argc == argc && sp_streq(name, tbl[i].name)) {
-      out->op = tbl[i].op;
-      out->argc = tbl[i].argc;
-      out->may_raise = tbl[i].may_raise;
+  for (int i = BMATH_NONE + 1; i < BMATH_COUNT; i++) {
+    const BopMathDesc *row = bop_math_desc((BopMathOp)i);
+    if (row->argc == argc && sp_streq(name, row->name)) {
+      out->op = (BopMathOp)i;
       return 1;
     }
   }

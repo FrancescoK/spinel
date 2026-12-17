@@ -738,6 +738,14 @@ static int lir_prim_to_binop(BopPrim p, LirBinOp *out) {
   }
 }
 
+/* Only after all operands have run and the receiver and integer shapes are proven. */
+static int lower_index_int(LirBuild *b, int vid, int node) {
+  if (b->fn->vals[vid].repr.kind == RK_SCALAR) return vid;
+  int d = lir_new_val_ty(b, TY_INT);
+  lir_emit(b->fn, b->cur_bb, LIR_INDEX_INT, d, node)->a = vid;
+  return d;
+}
+
 static int lower_opt_unwrap_recv(LirBuild *b, int vid, const char *op_nm, int node) {
   if (b->failed || vid < 0) return -1;
   Repr sr = b->fn->vals[vid].repr;
@@ -2240,7 +2248,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       a0 = lower_coerce(b, a0, flt_r, av[0]);
       if (b->failed) return -1;
       int a1 = -1;
-      if (mc.argc == 2) {
+      if (ac == 2) {
         a1 = lower_val_hint(b, av[1], flt_r);
         if (b->failed || lir_terminated(b)) return -1;
         Repr a1r = b->fn->vals[a1].repr;
@@ -2254,7 +2262,6 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       in->a = a0;
       in->b = a1;
       in->u.math.op = mc.op;
-      in->u.math.may_raise = mc.may_raise;
       return d;
     }
   }
@@ -2520,7 +2527,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       if (ir.as_ty != TY_INT ||
           !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && b->fn->vals[rv].non_null)))
         return lir_fail(b, "str-getbyte-idx");
-      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
+      idx = lower_index_int(b, idx, av[0]);
       if (b->failed) return -1;
       return emit_lir_call_op(b, id, row, written_nm, rv, idx, lir_opt_repr(b->c, TY_INT), 0);
     }
@@ -2543,10 +2550,10 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         if (lr.as_ty != TY_INT || !(lr.kind == RK_SCALAR || (lr.kind == RK_OPT && rv_nn)))
           return lir_fail(b, "str-slice-len");
       }
-      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
+      idx = lower_index_int(b, idx, av[0]);
       if (b->failed) return -1;
       if (ac == 2) {
-        len = lower_coerce(b, len, repr_storage(b->c, TY_INT), av[1]);
+        len = lower_index_int(b, len, av[1]);
         if (b->failed) return -1;
       }
       Repr ret_r = lir_val_repr(repr_storage(b->c, TY_STRING));

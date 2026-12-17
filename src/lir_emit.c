@@ -257,38 +257,6 @@ static const char *lir_arr_cname(TyKind at) {
   return array_kind(at);
 }
 
-static const char *lir_math_c_fn(BopMathOp op) {
-  switch (op) {
-    case BMATH_SQRT:     return "sp_math_sqrt";
-    case BMATH_SIN:      return "sin";
-    case BMATH_COS:      return "cos";
-    case BMATH_TAN:      return "tan";
-    case BMATH_ASIN:     return "sp_math_asin";
-    case BMATH_ACOS:     return "sp_math_acos";
-    case BMATH_ATAN:     return "atan";
-    case BMATH_SINH:     return "sinh";
-    case BMATH_COSH:     return "cosh";
-    case BMATH_TANH:     return "tanh";
-    case BMATH_ASINH:    return "asinh";
-    case BMATH_ACOSH:    return "sp_math_acosh";
-    case BMATH_ATANH:    return "sp_math_atanh";
-    case BMATH_EXP:      return "exp";
-    case BMATH_CBRT:     return "sp_math_cbrt";
-    case BMATH_EXPM1:    return "expm1";
-    case BMATH_LOG1P:    return "sp_math_log1p";
-    case BMATH_ERF:      return "erf";
-    case BMATH_ERFC:     return "erfc";
-    case BMATH_GAMMA:    return "sp_math_gamma";
-    case BMATH_LOG:      return "sp_math_log";
-    case BMATH_LOG2:     return "sp_math_log2";
-    case BMATH_LOG10:    return "sp_math_log10";
-    case BMATH_ATAN2:    return "atan2";
-    case BMATH_HYPOT:    return "hypot";
-    case BMATH_LOG_BASE: return "sp_math_log_base";
-    default:             return "sp_math_sqrt";
-  }
-}
-
 static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
                              const char *rd, const char *ra, const char *rb, const char *rc, Buf *b) {
   const LirFunc *fn = ec->fn;
@@ -517,6 +485,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       else emit_unbox_repr(c, dv->repr, ra, b);
       buf_puts(b, ";\n");
       break;
+    case LIR_INDEX_INT:
+      buf_printf(b, "%s = sp_oint_arg(%s);\n", rd, ra);
+      break;
     case LIR_OPT_UNWRAP:
       if (in->u.nil_msg)
         buf_printf(b, "if (SP_UNLIKELY(%s.nil)) sp_nil_recv(\"%s\");\n  %s = %s.v;\n", ra, in->u.nil_msg, rd, ra);
@@ -667,9 +638,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       break;
     case LIR_CALL_MATH:
       if (in->b >= 0)
-        buf_printf(b, "%s = %s(%s, %s);\n", rd, lir_math_c_fn(in->u.math.op), ra, rb);
+        buf_printf(b, "%s = %s(%s, %s);\n", rd, bop_math_desc(in->u.math.op)->fn, ra, rb);
       else
-        buf_printf(b, "%s = %s(%s);\n", rd, lir_math_c_fn(in->u.math.op), ra);
+        buf_printf(b, "%s = %s(%s);\n", rd, bop_math_desc(in->u.math.op)->fn, ra);
       break;
     case LIR_CALL_DIRECT: {
       const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
@@ -1128,6 +1099,7 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_UNBOX:         buf_printf(b, "unbox(%s) v%d", ty_name(in->u.ty), in->a); break;
         case LIR_INT_TO_FLOAT:  buf_printf(b, "int_to_float v%d", in->a); break;
         case LIR_OPT_WRAP:      buf_printf(b, "opt_wrap v%d", in->a); break;
+        case LIR_INDEX_INT:     buf_printf(b, "index_int v%d", in->a); break;
         case LIR_OPT_UNWRAP:    buf_printf(b, "opt_unwrap v%d", in->a); break;
         case LIR_IS_NIL:        buf_printf(b, "is_nil v%d", in->a); break;
         case LIR_TRUTHY:        buf_printf(b, "truthy v%d", in->a); break;
@@ -1167,8 +1139,8 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           break;
         }
         case LIR_CALL_MATH:
-          if (in->b >= 0) buf_printf(b, "call_math %s(v%d, v%d)", lir_math_c_fn(in->u.math.op), in->a, in->b);
-          else buf_printf(b, "call_math %s(v%d)", lir_math_c_fn(in->u.math.op), in->a);
+          if (in->b >= 0) buf_printf(b, "call_math %s(v%d, v%d)", bop_math_desc(in->u.math.op)->fn, in->a, in->b);
+          else buf_printf(b, "call_math %s(v%d)", bop_math_desc(in->u.math.op)->fn, in->a);
           break;
         case LIR_OBJ_NEW: {
           const char *cn = (in->u.ctor_id >= 0 && in->u.ctor_id < fn->nctors &&

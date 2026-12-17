@@ -325,6 +325,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
           fn->vals[in->a].repr.as_ty == TY_INT)
         ef.may_raise = 1;
       return ef;
+    case LIR_INDEX_INT:
     case LIR_OPT_UNWRAP:
       ef.may_raise = 1;
       return ef;
@@ -404,10 +405,12 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       if (row->eff_flags & BOP_EFF_PROTECT_ARG0) ef.protect_mask |= LIR_PROT_B;
       return ef;
     }
-    case LIR_CALL_MATH:
+    case LIR_CALL_MATH: {
+      const BopMathDesc *row = bop_math_desc(in->u.math.op);
       ef.may_gc = 0;
-      ef.may_raise = in->u.math.may_raise ? 1 : 0;
+      ef.may_raise = !row || row->may_raise;
       return ef;
+    }
     case LIR_CALL_DIRECT:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -1013,12 +1016,15 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
         return "bad opt_wrap";
       return NULL;
+    case LIR_INDEX_INT:
     case LIR_OPT_UNWRAP:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
           av->repr.kind != RK_OPT || dv->repr.kind != RK_SCALAR ||
           av->repr.as_ty != dv->repr.as_ty ||
           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
         return "bad opt_unwrap";
+      if (in->op == LIR_INDEX_INT && av->repr.as_ty != TY_INT)
+        return "index conversion requires optional Integer";
       return NULL;
     case LIR_IS_NIL:
     case LIR_TRUTHY:
@@ -1301,10 +1307,9 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT ||
           av->repr.kind != RK_SCALAR || av->repr.as_ty != TY_FLOAT)
         return "call_math requires float operands and dst";
-      int arity = 0;
-      if (in->u.math.op >= BMATH_SQRT && in->u.math.op <= BMATH_LOG10) arity = 1;
-      else if (in->u.math.op >= BMATH_ATAN2 && in->u.math.op <= BMATH_LOG_BASE) arity = 2;
-      if (arity == 0) return "unknown call_math op";
+      const BopMathDesc *row = bop_math_desc(in->u.math.op);
+      if (!row) return "unknown call_math op";
+      int arity = row->argc;
       if (arity == 1 && in->b != -1) return "call_math unexpected second operand";
       if (arity == 2 && (!bv || bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_FLOAT))
         return "call_math missing/non-float second operand";
@@ -1433,6 +1438,16 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
 const char *lir_verify(const LirFunc *fn) {
   if (!fn || fn->nblocks <= 0) return "empty function";
   if (fn->blocks[0].nparams != 0) return "entry block has parameters";
+  for (int i = 0; i < fn->nfields; i++) {
+    const LirFieldDesc *fd = &fn->fields[i];
+    if (fd->ivar_idx < 0 || !ty_is_object(fd->obj_ty) ||
+        fd->recv_cid < 0 || ty_object_class(fd->obj_ty) != fd->recv_cid)
+      return "invalid field identity";
+    if (fd->is_opt != (fd->repr.kind == RK_OPT) ||
+        (fd->is_opt ? fd->ivar_nilbit_idx < 0 : fd->ivar_nilbit_idx != -1) ||
+        (fd->is_opt && fd->repr.as_ty != TY_INT && fd->repr.as_ty != TY_FLOAT))
+      return "inconsistent field nil bit and representation";
+  }
   int nb = fn->nblocks;
   int *def_bb  = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
   int *def_pos = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
@@ -2050,6 +2065,7 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_BINOP:
           if (fn->vals[in->a].repr.kind == RK_OPT || fn->vals[in->b].repr.kind == RK_OPT) { ma = 1; mb = 1; }
           break;
+        case LIR_INDEX_INT:
         case LIR_OPT_UNWRAP:
         case LIR_BOX:
         case LIR_UNBOX:
@@ -2933,7 +2949,7 @@ int lir_verify_self_test(void) {
     LirInst *fs = lir_emit(fn, b0, LIR_OBJ_FIELD_SET, -1, 0); fs->a = vs; fs->b = vx; fs->u.field.field_id = fid;
     LirInst *pe = lir_emit(fn, b0, LIR_PTR_EQ, veq, 0); pe->a = vs; pe->b = vs; pe->u.i = 0;
     lir_emit(fn, b0, LIR_INT_TO_FLOAT, vf, 0)->a = vx;
-    LirInst *mc = lir_emit(fn, b0, LIR_CALL_MATH, vr, 0); mc->a = vf; mc->u.math.op = BMATH_SQRT; mc->u.math.may_raise = 1;
+    LirInst *mc = lir_emit(fn, b0, LIR_CALL_MATH, vr, 0); mc->a = vf; mc->u.math.op = BMATH_SQRT;
     fn->blocks[b0].term.kind = LIR_TERM_RET;
     fn->blocks[b0].term.ret_val = vr;
     if (lir_verify(fn) != NULL) {

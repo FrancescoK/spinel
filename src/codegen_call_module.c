@@ -1953,23 +1953,13 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   if (rcore == CORE_MATH) {
     enum { MOP_SQRT = MOD_OP_BASE, MOP_FREXP, MOP_LOG2, MOP_LDEXP };
     static const ModArm k_math_arms[] = {
-      /* Domain-restricted functions route through sp_math_* wrappers that
-         raise Math::DomainError on out-of-domain input (CRuby parity); the
-         rest call libc directly (all reals are in domain). */
-      {"sin", MOD_MATH1, 1, 1, "sin", 0}, {"cos", MOD_MATH1, 1, 1, "cos", 0},
-      {"tan", MOD_MATH1, 1, 1, "tan", 0}, {"asin", MOD_MATH1, 1, 1, "sp_math_asin", 0},
-      {"acos", MOD_MATH1, 1, 1, "sp_math_acos", 0}, {"atan", MOD_MATH1, 1, 1, "atan", 0},
-      {"sinh", MOD_MATH1, 1, 1, "sinh", 0}, {"cosh", MOD_MATH1, 1, 1, "cosh", 0},
-      {"tanh", MOD_MATH1, 1, 1, "tanh", 0}, {"asinh", MOD_MATH1, 1, 1, "asinh", 0},
-      {"acosh", MOD_MATH1, 1, 1, "sp_math_acosh", 0}, {"atanh", MOD_MATH1, 1, 1, "sp_math_atanh", 0},
-      {"exp", MOD_MATH1, 1, 1, "exp", 0}, {"cbrt", MOD_MATH1, 1, 1, "sp_math_cbrt", 0},
-      {"expm1", MOD_MATH1, 1, 1, "expm1", 0}, {"log1p", MOD_MATH1, 1, 1, "sp_math_log1p", 0},
-      {"erf", MOD_MATH1, 1, 1, "erf", 0}, {"erfc", MOD_MATH1, 1, 1, "erfc", 0},
-      {"gamma", MOD_MATH1, 1, 1, "sp_math_gamma", 0}, {"lgamma", MOD_MATH1, 1, 1, "sp_math_lgamma", 0},
-      {"log", MOD_MATH1, 1, 1, "sp_math_log", 0}, {"log2", MOD_MATH1, 1, 1, "sp_math_log2", 0},
-      {"log10", MOD_MATH1, 1, 1, "sp_math_log10", 0}, {"atan2", MOD_MATH2, 2, 2, "atan2", 0},
-      {"hypot", MOD_MATH2, 2, 2, "hypot", 0}, {"sqrt", MOP_SQRT, 1, 1, "sp_math_sqrt", 0},
-      {"frexp", MOP_FREXP, 1, 1, NULL, 0}, {"log", MOP_LOG2, 2, 2, NULL, 0},
+#define BOP_MATH(id, name, argc, fn, raises) \
+      {name, BMATH_##id == BMATH_SQRT ? MOP_SQRT : BMATH_##id == BMATH_LOG_BASE ? MOP_LOG2 : \
+             argc == 1 ? MOD_MATH1 : MOD_MATH2, argc, argc, fn, 0},
+#include "builtin_math.inc"
+#undef BOP_MATH
+      {"lgamma", MOD_MATH1, 1, 1, "sp_math_lgamma", 0},
+      {"frexp", MOP_FREXP, 1, 1, NULL, 0},
       {"ldexp", MOP_LDEXP, 2, 2, NULL, 0},
     };
     const ModArm *arm = MOD_ARM_FIND(k_math_arms, name, argc);
@@ -2011,7 +2001,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
         emit_indent(g_pre, g_indent);
         buf_printf(g_pre, "double _t%d = %s;\n", t1, a1.p ? a1.p : "0"); free(a1.p);
         /* computed as CRuby computes it (sp_math_log_base) */
-        buf_printf(b, "sp_math_log_base(_t%d, _t%d)", t0, t1);
+        buf_printf(b, "%s(_t%d, _t%d)", arm->fn, t0, t1);
         return 1;
       }
       case MOP_LDEXP:

@@ -149,6 +149,7 @@ typedef enum {
   LIR_INT_TO_FLOAT,
   LIR_OPT_WRAP,     /* sp_int -> sp_oint / sp_float -> sp_ofloat */
   LIR_OPT_UNWRAP,   /* sp_oint -> sp_int / sp_ofloat -> sp_float (raises on nil) */
+  LIR_INDEX_INT,    /* Optional Integer in an index or length position. Raises TypeError on nil. */
   LIR_IS_NIL,       /* unified nil test over Repr (RK_OPT, RK_PTR, RK_BOXED, TY_NIL, RK_SCALAR) */
   LIR_TRUTHY,       /* any LirVal -> sp_bool */
   LIR_TO_S,         /* scalar/boxed/nil -> fresh TY_STRING handle (interpolation / display) */
@@ -165,7 +166,7 @@ typedef enum {
   /* calls & safepoints */
   LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
-  LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op, u.math.may_raise) */
+  LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
   LIR_OBJ_CLS_ID,   /* dst: TY_INT = ((sp_<Cls>*)a)->cls_id (nil-checked with u.nil_msg if !a.non_null) */
   LIR_OBJ_CAST,     /* dst: TY_OBJ(target) = (sp_<Target>*)a (pure pointer cast, preserves non_null) */
@@ -225,7 +226,7 @@ typedef struct {
     } bop;                                                            /* CALL_OP */
     int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
     struct { int field_id; const char *nil_msg; } field; /* OBJ_FIELD_GET, OBJ_FIELD_SET */
-    struct { BopMathOp op; unsigned char may_raise; } math; /* CALL_MATH */
+    struct { BopMathOp op; } math; /* CALL_MATH */
     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
     int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
   } u;

@@ -296,15 +296,27 @@ typedef enum {
 /* Layer 1 Math module primitive IDs for plain float-returning Math.* calls. */
 typedef enum {
   BMATH_NONE = 0,
-  BMATH_SQRT, BMATH_SIN, BMATH_COS, BMATH_TAN,
-  BMATH_ASIN, BMATH_ACOS, BMATH_ATAN,
-  BMATH_SINH, BMATH_COSH, BMATH_TANH,
-  BMATH_ASINH, BMATH_ACOSH, BMATH_ATANH,
-  BMATH_EXP, BMATH_CBRT, BMATH_EXPM1, BMATH_LOG1P,
-  BMATH_ERF, BMATH_ERFC, BMATH_GAMMA,
-  BMATH_LOG, BMATH_LOG2, BMATH_LOG10,
-  BMATH_ATAN2, BMATH_HYPOT, BMATH_LOG_BASE
+#define BOP_MATH(id, name, argc, fn, raises) BMATH_##id,
+#include "builtin_math.inc"
+#undef BOP_MATH
+  BMATH_COUNT
 } BopMathOp;
+
+typedef struct {
+  const char *name, *fn;
+  unsigned char argc, may_raise;
+} BopMathDesc;
+
+/* Also available to the verifier, which links without the compiler. */
+static inline const BopMathDesc *bop_math_desc(BopMathOp op) {
+  static const BopMathDesc rows[BMATH_COUNT] = {
+#define BOP_MATH(id, name, argc, fn, raises) [BMATH_##id] = {name, fn, argc, raises},
+#include "builtin_math.inc"
+#undef BOP_MATH
+  };
+  return op > BMATH_NONE && op < BMATH_COUNT ? &rows[op] : NULL;
+}
+
 enum {
   BOP_EFF_NO_GC        = 1u, /* proved allocation- and GC-free (verified by bop_check_contracts) */
   BOP_EFF_PROTECT_RECV = 2u, /* caller must root receiver across call */
