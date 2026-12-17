@@ -30072,3 +30072,289 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
   out->default_def_cls = def_cls;
   return 1;
 }
+
+int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+                      int is_write, int allow_private, CplanAttrAccess *out) {
+  if (!out) return 0;
+  memset(out, 0, sizeof *out);
+  if (!c || id < 0 || cid < 0 || cid >= c->nclasses || !name) return 0;
+  ClassInfo *ci = &c->classes[cid];
+  if (!comp_class_is_plain_heap_obj(c, cid) || class_is_builtin_reopen(c, cid)) return 0;
+  if (is_write && ci->is_data) return 0;
+  if (cplan_subclass_dispatch(c, id, cid, name)) return 0;
+  if (cplan_undefined(c, cid, 0, name)) return 0;
+  if (!allow_private && cplan_guarded_call_visibility(c, id, cid, name)) return 0;
+  int cvis = cplan_method_vis(c, id, cid, name, 0, NULL);
+  if (cvis != SP_VIS_PUBLIC && !(allow_private && cvis == SP_VIS_PRIVATE)) return 0;
+
+  char base_buf[256];
+  const char *attr_base = NULL;
+  int owner = cid;
+  if (is_write) {
+    char *b = setter_base_of(name, base_buf, sizeof base_buf);
+    if (!b) return 0;
+    MethodLookup wml = { .def_class = -1 }, ml = { .def_class = -1 };
+    int awins = call_attr_target(c, id, cid, b, CT_ATTR | CT_WRITER, &wml);
+    int defc = awins ? wml.def_class : -1;
+    if (awins && cplan_method_target(c, id, cid, name, 0, &ml) >= 0) {
+      for (int k = cid; k >= 0; k = c->classes[k].parent) {
+        if (k == ml.def_class) { awins = 0; break; }
+        if (k == defc) { awins = 1; break; }
+      }
+    }
+    if (!awins) {
+      if (b != base_buf) free(b);
+      return 0;
+    }
+    owner = (defc >= 0 && defc < c->nclasses) ? defc : cid;
+    for (int k = 0; k < c->nclasses; k++) {
+      if (k == cid || !is_descendant(c, k, cid)) continue;
+      if (c->classes[k].unreferenced || c->classes[k].no_instance ||
+          comp_class_is_module(c, &c->classes[k])) continue;
+      if (c->classes[k].is_singleton_of ||
+          cplan_undefined(c, k, 0, name) ||
+          (!allow_private && cplan_guarded_call_visibility(c, id, k, name))) {
+        if (b != base_buf) free(b);
+        return 0;
+      }
+      int kvis = cplan_method_vis(c, id, k, name, 0, NULL);
+      if (kvis != SP_VIS_PUBLIC && !(allow_private && kvis == SP_VIS_PRIVATE)) {
+        if (b != base_buf) free(b);
+        return 0;
+      }
+      if (call_target(c, id, k, name, 0, NULL) >= 0 ||
+          !call_attr_target(c, id, k, b, CT_ATTR | CT_WRITER, NULL)) {
+        if (b != base_buf) free(b);
+        return 0;
+      }
+    }
+    HolderRef h;
+    int ok = holder_ivar_attr(c, owner, b, &h) && h.idx >= 0 && h.name && !h.cls_slot;
+    if (ok && owner != cid) {
+      HolderRef hc;
+      if (!holder_ivar_attr(c, cid, b, &hc) || hc.idx < 0 ||
+          hc.r.kind != h.r.kind || hc.r.as_ty != h.r.as_ty || hc.r.handle != h.r.handle)
+        ok = 0;
+    }
+    if (b != base_buf) free(b);
+    if (!ok) return 0;
+    if (class_ivar_pinned(&c->classes[owner], h.name) || class_ivar_pinned(ci, h.name))
+      return 0;
+    int nb = (h.r.kind == RK_OPT);
+    if (nb && owner != cid) return 0;
+    int sk = ivar_set_kind(c, owner, h.name);
+    if (sk == 3 && ivar_order(c, owner) == IVAR_ORD_RANKS) return 0;
+    int fz = ci->freeze_observed ? 1 : 0;
+    for (int j = 0; !fz && j < c->nclasses; j++)
+      if (j != cid && is_descendant(c, j, cid) && c->classes[j].freeze_observed) fz = 1;
+    out->recv_cid = cid;
+    out->owner_cid = owner;
+    out->ivar_idx = h.idx;
+    out->ivar_name = h.name;
+    out->slot_ty = h.r.as_ty;
+    out->slot_handle = h.r.handle;
+    out->is_write = 1;
+    out->has_nilbit = (unsigned char)nb;
+    out->check_frozen = (unsigned char)fz;
+    out->needs_set_mark = (unsigned char)(sk == 3);
+    out->has_dyn_cls = (unsigned char)(repr_dyn_cls(c, ty_object(cid)) ? 1 : 0);
+    return 1;
+  }
+
+  /* Read path: plain attr_reader / Struct / Data member. */
+  MethodLookup rml = { .def_class = -1 };
+  if (!call_attr_target(c, id, cid, name, 0, &rml)) return 0;
+  CplanAccessorArms ov = cplan_reader_overrides(c, id, cid, name);
+  int has_ov = ov.n > 0;
+  free(ov.arm);
+  if (has_ov) return 0;
+  attr_base = comp_resolve_alias(c, cid, name);
+  for (int k = 0; k < c->nclasses; k++) {
+    if (k == cid || !is_descendant(c, k, cid)) continue;
+    if (c->classes[k].unreferenced || c->classes[k].no_instance ||
+        comp_class_is_module(c, &c->classes[k])) continue;
+    if (c->classes[k].is_singleton_of ||
+        cplan_undefined(c, k, 0, name) ||
+        (!allow_private && cplan_guarded_call_visibility(c, id, k, name)))
+      return 0;
+    int kvis = cplan_method_vis(c, id, k, name, 0, NULL);
+    if (kvis != SP_VIS_PUBLIC && !(allow_private && kvis == SP_VIS_PRIVATE))
+      return 0;
+    if (!call_attr_target(c, id, k, name, 0, NULL))
+      return 0;
+    const char *kbase = comp_resolve_alias(c, k, name);
+    if (!kbase || !attr_base || !sp_streq(kbase, attr_base))
+      return 0;
+  }
+  owner = (rml.def_class >= 0 && rml.def_class < c->nclasses) ? rml.def_class : cid;
+  HolderRef h;
+  if (!holder_ivar_attr(c, owner, attr_base, &h) || h.idx < 0 || !h.name || h.cls_slot)
+    return 0;
+  if (owner != cid) {
+    HolderRef hc;
+    if (!holder_ivar_attr(c, cid, attr_base, &hc) || hc.idx < 0 ||
+        hc.r.kind != h.r.kind || hc.r.as_ty != h.r.as_ty || hc.r.handle != h.r.handle)
+      return 0;
+  }
+  if (class_ivar_pinned(&c->classes[owner], h.name) || class_ivar_pinned(ci, h.name))
+    return 0;
+  int nb = (h.r.kind == RK_OPT);
+  if (nb && owner != cid) return 0;
+  out->recv_cid = cid;
+  out->owner_cid = owner;
+  out->ivar_idx = h.idx;
+  out->ivar_name = h.name;
+  out->slot_ty = h.r.as_ty;
+  out->slot_handle = h.r.handle;
+  out->is_write = 0;
+  out->has_nilbit = (unsigned char)nb;
+  return 1;
+}
+
+int cplan_nil_builtin_altered(Compiler *c, int id, const char *name) {
+  if (!c || id < 0 || !name) return 1;
+  int roots[3] = {
+    comp_core_class(c, CORE_NILCLASS),
+    comp_core_class(c, CORE_OBJECT),
+    comp_core_class(c, CORE_BASIC_OBJECT)
+  };
+  int is_ne = sp_streq(name, "!=");
+  for (int i = 0; i < 3; i++) {
+    if (roots[i] < 0) continue;
+    if (cplan_undefined(c, roots[i], 0, name)) return 1;
+    if (is_ne && cplan_undefined(c, roots[i], 0, "==")) return 1;
+  }
+  if (is_ne && cplan_nil_lookup(c, id, "==").mi >= 0) return 1;
+  return 0;
+}
+
+int cplan_obj_identity_eq(Compiler *c, int id, int cid, int allow_private, int *is_ne_out) {
+  if (!c || id < 0 || cid < 0 || cid >= c->nclasses) return 0;
+  const char *name = nt_str(c->nt, id, "name");
+  if (!name) return 0;
+  int is_eq = sp_streq(name, "==");
+  int is_ne = sp_streq(name, "!=");
+  if (!is_eq && !is_ne) return 0;
+  ClassInfo *ci = &c->classes[cid];
+  if (!comp_class_is_plain_heap_obj(c, cid) || class_is_builtin_reopen(c, cid) ||
+      ci->is_struct || ci->is_data)
+    return 0;
+  if (cplan_user(c, id).dispatch != CP_NONE) return 0;
+  if (cplan_subclass_dispatch(c, id, cid, "==") || cplan_subclass_dispatch(c, id, cid, "!="))
+    return 0;
+  if (cplan_object_side_answers(c, id, "==", 0, 1) || cplan_object_side_answers(c, id, "!=", 0, 1))
+    return 0;
+  int oci = comp_core_class(c, CORE_OBJECT);
+  int bci = comp_core_class(c, CORE_BASIC_OBJECT);
+  if (oci >= 0 && (class_is_comparable(c, oci) ||
+                   cplan_undefined(c, oci, 0, "==") || cplan_undefined(c, oci, 0, "!=")))
+    return 0;
+  if (bci >= 0 && (cplan_undefined(c, bci, 0, "==") || cplan_undefined(c, bci, 0, "!=")))
+    return 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (!is_descendant(c, k, cid)) continue;
+    if (c->classes[k].unreferenced || (k != cid && c->classes[k].no_instance) ||
+        comp_class_is_module(c, &c->classes[k])) continue;
+    if (c->classes[k].is_singleton_of || c->classes[k].is_struct || c->classes[k].is_data ||
+        class_is_comparable(c, k))
+      return 0;
+    if (call_answers(c, id, k, "==", 0, NULL) || call_answers(c, id, k, "!=", 0, NULL) ||
+        cplan_undefined(c, k, 0, "==") || cplan_undefined(c, k, 0, "!="))
+      return 0;
+    if (!allow_private && (cplan_guarded_call_visibility(c, id, k, name) ||
+                           (is_ne && cplan_guarded_call_visibility(c, id, k, "=="))))
+      return 0;
+    int vis = cplan_method_vis(c, id, k, name, 0, NULL);
+    if (vis != SP_VIS_PUBLIC && !(allow_private && vis == SP_VIS_PRIVATE))
+      return 0;
+    if (is_ne) {
+      int eqv = cplan_method_vis(c, id, k, "==", 0, NULL);
+      if (eqv != SP_VIS_PUBLIC && !(allow_private && eqv == SP_VIS_PRIVATE))
+        return 0;
+    }
+  }
+  if (is_ne_out) *is_ne_out = is_ne;
+  return 1;
+}
+
+int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out) {
+  if (!out) return 0;
+  memset(out, 0, sizeof *out);
+  if (!c || id < 0 || (argc != 1 && argc != 2)) return 0;
+  int recv = nt_ref(c->nt, id, "receiver");
+  if (recv < 0 || const_recv_core_class(c, recv) != CORE_MATH) return 0;
+  if (cplan_user(c, id).dispatch != CP_NONE || cplan_const_user(c, id, recv, 0).mi >= 0) return 0;
+  if (repr_of(c, id).as_ty != TY_FLOAT) return 0;
+  const char *name = nt_str(c->nt, id, "name");
+  if (!name) return 0;
+  int mci = comp_core_class(c, CORE_MATH);
+  if (mci >= 0 && cplan_undefined(c, mci, 1, name)) return 0;
+  static const struct { const char *name; unsigned char argc; BopMathOp op; unsigned char may_raise; } tbl[] = {
+    { "sqrt",   1, BMATH_SQRT,     1 },
+    { "sin",    1, BMATH_SIN,      0 },
+    { "cos",    1, BMATH_COS,      0 },
+    { "tan",    1, BMATH_TAN,      0 },
+    { "asin",   1, BMATH_ASIN,     1 },
+    { "acos",   1, BMATH_ACOS,     1 },
+    { "atan",   1, BMATH_ATAN,     0 },
+    { "sinh",   1, BMATH_SINH,     0 },
+    { "cosh",   1, BMATH_COSH,     0 },
+    { "tanh",   1, BMATH_TANH,     0 },
+    { "asinh",  1, BMATH_ASINH,    0 },
+    { "acosh",  1, BMATH_ACOSH,    1 },
+    { "atanh",  1, BMATH_ATANH,    1 },
+    { "exp",    1, BMATH_EXP,      0 },
+    { "cbrt",   1, BMATH_CBRT,     0 },
+    { "expm1",  1, BMATH_EXPM1,    0 },
+    { "log1p",  1, BMATH_LOG1P,    1 },
+    { "erf",    1, BMATH_ERF,      0 },
+    { "erfc",   1, BMATH_ERFC,     0 },
+    { "gamma",  1, BMATH_GAMMA,    1 },
+    { "log",    1, BMATH_LOG,      1 },
+    { "log2",   1, BMATH_LOG2,     1 },
+    { "log10",  1, BMATH_LOG10,    1 },
+    { "atan2",  2, BMATH_ATAN2,    0 },
+    { "hypot",  2, BMATH_HYPOT,    0 },
+    { "log",    2, BMATH_LOG_BASE, 1 },
+  };
+  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+    if ((int)tbl[i].argc == argc && sp_streq(name, tbl[i].name)) {
+      out->op = tbl[i].op;
+      out->argc = tbl[i].argc;
+      out->may_raise = tbl[i].may_raise;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int cplan_math_const(Compiler *c, int id, double *val_out) {
+  if (!c || id < 0 || nt_kind(c->nt, id) != NK_ConstantPathNode) return 0;
+  int parent = nt_ref(c->nt, id, "parent");
+  if (parent < 0 || const_recv_core_class(c, parent) != CORE_MATH) return 0;
+  const char *nm = nt_str(c->nt, id, "name");
+  if (!nm) return 0;
+  if (const_read_raises(c, id) || !an_const_effect_runs_nothing(an_const_read_effect(c, id)))
+    return 0;
+  /* Ensure every segment in the parent chain is a pure, unguarded constant reference. */
+  for (int cur = parent; cur >= 0; ) {
+    NodeKind ck = nt_kind(c->nt, cur);
+    if (ck != NK_ConstantReadNode && ck != NK_ConstantPathNode) return 0;
+    if (const_read_raises(c, cur) || !an_const_effect_runs_nothing(an_const_read_effect(c, cur)))
+      return 0;
+    HolderRef rch;
+    if (holder_of_node(c, cur, &rch) && rch.lv &&
+        (rch.lv->init_guarded || const_has_flag(rch.lv)))
+      return 0;
+    cur = (ck == NK_ConstantPathNode) ? nt_ref(c->nt, cur, "parent") : -1;
+  }
+  /* Reject if Math::PI / Math::E is private or reassigned/defined by the program. */
+  if (const_path_is_private(c, id)) return 0;
+  const char *ckey = const_key_at(c, id);
+  HolderRef cph;
+  if (ckey && holder_const(c, id, ckey, &cph) && cph.lv && const_path_reaches_leaf_const(c, id))
+    return 0;
+  if (sp_streq(nm, "PI")) { if (val_out) *val_out = 3.14159265358979323846; return 1; }
+  if (sp_streq(nm, "E"))  { if (val_out) *val_out = 2.71828182845904523536; return 1; }
+  return 0;
+}

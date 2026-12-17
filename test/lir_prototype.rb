@@ -1584,4 +1584,217 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v55ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v55gbin], &:read)
   puts "v55_guard_gc2_match=#{v55gout == v55ggc2}"
   puts v55gout
+
+  v56_fixture = <<~'RUBY'
+    # 1. Plain attr_reader / attr_writer / attr_accessor, Struct, Data, frozen, safe-nav, eval order
+    class V56Node
+      attr_accessor :val, :nxt
+      attr_reader :tag
+      alias label tag
+      def initialize(val, tag)
+        @val = val
+        @tag = tag
+        @nxt = nil
+      end
+    end
+    class V56SubNode < V56Node
+    end
+
+    V56Pair = Struct.new(:a, :b)
+    V56Imm = Data.define(:k, :v)
+
+    def v56_attr_ops(n1, n2, log)
+      cur = n1
+      r = (cur.val = (log << :rhs; cur = n2; 42))
+      n1.nxt = n2
+      [r, n1.val, n2.val, n1.label, n1.nxt.tag, cur.tag]
+    end
+
+    def v56_attr_sub(s)
+      s.val = 99
+      [s.val, s.tag]
+    end
+
+    def v56_attr_nil(flag, log)
+      n = flag ? V56Node.new(1, "ok") : nil
+      [n&.val, (n&.val = (log << :evaled; 5))]
+    end
+
+    def v56_attr_nil_err(flag, log)
+      n = flag ? V56Node.new(1, "ok") : nil
+      n.val = (log << :before_nil; 7)
+    end
+
+    def v56_struct_data(p1, d1)
+      p1.a = p1.a + 10
+      [p1.a, p1.b, d1.k, d1.v]
+    end
+
+    def v56_frozen_write(n)
+      n.val = 123
+    end
+
+    # 2. BasicObject pointer-identity == / !=
+    def v56_obj_eq(flag)
+      a = V56Node.new(1, "a")
+      b = V56Node.new(1, "b")
+      c = flag ? a : nil
+      [a == a, a == b, a != b, a == nil, a != nil, c == nil, c != nil, c == a, a == 1, a != "x"]
+    end
+
+    # 3. Math module functions + Math::PI / Math::E
+    def v56_math(x, y)
+      [Math.sqrt(x), Math.hypot(x, y), Math.log2(16), Math.log10(1000),
+       Math.log(8, 2), Math.sin(0), Math.cos(0), (Math::PI > 3.14), (Math::E > 2.71)]
+    end
+    def v56_math_dom(x) = Math.sqrt(x)
+
+    # 4. Integer#to_f, Float#to_i, String#[]/slice/getbyte/include?/end_with?, Hash#key?
+    def v56_num_conv(i, f) = [i.to_f, f.to_i]
+    def v56_str_ops(s)
+      [s[1], s[-1], s[99], s[1, 3], s[1, -1], s.slice(0, 2),
+       s.getbyte(0), s.getbyte(-1), s.getbyte(99),
+       s.include?("ell"), s.include?("xyz"), s.end_with?("lo"), s.end_with?("hi")]
+    end
+    def v56_str_nil_arg(s) = s.include?(nil)
+    def v56_hash_keys(hs, hi, hp)
+      [hs.key?("a"), hs.has_key?("z"), hs.include?("b"), hs.member?("a"),
+       hi.key?(1), hi.key?(9), hp.key?(:k), hp.key?(2)]
+    end
+
+    n1 = V56Node.new(1, "one")
+    n2 = V56Node.new(2, "two")
+    log1 = []
+    p [:v56_attr, v56_attr_ops(n1, n2, log1), log1]
+    p [:v56_sub, v56_attr_sub(V56SubNode.new(5, "sub"))]
+    log2 = []
+    p [:v56_safe, v56_attr_nil(false, log2), v56_attr_nil(true, log2), log2]
+    log3 = []; nme = nil
+    begin; v56_attr_nil_err(false, log3); rescue NoMethodError => e; nme = e.message.include?("val="); end
+    p [:v56_nil_err, nme, log3]
+    p [:v56_sd, v56_struct_data(V56Pair.new(5, "hi"), V56Imm.new(:k, 77))]
+    nf = V56Node.new(1, "f"); nf.freeze
+    ferr = nil
+    begin; v56_frozen_write(nf); rescue FrozenError; ferr = :fe; end
+    p [:v56_frozen, ferr]
+    p [:v56_eq, v56_obj_eq(false), v56_obj_eq(true)]
+    p [:v56_math, v56_math(3.0, 4.0)]
+    derr = nil
+    begin; v56_math_dom(-1.0); rescue Math::DomainError; derr = :de; end
+    p [:v56_math_dom, derr]
+    p [:v56_conv, v56_num_conv(7, -3.9)]
+    fderr = nil
+    begin; v56_num_conv(1, 0.0 / 0.0); rescue FloatDomainError; fderr = :fde; end
+    p [:v56_fderr, fderr]
+    p [:v56_str, v56_str_ops("hello")]
+    serr = nil
+    begin; v56_str_nil_arg("hello"); rescue TypeError; serr = :te; end
+    p [:v56_str_err, serr]
+    p [:v56_hkey, v56_hash_keys({ "a" => 1, "b" => 2 }, { 1 => 10 }, { k: 1, 2 => "x" })]
+  RUBY
+  v56src = File.join(dir, "v56_slice.rb")
+  v56bin = File.join(dir, "v56_slice")
+  File.write(v56src, v56_fixture)
+  v56trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v56src, "-o", v56bin, err: [:child, :out]], &:read)
+  v56_all_lir = %w[v56_attr_ops v56_attr_sub v56_attr_nil v56_attr_nil_err v56_struct_data
+                   v56_frozen_write v56_obj_eq v56_math v56_math_dom v56_num_conv
+                   v56_str_ops v56_str_nil_arg v56_hash_keys].all? do |m|
+    v56trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v56_all_lir=#{v56_all_lir}"
+  v56out = IO.popen([v56bin], &:read)
+  v56gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v56bin], &:read)
+  puts "v56_gc2_match=#{v56out == v56gc2}"
+  puts v56out
+
+  v56_guard_fixture = <<~'RUBY'
+    class V56GBase
+      attr_accessor :v
+      def initialize(v)
+        @v = v
+      end
+    end
+    class V56GSub < V56GBase
+      def v = @v * 10
+      def v=(x)
+        @v = x + 1
+      end
+    end
+    def v56_g_read(o) = o.v
+    def v56_g_write(o, x)
+      o.v = x
+    end
+
+    V56GS = Struct.new(:x)
+    def v56_g_struct_eq(a, b) = (a == b)
+
+    class V56GEqBase
+      attr_reader :x
+      def initialize(x)
+        @x = x
+      end
+    end
+    class V56GEqSub < V56GEqBase
+      def ==(other) = (@x == other.x)
+    end
+    def v56_g_eq_ov(a, b) = (a == b)
+
+    class V56Comp
+      include Comparable
+      attr_reader :x
+      def initialize(x)
+        @x = x
+      end
+      def <=>(o) = @x <=> o.x
+    end
+    def v56_r_comp(a, b) = (a == b)
+
+    class V56DefMark
+      attr_accessor :x
+    end
+    def v56_r_mark(o)
+      before = o.x
+      o.x = 42
+      [before, o.x]
+    end
+
+    class V56UndefBase
+      attr_reader :x, :y
+      def initialize(x, y)
+        @x = x; @y = y
+      end
+    end
+    class V56UndefSub < V56UndefBase
+      undef_method :x
+    end
+    class V56AliasSub < V56UndefBase
+      alias x y
+    end
+    def v56_r_undef(o) = o.x
+
+    b = V56GBase.new(3); s = V56GSub.new(3)
+    v56_g_write(b, 5); v56_g_write(s, 5)
+    p [:v56_g_attr, v56_g_read(b), v56_g_read(s)]
+    p [:v56_g_seq, v56_g_struct_eq(V56GS.new(1), V56GS.new(1)), v56_g_struct_eq(V56GS.new(1), V56GS.new(2))]
+    p [:v56_g_eq, v56_g_eq_ov(V56GEqSub.new(7), V56GEqSub.new(7)), v56_g_eq_ov(V56GEqBase.new(7), V56GEqBase.new(7))]
+    m = V56DefMark.new
+    d1 = m.instance_variable_defined?(:@x)
+    mr = v56_r_mark(m)
+    d2 = m.instance_variable_defined?(:@x)
+    uerr = nil
+    begin; v56_r_undef(V56UndefSub.new(1, 2)); rescue NoMethodError; uerr = :nme; end
+    p [:v56_reg, v56_r_comp(V56Comp.new(5), V56Comp.new(5)), d1, mr, d2, uerr, v56_r_undef(V56AliasSub.new(1, 2))]
+  RUBY
+  v56gsrc = File.join(dir, "v56_guard.rb")
+  v56gbin = File.join(dir, "v56_guard")
+  File.write(v56gsrc, v56_guard_fixture)
+  v56gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v56gsrc, "-o", v56gbin, err: [:child, :out]], &:read)
+  v56_guards_declined = %w[v56_g_read v56_g_write v56_g_struct_eq v56_g_eq_ov v56_r_comp v56_r_undef].all? do |m|
+    v56gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && v56gtrace.lines.any? { |l| l.include?("method v56_r_mark ") && l.include?("backend=lir") }
+  puts "v56_guards_declined=#{v56_guards_declined}"
+  v56gout = IO.popen([v56gbin], &:read)
+  v56ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v56gbin], &:read)
+  puts "v56_guard_gc2_match=#{v56gout == v56ggc2}"
+  puts v56gout
 end

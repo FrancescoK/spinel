@@ -616,6 +616,30 @@ static int lir_snapshot_ctor(LirBuild *b, int cid, int initm) {
   return id;
 }
 
+static int lir_snapshot_field(LirBuild *b, const CplanAttrAccess *aa, Repr field_r) {
+  char fbuf[LIR_MAX_C_NAME_LEN + 8], mbuf[LIR_MAX_C_NAME_LEN + 16];
+  const char *ivn = iv_c(aa->ivar_name + 1);
+  if (strlen(ivn) >= LIR_MAX_C_NAME_LEN) return -1;
+  snprintf(fbuf, sizeof fbuf, "iv_%s", ivn);
+  if (aa->needs_set_mark) snprintf(mbuf, sizeof mbuf, "_sp_set_%s", ivn);
+  LirFieldDesc desc;
+  memset(&desc, 0, sizeof desc);
+  desc.recv_cid = aa->recv_cid;
+  desc.ivar_idx = aa->ivar_idx;
+  desc.obj_ty = ty_object(aa->recv_cid);
+  desc.repr = field_r;
+  desc.ivar_nilbit_idx = aa->has_nilbit ? ivar_nilbit_index(b->c, aa->owner_cid, aa->ivar_idx) : -1;
+  if (aa->has_nilbit && desc.ivar_nilbit_idx < 0) return -1;
+  desc.is_opt = aa->has_nilbit;
+  desc.check_frozen = aa->check_frozen;
+  desc.has_dyn_cls = aa->has_dyn_cls;
+  desc.c_field = fbuf;
+  desc.c_mark_field = aa->needs_set_mark ? mbuf : NULL;
+  desc.ruby_cls_name = class_ruby_name(b->c, aa->recv_cid) ? class_ruby_name(b->c, aa->recv_cid)
+                                                           : b->c->classes[aa->recv_cid].name;
+  return lir_add_field(b->fn, &desc);
+}
+
 static int lower_slot_read(LirBuild *b, int id) {
   Repr sr;
   int sid = lir_snapshot_slot(b, id, &sr);
@@ -1192,6 +1216,8 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
     }
     return lir_fail(b, "nil-method");
   }
+  if (allow_eq_builtin && cplan_nil_builtin_altered(b->c, id, nm))
+    return lir_fail(b, "nil-method");
   if (is_nil_method(nm) && !allow_eq_builtin)
     return lir_fail(b, "nil-builtin");
   return -1;
@@ -2201,7 +2227,39 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     return d;
   }
 
-  /* 2b. Bare Kernel#puts / Kernel#p via Layer 1 whole-hierarchy oracle + BuiltinOp.prim. */
+  /* 2b. Math.<fn>(x[, y]) float-returning module calls via Layer 1 cplan_math_call. */
+  if (rv < 0 && recv_n >= 0) {
+    CplanMathCall mc;
+    if (cplan_math_call(b->c, id, ac, &mc)) {
+      Repr flt_r = repr_storage(b->c, TY_FLOAT);
+      int a0 = lower_val_hint(b, av[0], flt_r);
+      if (b->failed || lir_terminated(b)) return -1;
+      Repr a0r = b->fn->vals[a0].repr;
+      if (a0r.kind != RK_SCALAR || (a0r.as_ty != TY_FLOAT && a0r.as_ty != TY_INT))
+        return lir_fail(b, "math-arg");
+      a0 = lower_coerce(b, a0, flt_r, av[0]);
+      if (b->failed) return -1;
+      int a1 = -1;
+      if (mc.argc == 2) {
+        a1 = lower_val_hint(b, av[1], flt_r);
+        if (b->failed || lir_terminated(b)) return -1;
+        Repr a1r = b->fn->vals[a1].repr;
+        if (a1r.kind != RK_SCALAR || (a1r.as_ty != TY_FLOAT && a1r.as_ty != TY_INT))
+          return lir_fail(b, "math-arg");
+        a1 = lower_coerce(b, a1, flt_r, av[1]);
+        if (b->failed) return -1;
+      }
+      int d = lir_new_val_ty(b, TY_FLOAT);
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_MATH, d, id);
+      in->a = a0;
+      in->b = a1;
+      in->u.math.op = mc.op;
+      in->u.math.may_raise = mc.may_raise;
+      return d;
+    }
+  }
+
+  /* 2c. Bare Kernel#puts / Kernel#p via Layer 1 whole-hierarchy oracle + BuiltinOp.prim. */
   if (rv < 0 && recv_n < 0 && nm &&
       !std_stream_assigned(b->c, "$stdout") && !emit_io_frozen(b->c)) {
     KernelFn kf = cplan_kernel_fn(b->c, id, nm, -1, b->scope->class_id);
@@ -2326,6 +2384,73 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     return lir_negate_bool(b, lower_truthy(b, rv, id), id);
   }
 
+  /* 4b. Plain user-object attr_reader / attr_writer / Struct / Data field access
+         and BasicObject pointer-identity `==` / `!=` via Layer 1 plans. */
+  if (rr.kind == RK_PTR && ty_is_object(rr.as_ty)) {
+    int cid = ty_object_class(rr.as_ty);
+    const char *call_nm = nt_str(b->nt, id, "name");
+    if (!call_nm) call_nm = nm;
+    int allow_private = (recv_n < 0 || nt_kind(b->nt, recv_n) == NK_SelfNode);
+
+    if (ac == 0 || ac == 1) {
+      CplanAttrAccess aa;
+      if (cplan_attr_access(b->c, id, cid, call_nm, ac == 1, allow_private, &aa)) {
+        if (aa.slot_ty == TY_STRING && !aa.slot_handle)
+          return lir_fail(b, "attr-str-bytes");
+        Repr fr = aa.has_nilbit ? lir_opt_repr(b->c, aa.slot_ty)
+                                : lir_val_repr(repr_storage(b->c, aa.slot_ty));
+        if (!lir_supported_repr(b->c, fr)) return lir_fail(b, "attr-repr");
+        if (!aa.has_nilbit && (fr.kind == RK_PTR || fr.as_ty == TY_SYMBOL)) fr.may_nil = 1;
+        int fid = lir_snapshot_field(b, &aa, fr);
+        if (fid < 0) return lir_fail(b, "attr-field");
+        if (ac == 0) {
+          int d = lir_new_val(b->fn, fr);
+          LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_GET, d, id);
+          in->a = rv;
+          in->u.field.field_id = fid;
+          in->u.field.nil_msg = written_nm;
+          return d;
+        }
+        int rhs = lower_val_hint(b, av[0], fr);
+        if (b->failed || lir_terminated(b)) return -1;
+        int store_v = lower_coerce(b, rhs, fr, av[0]);
+        if (b->failed) return -1;
+        LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_SET, -1, id);
+        in->a = rv;
+        in->b = store_v;
+        in->u.field.field_id = fid;
+        in->u.field.nil_msg = written_nm;
+        return want_val ? rhs : -1;
+      }
+    }
+
+    int is_ne = 0;
+    if (ac == 1 && rr.kind == RK_PTR && cplan_obj_identity_eq(b->c, id, cid, allow_private, &is_ne)) {
+      int rhs = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      Repr rhr = b->fn->vals[rhs].repr;
+      if (rhr.as_ty == TY_NIL) {
+        int is_nil = lower_is_nil(b, rv, id);
+        return is_ne ? lir_negate_bool(b, is_nil, id) : is_nil;
+      }
+      if (rhr.kind == RK_PTR && ty_is_object(rhr.as_ty)) {
+        int d = lir_new_val_ty(b, TY_BOOL);
+        LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_PTR_EQ, d, id);
+        in->a = rv;
+        in->b = rhs;
+        in->u.i = is_ne ? 1 : 0;
+        return d;
+      }
+      if (rhr.kind != RK_BOXED &&
+          (b->fn->vals[rv].non_null || !lir_val_may_be_nil(b->fn, rhs, 0))) {
+        int d = lir_new_val_ty(b, TY_BOOL);
+        lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, d, id)->u.i = is_ne ? 1 : 0;
+        return d;
+      }
+      return lir_fail(b, "obj-eq-rhs");
+    }
+  }
+
   /* 5. Single Layer 1 BuiltinOp row dispatch by written selector (zero name
         chains, zero second table, zero was_at hack, zero << shift-vs-append).
         Desugared Array#first / Array#last rewrite 0-arg calls into 1-arg `[]`
@@ -2377,6 +2502,80 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     case BP_STR_LEN:
       if (ac != 0 || rr.kind != RK_PTR) return lir_fail(b, "str-len-shape");
       return emit_lir_call_op(b, id, row, written_nm, rv, -1, repr_storage(b->c, TY_INT), 0);
+    case BP_INT_TO_FLOAT:
+      if (ac != 0 || rr.kind != RK_SCALAR || rr.as_ty != TY_INT) return lir_fail(b, "int-to-f-shape");
+      return lower_coerce(b, rv, repr_storage(b->c, TY_FLOAT), id);
+    case BP_FLOAT_TO_INT: {
+      if (ac != 0 || rr.kind != RK_SCALAR || rr.as_ty != TY_FLOAT) return lir_fail(b, "float-to-i-shape");
+      Repr nr = repr_of(b->c, id);
+      Repr dr = (nr.kind == RK_BOXED || nr.big || nr.as_ty != TY_INT)
+                  ? repr_storage(b->c, TY_POLY) : repr_storage(b->c, TY_INT);
+      return emit_lir_call_op(b, id, row, written_nm, rv, -1, dr, 0);
+    }
+    case BP_STR_GETBYTE: {
+      if (ac != 1 || rr.kind != RK_PTR || rr.as_ty != TY_STRING) return lir_fail(b, "str-getbyte-shape");
+      int idx = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      Repr ir = b->fn->vals[idx].repr;
+      if (ir.as_ty != TY_INT ||
+          !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && b->fn->vals[rv].non_null)))
+        return lir_fail(b, "str-getbyte-idx");
+      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
+      if (b->failed) return -1;
+      return emit_lir_call_op(b, id, row, written_nm, rv, idx, lir_opt_repr(b->c, TY_INT), 0);
+    }
+    case BP_STR_SLICE: {
+      if ((ac != 1 && ac != 2) || rr.kind != RK_PTR || rr.as_ty != TY_STRING)
+        return lir_fail(b, "str-slice-shape");
+      int idx = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      int len = -1;
+      if (ac == 2) {
+        len = lower_val(b, av[1]);
+        if (b->failed || lir_terminated(b)) return -1;
+      }
+      int rv_nn = b->fn->vals[rv].non_null;
+      Repr ir = b->fn->vals[idx].repr;
+      if (ir.as_ty != TY_INT || !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && rv_nn)))
+        return lir_fail(b, "str-slice-idx");
+      if (ac == 2) {
+        Repr lr = b->fn->vals[len].repr;
+        if (lr.as_ty != TY_INT || !(lr.kind == RK_SCALAR || (lr.kind == RK_OPT && rv_nn)))
+          return lir_fail(b, "str-slice-len");
+      }
+      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
+      if (b->failed) return -1;
+      if (ac == 2) {
+        len = lower_coerce(b, len, repr_storage(b->c, TY_INT), av[1]);
+        if (b->failed) return -1;
+      }
+      Repr ret_r = lir_val_repr(repr_storage(b->c, TY_STRING));
+      ret_r.may_nil = 1;
+      int d = lir_new_val(b->fn, ret_r);
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_OP, d, id);
+      in->u.bop.row = row;
+      in->u.bop.nil_msg = written_nm;
+      in->a = rv;
+      in->b = idx;
+      in->c_op = len;
+      return d;
+    }
+    case BP_STR_INCLUDE:
+    case BP_STR_END_WITH: {
+      if (ac != 1 || rr.kind != RK_PTR || rr.as_ty != TY_STRING) return lir_fail(b, "str-pred-shape");
+      int sub = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      Repr sr = b->fn->vals[sub].repr;
+      if (sr.as_ty == TY_NIL) {
+        Repr sn = lir_val_repr(repr_storage(b->c, TY_STRING));
+        sn.may_nil = 1;
+        sub = lower_const_nil_as(b, sn, av[0]);
+      }
+      else if (sr.kind != RK_PTR || sr.as_ty != TY_STRING) {
+        return lir_fail(b, "str-pred-arg");
+      }
+      return emit_lir_call_op(b, id, row, written_nm, rv, sub, repr_storage(b->c, TY_BOOL), 0);
+    }
     case BP_TO_S: {
       if (ac != 0) return lir_fail(b, "to-s-arity");
       if (rr.kind == RK_PTR && rr.as_ty == TY_STRING && !lir_val_may_be_nil(b->fn, rv, recv_non_nil))
@@ -2541,6 +2740,20 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_HASH_SET, -1, id);
       in->a = rv; in->b = kv; in->c_op = sv;
       return vv;
+    }
+    case BP_HASH_HAS_KEY: {
+      if (ac != 1 || rr.kind != RK_PTR) return lir_fail(b, "hash-key-shape");
+      TyKind kt = ty_hash_key(rr.as_ty);
+      int kv = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      if (!lir_hash_key_ok(b->fn, kv, kt)) return lir_fail(b, "hash-key");
+      if (kt == TY_POLY) kv = lower_coerce(b, kv, repr_storage(b->c, TY_POLY), av[0]);
+      if (b->failed) return -1;
+      int d = lir_new_val_ty(b, TY_BOOL);
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_HASH_HAS_KEY, d, id);
+      in->a = rv; in->b = kv;
+      in->u.nil_msg = written_nm;
+      return d;
     }
     default:
       return lir_fail(b, "builtin-prim");
@@ -3116,6 +3329,15 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       }
       return lir_fail_d(b, "syntax", "ConstantReadNode");
     }
+    case NK_ConstantPathNode: {
+      double mv = 0.0;
+      if (cplan_math_const(b->c, id, &mv)) {
+        int d = lir_new_val_ty(b, TY_FLOAT);
+        lir_emit(b->fn, b->cur_bb, LIR_CONST_FLOAT, d, id)->u.f = mv;
+        return d;
+      }
+      return lir_fail_d(b, "syntax", "ConstantPathNode");
+    }
     case NK_SymbolNode: {
       const char *sv = nt_str(b->nt, id, "value");
       size_t slen = sv ? nt_str_len(b->nt, id, "value") : 0;
@@ -3563,6 +3785,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
           CallPlan ccm = cplan_user(b->c, id);
           if (ccm.dispatch == CP_DIRECT && ccm.mi >= 0 && ccm.mi < b->c->nscopes &&
               b->c->scopes[ccm.mi].is_cmethod)
+            return lower_call_core(b, id, -1, nm, av, ac, want_val, 0);
+          CplanMathCall mc;
+          if (cplan_math_call(b->c, id, ac, &mc))
             return lower_call_core(b, id, -1, nm, av, ac, want_val, 0);
         }
       }

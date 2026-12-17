@@ -3686,4 +3686,44 @@ typedef struct {
 int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
                       int allow_private, CplanInstSwitch *out);
 
+/* Layer 1 plain attribute reader/writer field access plan (attr_reader,
+   attr_writer, attr_accessor, Struct/Data members) on a typed user object
+   with no overriding `def` in the class or any reachable descendant. */
+typedef struct {
+  int recv_cid;
+  int owner_cid;
+  int ivar_idx;
+  const char *ivar_name;       /* "@foo" */
+  TyKind slot_ty;
+  unsigned char slot_handle;
+  unsigned char is_write;
+  unsigned char has_nilbit;
+  unsigned char check_frozen;
+  unsigned char needs_set_mark;
+  unsigned char has_dyn_cls;
+} CplanAttrAccess;
+
+int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+                      int is_write, int allow_private, CplanAttrAccess *out);
+
+/* Layer 1 oracle: 1 iff call `id` (`==` or `!=`) on plain heap object class
+   `cid` is guaranteed to run BasicObject's pointer-identity comparison
+   (no user override, no Struct/Data value equality, no descendant override). */
+int cplan_obj_identity_eq(Compiler *c, int id, int cid, int allow_private, int *is_ne_out);
+
+/* Layer 1 oracle: 1 iff NilClass's builtin behavior for `name` (notably `==`,
+   `!=`, `nil?`, `!`) is altered by an undef_method on NilClass/Object/BasicObject
+   or by a NilClass#== override when calling `!=`. */
+int cplan_nil_builtin_altered(Compiler *c, int id, const char *name);
+
+/* Layer 1 Math module float-returning call plan (`Math.sqrt`, `Math.sin`, etc.). */
+typedef struct {
+  BopMathOp op;
+  unsigned char argc;
+  unsigned char may_raise;
+} CplanMathCall;
+
+int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out);
+int cplan_math_const(Compiler *c, int id, double *val_out);
+
 #endif

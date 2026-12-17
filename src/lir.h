@@ -112,6 +112,22 @@ typedef struct {
   Repr *param_reprs;        /* [nparams] expected initialize parameter Reprs */
 } LirCtorDesc;
 
+/* Frozen method-local object field descriptor for plain attr_reader/attr_writer
+   and Struct/Data member accesses (snapshotted during lowering). */
+typedef struct {
+  int recv_cid;               /* receiver class id (dedup key) */
+  int ivar_idx;               /* ivar index on owner class (dedup key) */
+  TyKind obj_ty;              /* ty_object(recv_cid) */
+  Repr repr;                  /* field value Repr (RK_OPT if is_opt) */
+  int ivar_nilbit_idx;        /* >= 0 if stored with iv__nilb[idx], else -1 */
+  unsigned char is_opt;       /* 1 => RK_OPT with ivar_nilbit_idx */
+  unsigned char check_frozen; /* 1 => emit frozen check on store */
+  unsigned char has_dyn_cls;  /* 1 => frozen error reads a->cls_id */
+  char *c_field;              /* C struct field name, e.g. "iv_left" */
+  char *c_mark_field;         /* optional defined-mark field name, e.g. "_sp_set_left", or NULL */
+  const char *ruby_cls_name;  /* borrowed class name for static frozen error */
+} LirFieldDesc;
+
 typedef enum {
   /* constants */
   LIR_CONST_INT = 0,
@@ -145,12 +161,17 @@ typedef enum {
   LIR_HASH_ALLOC,   /* allocate empty typed or poly Hash (u.ty) */
   LIR_HASH_GET,     /* a[b] (u.get.opt=1 -> RK_OPT for Int/Float) */
   LIR_HASH_SET,     /* a[b] = c_op (u.skip_frozen requires fresh LIR_HASH_ALLOC receiver) */
+  LIR_HASH_HAS_KEY, /* dst: TY_BOOL = sp_<Hn>Hash_has_key(a, b) (nil-checked with u.nil_msg) */
   /* calls & safepoints */
   LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
+  LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op, u.math.may_raise) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
   LIR_OBJ_CLS_ID,   /* dst: TY_INT = ((sp_<Cls>*)a)->cls_id (nil-checked with u.nil_msg if !a.non_null) */
   LIR_OBJ_CAST,     /* dst: TY_OBJ(target) = (sp_<Target>*)a (pure pointer cast, preserves non_null) */
+  LIR_OBJ_FIELD_GET,/* dst = a->c_field / a.c_field via fn->fields[u.field.field_id] */
+  LIR_OBJ_FIELD_SET,/* a->c_field = b via fn->fields[u.field.field_id] */
+  LIR_PTR_EQ,       /* dst: TY_BOOL = ((void *)a == (void *)b) [u.i=0] or != [u.i=1] */
   LIR_LOOP_POLL,    /* safepoint / finalizer / signal poll (u.poll_flags) */
   LIR_KERNEL_PUTS,  /* Kernel#puts one boxed value (or a=-1 for bare newline) */
   LIR_KERNEL_P,     /* Kernel#p one boxed value (u.i=1 flushes stdout after write) */
@@ -203,6 +224,8 @@ typedef struct {
       unsigned char opt;     /* 1 => RK_OPT element result (arr.first/last) */
     } bop;                                                            /* CALL_OP */
     int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
+    struct { int field_id; const char *nil_msg; } field; /* OBJ_FIELD_GET, OBJ_FIELD_SET */
+    struct { BopMathOp op; unsigned char may_raise; } math; /* CALL_MATH */
     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
     int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
   } u;
@@ -266,6 +289,8 @@ typedef struct {
   int ncallees, cap_callees;
   LirCtorDesc *ctors;
   int nctors, cap_ctors;
+  LirFieldDesc *fields;
+  int nfields, cap_fields;
   LirVal *vals;
   int nvals, cap_vals;
   LirBlock *blocks;
@@ -296,6 +321,7 @@ void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name);
 int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc);
 int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc);
 int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc);
+int lir_add_field(LirFunc *fn, const LirFieldDesc *desc);
 const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len);
 int lir_new_block(LirFunc *fn);
 int lir_block_add_param(LirFunc *fn, int bb_id, Repr repr);

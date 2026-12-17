@@ -257,10 +257,43 @@ static const char *lir_arr_cname(TyKind at) {
   return array_kind(at);
 }
 
+static const char *lir_math_c_fn(BopMathOp op) {
+  switch (op) {
+    case BMATH_SQRT:     return "sp_math_sqrt";
+    case BMATH_SIN:      return "sin";
+    case BMATH_COS:      return "cos";
+    case BMATH_TAN:      return "tan";
+    case BMATH_ASIN:     return "sp_math_asin";
+    case BMATH_ACOS:     return "sp_math_acos";
+    case BMATH_ATAN:     return "atan";
+    case BMATH_SINH:     return "sinh";
+    case BMATH_COSH:     return "cosh";
+    case BMATH_TANH:     return "tanh";
+    case BMATH_ASINH:    return "asinh";
+    case BMATH_ACOSH:    return "sp_math_acosh";
+    case BMATH_ATANH:    return "sp_math_atanh";
+    case BMATH_EXP:      return "exp";
+    case BMATH_CBRT:     return "sp_math_cbrt";
+    case BMATH_EXPM1:    return "expm1";
+    case BMATH_LOG1P:    return "sp_math_log1p";
+    case BMATH_ERF:      return "erf";
+    case BMATH_ERFC:     return "erfc";
+    case BMATH_GAMMA:    return "sp_math_gamma";
+    case BMATH_LOG:      return "sp_math_log";
+    case BMATH_LOG2:     return "sp_math_log2";
+    case BMATH_LOG10:    return "sp_math_log10";
+    case BMATH_ATAN2:    return "atan2";
+    case BMATH_HYPOT:    return "hypot";
+    case BMATH_LOG_BASE: return "sp_math_log_base";
+    default:             return "sp_math_sqrt";
+  }
+}
+
 static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
-                             const char *rd, const char *ra, const char *rb, Buf *b) {
+                             const char *rd, const char *ra, const char *rb, const char *rc, Buf *b) {
   const LirFunc *fn = ec->fn;
   const LirVal *av = &fn->vals[in->a];
+  const LirVal *dv = &fn->vals[in->dst];
   const BuiltinOp *row = in->u.bop.row;
   const char *nm = in->u.bop.nil_msg ? in->u.bop.nil_msg : (row && row->name ? row->name : "call");
   if (av->repr.kind == RK_PTR && !av->non_null)
@@ -291,6 +324,27 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
       return;
     case BP_STR_LEN:
       buf_printf(b, "%s = (sp_int)sp_str_length(sp_String_cstr(%s));\n", rd, ra);
+      return;
+    case BP_FLOAT_TO_INT:
+      if (dv->repr.kind == RK_BOXED)
+        buf_printf(b, "%s = sp_box_f_to_int(%s);\n", rd, ra);
+      else
+        buf_printf(b, "%s = sp_float_to_i_checked(%s);\n", rd, ra);
+      return;
+    case BP_STR_GETBYTE:
+      buf_printf(b, "%s = sp_str_getbyte_opt(sp_String_cstr(%s), %s);\n", rd, ra, rb);
+      return;
+    case BP_STR_SLICE:
+      if (in->c_op < 0)
+        buf_printf(b, "%s = sp_String_new_fresh(sp_str_char_at_or_nil(sp_String_cstr(%s), %s));\n", rd, ra, rb);
+      else
+        buf_printf(b, "%s = sp_String_new_fresh(sp_str_sub_range(sp_String_cstr(%s), %s, %s));\n", rd, ra, rb, rc);
+      return;
+    case BP_STR_INCLUDE:
+      buf_printf(b, "%s = sp_str_include(sp_String_cstr(%s), sp_String_cstr_nil(%s));\n", rd, ra, rb);
+      return;
+    case BP_STR_END_WITH:
+      buf_printf(b, "%s = sp_str_end_with(sp_String_cstr(%s), sp_String_cstr_nil(%s));\n", rd, ra, rb);
       return;
     case BP_ZERO_TEMPLATE: {
       buf_printf(b, "%s = ", rd);
@@ -598,8 +652,24 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       else buf_printf(b, "(%s, %s, %s);\n", ra, rb, rc);
       break;
     }
+    case LIR_HASH_HAS_KEY: {
+      TyKind ht = av->repr.as_ty;
+      const char *hn = ty_hash_cname(ht);
+      TyKind kt = ty_hash_key(ht);
+      const char *nm = in->u.nil_msg ? in->u.nil_msg : "key?";
+      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
+      if (kt == TY_STRING) buf_printf(b, "%s = sp_%sHash_has_key(%s, sp_String_cstr_nil(%s));\n", rd, hn, ra, rb);
+      else buf_printf(b, "%s = sp_%sHash_has_key(%s, %s);\n", rd, hn, ra, rb);
+      break;
+    }
     case LIR_CALL_OP:
-      emit_lir_call_op(ec, in, rd, ra, rb, b);
+      emit_lir_call_op(ec, in, rd, ra, rb, rc, b);
+      break;
+    case LIR_CALL_MATH:
+      if (in->b >= 0)
+        buf_printf(b, "%s = %s(%s, %s);\n", rd, lir_math_c_fn(in->u.math.op), ra, rb);
+      else
+        buf_printf(b, "%s = %s(%s);\n", rd, lir_math_c_fn(in->u.math.op), ra);
       break;
     case LIR_CALL_DIRECT: {
       const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
@@ -652,6 +722,57 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       buf_printf(b, "%s = (sp_%s *)%s;\n", rd, c->classes[tcid].c_name, ra);
       break;
     }
+    case LIR_OBJ_FIELD_GET: {
+      const LirFieldDesc *fd = &fn->fields[in->u.field.field_id];
+      if (!av->non_null)
+        buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ",
+                   ra, in->u.field.nil_msg ? in->u.field.nil_msg : "call");
+      if (fd->is_opt && fd->ivar_nilbit_idx >= 0)
+        buf_printf(b, "%s = (%s->iv__nilb[%d] ? %s : %s(%s->%s));\n",
+                   rd, ra, fd->ivar_nilbit_idx, oint_nil(fd->repr.as_ty),
+                   oint_of(fd->repr.as_ty), ra, fd->c_field);
+      else
+        buf_printf(b, "%s = %s->%s;\n", rd, ra, fd->c_field);
+      break;
+    }
+    case LIR_OBJ_FIELD_SET: {
+      const LirFieldDesc *fd = &fn->fields[in->u.field.field_id];
+      if (!av->non_null)
+        buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ",
+                   ra, in->u.field.nil_msg ? in->u.field.nil_msg : "call");
+      if (fd->check_frozen) {
+        if (fd->has_dyn_cls) {
+          buf_printf(b, "if (SP_UNLIKELY(sp_gc_is_frozen((void *)%s))) sp_raise_frozen_obj(sp_box_obj((void *)%s, (int)%s->cls_id), "
+                        "sp_str_concat3((&(\"\\xff\" \"can't modify frozen \")[1]), sp_class_to_s(((sp_Class){(int)%s->cls_id, NULL})), (&(\"\\xff\" \"\")[1])));\n  ",
+                     ra, ra, ra, ra);
+        }
+        else {
+          const char *rn = fd->ruby_cls_name ? fd->ruby_cls_name : "Object";
+          buf_printf(b, "if (SP_UNLIKELY(sp_gc_is_frozen((void *)%s))) sp_raise_frozen_obj(sp_box_obj((void *)%s, %d), (&(\"\\xff\" \"can't modify frozen %s\")[1]));\n  ",
+                     ra, ra, fd->recv_cid, rn);
+        }
+      }
+      if (fd->is_opt && fd->ivar_nilbit_idx >= 0) {
+        buf_printf(b, "%s->iv__nilb[%d] = %s.nil; %s->%s = %s.v;\n",
+                   ra, fd->ivar_nilbit_idx, rb, ra, fd->c_field, rb);
+      }
+      else {
+        const LirInst *def_b = (in->b >= 0 && in->b < fn->nvals) ? ec->def_inst[in->b] : NULL;
+        int static_val = def_b && (def_b->op == LIR_CONST_NIL ||
+                                   (def_b->op == LIR_CONST_STR && def_b->u.str.frozen));
+        if (static_val && bv->gc_kind != LIR_GC_NONE)
+          buf_printf(b, "SP_GC_STORE_STATIC(%s->%s, %s);\n", ra, fd->c_field, rb);
+        else {
+          if (bv->gc_kind != LIR_GC_NONE) buf_printf(b, "sp_gc_wb((void *)%s); ", ra);
+          buf_printf(b, "%s->%s = %s;\n", ra, fd->c_field, rb);
+        }
+      }
+      if (fd->c_mark_field) buf_printf(b, "  %s->%s = TRUE;\n", ra, fd->c_mark_field);
+      break;
+    }
+    case LIR_PTR_EQ:
+      buf_printf(b, "%s = ((void *)%s %s (void *)%s);\n", rd, ra, in->u.i ? "!=" : "==", rb);
+      break;
     case LIR_EXC_POP:
       buf_puts(b, "sp_exc_top--;\n");
       break;
@@ -1023,6 +1144,7 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_HASH_ALLOC:    buf_printf(b, "hash_alloc(%s)", ty_name(in->u.ty)); break;
         case LIR_HASH_GET:      buf_printf(b, "hash_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
         case LIR_HASH_SET:      buf_printf(b, "hash_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;
+        case LIR_HASH_HAS_KEY:  buf_printf(b, "hash_has_key v%d, v%d", in->a, in->b); break;
         case LIR_CALL_DIRECT: {
           const char *cn = (in->u.call.callee_id >= 0 && in->u.call.callee_id < fn->ncallees &&
                             fn->callees[in->u.call.callee_id].c_name)
@@ -1040,9 +1162,14 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
                      row && row->name ? row->name : "?",
                      in->u.bop.opt ? "_opt" : "", in->a);
           if (in->b >= 0) buf_printf(b, ", v%d", in->b);
+          if (in->c_op >= 0) buf_printf(b, ", v%d", in->c_op);
           buf_puts(b, ")");
           break;
         }
+        case LIR_CALL_MATH:
+          if (in->b >= 0) buf_printf(b, "call_math %s(v%d, v%d)", lir_math_c_fn(in->u.math.op), in->a, in->b);
+          else buf_printf(b, "call_math %s(v%d)", lir_math_c_fn(in->u.math.op), in->a);
+          break;
         case LIR_OBJ_NEW: {
           const char *cn = (in->u.ctor_id >= 0 && in->u.ctor_id < fn->nctors &&
                             fn->ctors[in->u.ctor_id].c_name)
@@ -1057,6 +1184,23 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           break;
         case LIR_OBJ_CAST:
           buf_printf(b, "obj_cast(%s) v%d", ty_name(fn->vals[in->dst].repr.as_ty), in->a);
+          break;
+        case LIR_OBJ_FIELD_GET: {
+          const char *cf = (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
+                            fn->fields[in->u.field.field_id].c_field)
+                             ? fn->fields[in->u.field.field_id].c_field : "?";
+          buf_printf(b, "obj_field_get v%d.%s", in->a, cf);
+          break;
+        }
+        case LIR_OBJ_FIELD_SET: {
+          const char *cf = (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
+                            fn->fields[in->u.field.field_id].c_field)
+                             ? fn->fields[in->u.field.field_id].c_field : "?";
+          buf_printf(b, "obj_field_set v%d.%s, v%d", in->a, cf, in->b);
+          break;
+        }
+        case LIR_PTR_EQ:
+          buf_printf(b, "ptr_%s v%d, v%d", in->u.i ? "ne" : "eq", in->a, in->b);
           break;
         case LIR_LOOP_POLL:        buf_printf(b, "loop_poll(0x%x)", (unsigned)in->u.poll_flags); break;
         case LIR_EXC_POP:          buf_puts(b, "exc_pop"); break;

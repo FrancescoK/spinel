@@ -102,6 +102,30 @@ int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc) {
   return id;
 }
 
+int lir_add_field(LirFunc *fn, const LirFieldDesc *desc) {
+  for (int i = 0; i < fn->nfields; i++) {
+    const LirFieldDesc *f = &fn->fields[i];
+    if (f->recv_cid == desc->recv_cid &&
+        f->ivar_idx == desc->ivar_idx &&
+        f->check_frozen == desc->check_frozen &&
+        f->has_dyn_cls == desc->has_dyn_cls &&
+        f->is_opt == desc->is_opt &&
+        f->ivar_nilbit_idx == desc->ivar_nilbit_idx &&
+        ((!f->c_field && !desc->c_field) ||
+         (f->c_field && desc->c_field && strcmp(f->c_field, desc->c_field) == 0)) &&
+        ((!f->c_mark_field && !desc->c_mark_field) ||
+         (f->c_mark_field && desc->c_mark_field && strcmp(f->c_mark_field, desc->c_mark_field) == 0)))
+      return i;
+  }
+  SP_VEC_ENSURE(fn->fields, fn->cap_fields, fn->nfields + 1, 4);
+  int id = fn->nfields++;
+  LirFieldDesc *d = &fn->fields[id];
+  *d = *desc;
+  d->c_field = lir_strdup_opt(desc->c_field);
+  d->c_mark_field = lir_strdup_opt(desc->c_mark_field);
+  return id;
+}
+
 const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len) {
   SP_VEC_ENSURE(fn->owned_strs, fn->cap_owned_strs, fn->nowned_strs + 1, 4);
   char *cp = sp_xmalloc(len + 1);
@@ -139,6 +163,11 @@ void lir_func_free(LirFunc *fn) {
     free(fn->ctors[i].param_reprs);
   }
   free(fn->ctors);
+  for (int i = 0; i < fn->nfields; i++) {
+    free(fn->fields[i].c_field);
+    free(fn->fields[i].c_mark_field);
+  }
+  free(fn->fields);
   for (int i = 0; i < fn->nblocks; i++) {
     LirBlock *bb = &fn->blocks[i];
     free(bb->params);
@@ -354,6 +383,13 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_raise = 1;
       ef.protect_mask = LIR_PROT_A | LIR_PROT_B | LIR_PROT_C;
       return ef;
+    case LIR_HASH_HAS_KEY: {
+      int poly = (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.as_ty == TY_POLY_POLY_HASH);
+      ef.may_gc = poly ? 1 : 0;
+      ef.may_raise = (poly || (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
+      ef.protect_mask = poly ? (LIR_PROT_A | LIR_PROT_B) : 0;
+      return ef;
+    }
     case LIR_CALL_OP: {
       const BuiltinOp *row = in->u.bop.row;
       if (!row) { ef.may_gc = 1; ef.may_raise = 1; return ef; }
@@ -361,11 +397,17 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
                          !(row->flags & BOPF_RET_HANDLE));
       ef.may_gc = ((row->eff_flags & BOP_EFF_NO_GC) && !wraps_fresh) ? 0 : 1;
       ef.may_raise = (!(row->flags & BOPF_NO_RAISE) ||
-                      (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
+                      (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null) ||
+                      ((row->prim == BP_STR_INCLUDE || row->prim == BP_STR_END_WITH) &&
+                       in->b >= 0 && in->b < fn->nvals && !fn->vals[in->b].non_null)) ? 1 : 0;
       if (row->eff_flags & BOP_EFF_PROTECT_RECV) ef.protect_mask |= LIR_PROT_A;
       if (row->eff_flags & BOP_EFF_PROTECT_ARG0) ef.protect_mask |= LIR_PROT_B;
       return ef;
     }
+    case LIR_CALL_MATH:
+      ef.may_gc = 0;
+      ef.may_raise = in->u.math.may_raise ? 1 : 0;
+      return ef;
     case LIR_CALL_DIRECT:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -381,7 +423,20 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
         ef.may_raise = 1;
       return ef;
     case LIR_OBJ_CAST:
+    case LIR_PTR_EQ:
       return ef;
+    case LIR_OBJ_FIELD_GET:
+      if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
+        ef.may_raise = 1;
+      return ef;
+    case LIR_OBJ_FIELD_SET: {
+      int fz = (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
+                fn->fields[in->u.field.field_id].check_frozen);
+      ef.may_gc = fz ? 1 : 0;
+      ef.may_raise = (fz || (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
+      ef.protect_mask = fz ? (LIR_PROT_A | LIR_PROT_B) : 0;
+      return ef;
+    }
     case LIR_LOOP_POLL:
       ef.may_gc = in->u.poll_flags != 0;
       ef.may_raise = in->u.poll_flags != 0;
@@ -1101,6 +1156,18 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       }
       return NULL;
     }
+    case LIR_HASH_HAS_KEY: {
+      if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "hash_has_key arity error";
+      if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "hash_has_key dst must be bool";
+      if (av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
+        return "hash_has_key receiver is not a hash";
+      if (!lir_hash_key_repr_ok(bv->repr, ty_hash_key(av->repr.as_ty)))
+        return "hash_has_key key Repr mismatch";
+      if (!av->non_null && (!in->u.nil_msg || !in->u.nil_msg[0]))
+        return "hash_has_key nullable receiver missing selector";
+      return NULL;
+    }
     case LIR_CALL_DIRECT: {
       if (in->b != -1 || in->c_op != -1) return "call_direct unexpected operand";
       if (in->u.call.callee_id < 0 || in->u.call.callee_id >= fn->ncallees)
@@ -1141,8 +1208,11 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
     case LIR_CALL_OP: {
       const BuiltinOp *row = in->u.bop.row;
       if (!row || row->prim == BP_NONE || !av) return "bad call_op row or receiver";
-      int takes_arg = (row->prim == BP_STR_PLUS);
-      if (in->nargs != 0 || in->c_op != -1 || (takes_arg ? !bv : in->b != -1))
+      int takes_b = (row->prim == BP_STR_PLUS || row->prim == BP_STR_GETBYTE ||
+                     row->prim == BP_STR_SLICE || row->prim == BP_STR_INCLUDE ||
+                     row->prim == BP_STR_END_WITH);
+      int allow_c = (row->prim == BP_STR_SLICE);
+      if (in->nargs != 0 || (!allow_c && in->c_op != -1) || (takes_b ? !bv : in->b != -1))
         return "unexpected call_op operands";
       switch (row->prim) {
         case BP_ARR_LEN:
@@ -1181,6 +1251,38 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
           if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.as_ty != TY_STRING || av->repr.kind != RK_PTR)
             return "bad str.len call_op";
           return NULL;
+        case BP_FLOAT_TO_INT:
+          if (!dv || av->repr.kind != RK_SCALAR || av->repr.as_ty != TY_FLOAT)
+            return "bad float.to_i call_op";
+          if (!((dv->repr.kind == RK_SCALAR && dv->repr.as_ty == TY_INT) || dv->repr.kind == RK_BOXED))
+            return "bad float.to_i dst Repr";
+          return NULL;
+        case BP_STR_GETBYTE:
+          if (!dv || !bv || av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING ||
+              bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT ||
+              dv->repr.kind != RK_OPT || dv->repr.as_ty != TY_INT)
+            return "bad str.getbyte call_op";
+          if (!av->non_null && (!in->u.bop.nil_msg || !in->u.bop.nil_msg[0]))
+            return "str.getbyte nullable receiver missing selector";
+          return NULL;
+        case BP_STR_SLICE:
+          if (!dv || !bv || av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING ||
+              bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT ||
+              (cv && (cv->repr.kind != RK_SCALAR || cv->repr.as_ty != TY_INT)) ||
+              dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING || dv->non_null || !dv->repr.may_nil)
+            return "bad str.slice call_op";
+          if (!av->non_null && (!in->u.bop.nil_msg || !in->u.bop.nil_msg[0]))
+            return "str.slice nullable receiver missing selector";
+          return NULL;
+        case BP_STR_INCLUDE:
+        case BP_STR_END_WITH:
+          if (!dv || !bv || av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING ||
+              bv->repr.kind != RK_PTR || bv->repr.as_ty != TY_STRING ||
+              dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+            return "bad str.include/end_with call_op";
+          if (!av->non_null && (!in->u.bop.nil_msg || !in->u.bop.nil_msg[0]))
+            return "str.include/end_with nullable receiver missing selector";
+          return NULL;
         case BP_ZERO_TEMPLATE:
           if (!dv || !row->arg || av->repr.as_ty != row->recv)
             return "bad zero_template call_op";
@@ -1192,6 +1294,21 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         default:
           return "unsupported call_op primitive";
       }
+    }
+    case LIR_CALL_MATH: {
+      if (!dv || !av || in->c_op != -1 || in->nargs != 0)
+        return "call_math arity error";
+      if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT ||
+          av->repr.kind != RK_SCALAR || av->repr.as_ty != TY_FLOAT)
+        return "call_math requires float operands and dst";
+      int arity = 0;
+      if (in->u.math.op >= BMATH_SQRT && in->u.math.op <= BMATH_LOG10) arity = 1;
+      else if (in->u.math.op >= BMATH_ATAN2 && in->u.math.op <= BMATH_LOG_BASE) arity = 2;
+      if (arity == 0) return "unknown call_math op";
+      if (arity == 1 && in->b != -1) return "call_math unexpected second operand";
+      if (arity == 2 && (!bv || bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_FLOAT))
+        return "call_math missing/non-float second operand";
+      return NULL;
     }
     case LIR_OBJ_NEW: {
       if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1) return "bad obj_new";
@@ -1228,6 +1345,47 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         return "obj_cast cannot fabricate non_null";
       if (!av->non_null && av->repr.may_nil && !dv->repr.may_nil)
         return "obj_cast cannot drop may_nil";
+      return NULL;
+    case LIR_OBJ_FIELD_GET: {
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "obj_field_get arity error";
+      if (in->u.field.field_id < 0 || in->u.field.field_id >= fn->nfields)
+        return "bad obj_field_get descriptor";
+      const LirFieldDesc *fd = &fn->fields[in->u.field.field_id];
+      if (!fd->c_field || !fd->c_field[0]) return "obj_field_get missing c_field";
+      if (av->repr.kind != RK_PTR || av->repr.as_ty != fd->obj_ty)
+        return "obj_field_get receiver Repr mismatch";
+      if (!lir_repr_compat(dv->repr, fd->repr))
+        return "obj_field_get dst Repr mismatch";
+      if (!av->non_null && (!in->u.field.nil_msg || !in->u.field.nil_msg[0]))
+        return "obj_field_get nullable receiver missing selector";
+      return NULL;
+    }
+    case LIR_OBJ_FIELD_SET: {
+      if (in->dst >= 0 || !av || !bv || in->c_op != -1 || in->nargs != 0)
+        return "obj_field_set arity error";
+      if (in->u.field.field_id < 0 || in->u.field.field_id >= fn->nfields)
+        return "bad obj_field_set descriptor";
+      const LirFieldDesc *fd = &fn->fields[in->u.field.field_id];
+      if (!fd->c_field || !fd->c_field[0])
+        return "obj_field_set invalid descriptor";
+      if (av->repr.kind != RK_PTR || av->repr.as_ty != fd->obj_ty)
+        return "obj_field_set receiver Repr mismatch";
+      if (!lir_repr_compat(bv->repr, fd->repr))
+        return "obj_field_set value Repr mismatch";
+      if (!av->non_null && (!in->u.field.nil_msg || !in->u.field.nil_msg[0]))
+        return "obj_field_set nullable receiver missing selector";
+      return NULL;
+    }
+    case LIR_PTR_EQ:
+      if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0)
+        return "ptr_eq arity error";
+      if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "ptr_eq dst must be bool";
+      if (av->repr.kind != RK_PTR || bv->repr.kind != RK_PTR)
+        return "ptr_eq operands must be pointers";
+      if (in->u.i != 0 && in->u.i != 1)
+        return "ptr_eq invalid polarity";
       return NULL;
     case LIR_LOOP_POLL:
       if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
@@ -1910,10 +2068,22 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_ARRAY_SET:
         case LIR_ARRAY_PUSH:
         case LIR_HASH_GET:
+        case LIR_HASH_HAS_KEY:
           if (!fn->vals[in->a].non_null) ma = 1;
           break;
         case LIR_HASH_SET:
           if (!fn->vals[in->a].non_null || !in->u.skip_frozen) ma = 1;
+          break;
+        case LIR_OBJ_FIELD_GET:
+          if (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
+              (!fn->vals[in->a].non_null || fn->fields[in->u.field.field_id].is_opt))
+            ma = 1;
+          break;
+        case LIR_OBJ_FIELD_SET:
+          ma = 1;
+          if (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
+              fn->fields[in->u.field.field_id].is_opt)
+            mb = 1;
           break;
         case LIR_CALL_DIRECT:
         case LIR_OBJ_CLS_ID:
@@ -1922,7 +2092,8 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_CALL_OP: {
           const BuiltinOp *row = in->u.bop.row;
           if (!row || row->prim == BP_ZERO_TEMPLATE || !fn->vals[in->a].non_null) ma = 1;
-          if (row && row->prim == BP_STR_PLUS && in->b >= 0 && !fn->vals[in->b].non_null) mb = 1;
+          if (row && (row->prim == BP_STR_PLUS || row->prim == BP_STR_INCLUDE || row->prim == BP_STR_END_WITH) &&
+              in->b >= 0 && !fn->vals[in->b].non_null) mb = 1;
           break;
         }
         case LIR_ENSURE_ENTER:
@@ -2732,6 +2903,52 @@ int lir_verify_self_test(void) {
     fn->vals[v_c].repr.may_nil = 0;
     if (!lir_verify(fn)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#20c accepted dropping may_nil in obj_cast)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #21: LIR_OBJ_FIELD_GET/SET, LIR_PTR_EQ, LIR_CALL_MATH, LIR_HASH_HAS_KEY. */
+  {
+    Repr t_flt = lir_test_repr(TY_FLOAT, RK_SCALAR, 0, 0);
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    Repr t_bool = lir_test_repr(TY_BOOL, RK_SCALAR, 0, 0);
+    Repr t_o0 = lir_test_repr(ty_object(0), RK_PTR, 0, 1);
+    ScopeAbi mabi;
+    memset(&mabi, 0, sizeof mabi);
+    mabi.ret = t_flt;
+    mabi.takes_self = 1;
+    mabi.self_kind = SA_SELF_PTR;
+    LirFunc *fn = lir_func_new(NULL, mabi, 0);
+    LirFieldDesc fd = { .recv_cid = 0, .ivar_idx = 0, .obj_ty = ty_object(0),
+                        .repr = t_int, .ivar_nilbit_idx = -1, .c_field = "iv_x" };
+    int fid = lir_add_field(fn, &fd);
+    int b0 = lir_new_block(fn);
+    int vs = lir_new_val(fn, t_o0); fn->vals[vs].non_null = 1;
+    int vx = lir_new_val(fn, t_int);
+    int veq = lir_new_val(fn, t_bool);
+    int vf = lir_new_val(fn, t_flt);
+    int vr = lir_new_val(fn, t_flt);
+    lir_emit(fn, b0, LIR_LOAD_SELF, vs, 0);
+    LirInst *fg = lir_emit(fn, b0, LIR_OBJ_FIELD_GET, vx, 0); fg->a = vs; fg->u.field.field_id = fid;
+    LirInst *fs = lir_emit(fn, b0, LIR_OBJ_FIELD_SET, -1, 0); fs->a = vs; fs->b = vx; fs->u.field.field_id = fid;
+    LirInst *pe = lir_emit(fn, b0, LIR_PTR_EQ, veq, 0); pe->a = vs; pe->b = vs; pe->u.i = 0;
+    lir_emit(fn, b0, LIR_INT_TO_FLOAT, vf, 0)->a = vx;
+    LirInst *mc = lir_emit(fn, b0, LIR_CALL_MATH, vr, 0); mc->a = vf; mc->u.math.op = BMATH_SQRT; mc->u.math.may_raise = 1;
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = vr;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#21a valid field/ptr_eq/math)\n");
+      fails++;
+    }
+    mc->u.math.op = BMATH_ATAN2; /* 2-arg math op missing b */
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#21b accepted 2-arg math missing b)\n");
+      fails++;
+    }
+    mc->u.math.op = BMATH_SQRT;
+    fn->vals[vs].non_null = 0; /* nullable receiver missing nil_msg */
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#21c accepted nullable field_get missing nil_msg)\n");
       fails++;
     }
     lir_func_free(fn);

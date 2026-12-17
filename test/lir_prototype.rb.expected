@@ -217,3 +217,25 @@ v55_guard_gc2_match=true
 [:v55_nil_poly0, "nil", "base", "sub"]
 [:v55_sg, :base, :sub, :singleton]
 [:v55_reg, :base, :nme, :ae]
+v56_all_lir=true
+v56_gc2_match=true
+[:v56_attr, [42, 42, 2, "one", "two", "two"], [:rhs]]
+[:v56_sub, [99, "sub"]]
+[:v56_safe, [nil, nil], [1, 5], [:evaled]]
+[:v56_nil_err, true, [:before_nil]]
+[:v56_sd, [15, "hi", :k, 77]]
+[:v56_frozen, :fe]
+[:v56_eq, [true, false, true, false, true, true, false, false, false, true], [true, false, true, false, true, false, true, true, false, true]]
+[:v56_math, [1.7320508075688772, 5.0, 4.0, 3.0, 3.0, 0.0, 1.0, true, true]]
+[:v56_math_dom, :de]
+[:v56_conv, [7.0, -3]]
+[:v56_fderr, :fde]
+[:v56_str, ["e", "o", nil, "ell", nil, "he", 104, 111, nil, true, false, true, false]]
+[:v56_str_err, :te]
+[:v56_hkey, [true, false, true, true, true, false, true, true]]
+v56_guards_declined=true
+v56_guard_gc2_match=true
+[:v56_g_attr, 5, 60]
+[:v56_g_seq, true, false]
+[:v56_g_eq, true, false]
+[:v56_reg, true, false, [nil, 42], true, :nme, 2]
