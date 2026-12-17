@@ -342,7 +342,7 @@ static inline int cplan_is_plain_direct(const CallPlan *cp) {
          !cp->delegate && !cp->delegate_undef && !cp->method_call &&
          !cp->answers_receiver && !cp->vis_cell && !cp->closed &&
          !cp->absent && !cp->by_name &&
-         (cp->via == UC_INST || cp->via == UC_TOP || cp->via == UC_INCLUDED);
+         (cp->via == UC_INST || cp->via == UC_TOP || cp->via == UC_INCLUDED || cp->via == UC_CMETH);
 }
 /* The program's def a builtin's wrapper, method mi, stands for in place of
    the builtin where its Method is made (a reopen's def of the name), -1

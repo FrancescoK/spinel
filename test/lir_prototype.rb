@@ -1034,4 +1034,126 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v52ntrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v52nsrc, "-o", v52nbin, err: [:child, :out]], &:read)
   puts "v52_nil_ov_lir=#{v52ntrace.lines.any? { |l| l.include?('method v52_poly_nil? ') && l.include?('backend=lir') }}"
   puts IO.popen([v52nbin], &:read)
+
+  v53_fixture = <<~'RUBY'
+    V53_N = 10
+    V53_S = "hi" + "!"
+    V53_A = [3, 4, 5]
+    V53_NIL = nil
+
+    class V53Base
+      def self.v53_cm(x) = x + V53_N
+    end
+    class V53Sub < V53Base
+    end
+
+    # 1. String#+@, String#<< (incl self-append, nil TypeError, frozen FrozenError, frozen<<nil), squeeze/dump
+    def v53_str_ops(s)
+      m = +s
+      m << "!"
+      m << m
+      [s, m, m.squeeze]
+    end
+    def v53_str_append_nil(s, t)
+      s << t
+    end
+
+    # 2. Constant reads (incl TY_NIL) + class method direct calls (incl inherited subclass call)
+    def v53_const_cm(x)
+      [V53_N + x, V53_S.length, V53_A[1], V53_NIL, V53Base.v53_cm(x), V53Sub.v53_cm(x)]
+    end
+
+    # 3. InterpolatedStringNode (fold, scalars, nil, freshness, mid-mutation, rebind, adjacent, nested, enc compat)
+    def v53_interp_all(a, f, b, sym, s, n)
+      "#{a}-#{f}-#{b}-#{sym}-#{s}-#{n}"
+    end
+    def v53_interp_fresh(s)
+      y = "#{s}"
+      y << "!"
+      [s, y]
+    end
+    def v53_interp_mut(s)
+      "#{s}-#{(s << "b"; s)}"
+    end
+    def v53_interp_rebind(s)
+      "#{s}-#{(s = +"other"; s)}"
+    end
+    def v53_interp_adj(s)
+      "#{s}" "#{(s << "b"; s)}"
+    end
+    def v53_interp_nested(n)
+      "lit" "fold" + ":outer(#{"in:#{n}"})"
+    end
+    def v53_interp_enc_pair(a, b)
+      "#{a}#{b}"
+    end
+
+    # 4. Kernel#puts and Kernel#p (0, 1, 2+ args and return values)
+    def v53_io_puts(a, b)
+      r = puts(a, b)
+      r.nil?
+    end
+    def v53_io_p(x, y)
+      r1 = p(x)
+      r2 = p(x, y)
+      [r1, r2]
+    end
+
+    p [:v53_str, v53_str_ops("abbb")]
+    nerr = nil
+    begin; v53_str_append_nil(+"a", nil); rescue TypeError; nerr = :te; end
+    ferr = nil
+    begin; v53_str_append_nil("frozen", "x"); rescue FrozenError; ferr = :fe; end
+    fnerr = nil
+    begin; v53_str_append_nil("frozen", nil); rescue FrozenError; fnerr = :fe; rescue TypeError; fnerr = :te; end
+    p [:v53_str_err, nerr, ferr, fnerr]
+    p [:v53_const, v53_const_cm(7)]
+    p [:v53_interp, v53_interp_all(42, 1.5, true, :ok, "xy", nil)]
+    p [:v53_fresh, v53_interp_fresh(+"hi")]
+    p [:v53_mut, v53_interp_mut(+"a"), v53_interp_rebind(+"a"), v53_interp_adj(+"a")]
+    p [:v53_nested, v53_interp_nested(9)]
+    eerr = nil
+    begin; v53_interp_enc_pair(true ? "\u00e9" : nil, "\xFF".b); rescue Encoding::CompatibilityError; eerr = :ece; end
+    p [:v53_enc, eerr]
+    p [:v53_puts_ret, v53_io_puts("line1", 2)]
+    p [:v53_p_ret, v53_io_p(11, "z")]
+  RUBY
+  v53src = File.join(dir, "v53_slice.rb")
+  v53bin = File.join(dir, "v53_slice")
+  File.write(v53src, v53_fixture)
+  v53trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v53src, "-o", v53bin, err: [:child, :out]], &:read)
+  v53_all_lir = %w[v53_cm v53_str_ops v53_str_append_nil v53_const_cm
+                   v53_interp_all v53_interp_fresh v53_interp_mut v53_interp_rebind v53_interp_adj v53_interp_nested
+                   v53_io_puts v53_io_p].all? do |m|
+    v53trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v53_all_lir=#{v53_all_lir}"
+  v53out = IO.popen([v53bin], &:read)
+  v53gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v53bin], &:read)
+  puts "v53_gc2_match=#{v53out == v53gc2}"
+  puts v53out
+
+  v53_puts_ov_fixture = <<~'RUBY'
+    class V53PutsBase
+      def v53_puts_ov = puts(99)
+    end
+    class V53PutsSub < V53PutsBase
+      def puts(x) = [:sub_puts, x]
+    end
+    class V53UndefPuts
+      undef puts
+      def v53_puts_undef = puts(99)
+    end
+    p [:v53_puts_sub, V53PutsSub.new.v53_puts_ov]
+    V53UndefPuts.new.v53_puts_undef if ARGV.length > 999
+  RUBY
+  v53psrc = File.join(dir, "v53_puts_ov.rb")
+  v53pbin = File.join(dir, "v53_puts_ov")
+  File.write(v53psrc, v53_puts_ov_fixture)
+  v53ptrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v53psrc, "-o", v53pbin, err: [:child, :out]], &:read)
+  v53_puts_declined = %w[v53_puts_ov v53_puts_undef].all? do |m|
+    v53ptrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v53_puts_ov_declined=#{v53_puts_declined}"
+  puts IO.popen([v53pbin], &:read)
 end

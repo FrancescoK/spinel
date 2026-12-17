@@ -44,7 +44,13 @@ void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name) {
 int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
   for (int i = 0; i < fn->nslots; i++) {
     const LirSlotDesc *s = &fn->slots[i];
-    if (s->kind == desc->kind && s->cid == desc->cid && s->idx == desc->idx)
+    if (s->kind != desc->kind) continue;
+    if (s->kind == HK_CONST) {
+      if (s->c_name && desc->c_name && strcmp(s->c_name, desc->c_name) == 0)
+        return i;
+      continue;
+    }
+    if (s->cid == desc->cid && s->idx == desc->idx)
       return i;
   }
   SP_VEC_ENSURE(fn->slots, fn->cap_slots, fn->nslots + 1, 8);
@@ -60,7 +66,7 @@ int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
 
 int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc) {
   for (int i = 0; i < fn->ncallees; i++) {
-    if (fn->callees[i].mi == desc->mi) return i;
+    if (fn->callees[i].mi == desc->mi && fn->callees[i].self_cls_id == desc->self_cls_id) return i;
   }
   SP_VEC_ENSURE(fn->callees, fn->cap_callees, fn->ncallees + 1, 4);
   int id = fn->ncallees++;
@@ -94,6 +100,15 @@ int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc) {
     d->param_reprs = NULL;
   }
   return id;
+}
+
+const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len) {
+  SP_VEC_ENSURE(fn->owned_strs, fn->cap_owned_strs, fn->nowned_strs + 1, 4);
+  char *cp = sp_xmalloc(len + 1);
+  if (len > 0 && s) memcpy(cp, s, len);
+  cp[len] = '\0';
+  fn->owned_strs[fn->nowned_strs++] = cp;
+  return cp;
 }
 
 static void lir_edge_free(LirEdge *e) {
@@ -136,6 +151,8 @@ void lir_func_free(LirFunc *fn) {
   }
   free(fn->blocks);
   free(fn->vals);
+  for (int i = 0; i < fn->nowned_strs; i++) free(fn->owned_strs[i]);
+  free(fn->owned_strs);
   free(fn);
 }
 
@@ -296,6 +313,22 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     case LIR_UNBOX:
       ef.may_gc = 1;
       ef.may_raise = 1;
+      return ef;
+    case LIR_TO_S:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A;
+      return ef;
+    case LIR_STR_APPEND:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
+      return ef;
+    case LIR_KERNEL_PUTS:
+    case LIR_KERNEL_P:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = (in->a >= 0) ? LIR_PROT_A : 0;
       return ef;
     case LIR_ARRAY_ALLOC:
     case LIR_HASH_ALLOC:
@@ -734,6 +767,9 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, i
       break;
     case HK_GVAR:
       break;
+    case HK_CONST:
+      if (is_write) return "cannot store to const slot";
+      break;
     default:
       return "unsupported slot kind";
   }
@@ -929,6 +965,46 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
           dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
         return "predicate must produce bool";
       return NULL;
+    case LIR_TO_S:
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "to_s arity error";
+      if (dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING || !dv->repr.handle)
+        return "to_s dst must be String handle";
+      if (av->repr.kind == RK_SCALAR) {
+        TyKind at = av->repr.as_ty;
+        if (at != TY_INT && at != TY_FLOAT && at != TY_BOOL && at != TY_SYMBOL)
+          return "to_s unsupported scalar type";
+      }
+      else if (av->repr.kind == RK_OPT) {
+        TyKind at = av->repr.as_ty;
+        if (at != TY_INT && at != TY_FLOAT)
+          return "to_s unsupported opt type";
+      }
+      else if (av->repr.kind != RK_BOXED) {
+        return "to_s unsupported operand Repr";
+      }
+      return NULL;
+    case LIR_STR_APPEND:
+      if (in->dst >= 0 || !av || !bv || in->c_op != -1 || in->nargs != 0)
+        return "str_append arity error";
+      if (in->u.str_append_allow_nil > 2)
+        return "str_append invalid mode";
+      if (av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING || !av->repr.handle ||
+          bv->repr.kind != RK_PTR || bv->repr.as_ty != TY_STRING || !bv->repr.handle)
+        return "str_append requires String handle operands";
+      return NULL;
+    case LIR_KERNEL_PUTS:
+      if (in->dst >= 0 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "kernel_puts arity error";
+      if (in->a >= 0 && (!av || av->repr.kind != RK_BOXED))
+        return "kernel_puts operand must be RK_BOXED";
+      return NULL;
+    case LIR_KERNEL_P:
+      if (in->dst >= 0 || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "kernel_p arity error";
+      if (av->repr.kind != RK_BOXED)
+        return "kernel_p operand must be RK_BOXED";
+      return NULL;
     case LIR_ARRAY_ALLOC:
       if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
           dv->repr.kind != RK_PTR || !lir_is_supported_array_ty(in->u.alloc.ty) ||
@@ -1024,6 +1100,10 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (in->u.call.callee_id < 0 || in->u.call.callee_id >= fn->ncallees)
         return "bad call_direct callee descriptor";
       const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
+      if (cd->abi.takes_self_cls && cd->self_cls_id < 0)
+        return "call_direct takes_self_cls requires self_cls_id >= 0";
+      if (!cd->abi.takes_self_cls && cd->self_cls_id >= 0)
+        return "call_direct unexpected self_cls_id";
       if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_PTR) {
         if (!av || av->repr.kind != RK_PTR || av->repr.as_ty != cd->self_ty)
           return "call_direct self Repr mismatch";
@@ -1784,7 +1864,11 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_OPT_UNWRAP:
         case LIR_BOX:
         case LIR_UNBOX:
+        case LIR_TO_S:
           ma = 1;
+          break;
+        case LIR_STR_APPEND:
+          ma = 1; mb = 1;
           break;
         case LIR_STORE_SLOT:
           if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots &&
@@ -2540,6 +2624,45 @@ int lir_verify_self_test(void) {
     ps->b = bad;
     if (!lir_verify(fn)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#18b accepted String pushed into IntArrayArray)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #19: HK_CONST read-only slot + LIR_TO_S / LIR_STR_APPEND / LIR_KERNEL_PUTS / LIR_KERNEL_P. */
+  {
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    Repr t_str = lir_test_repr(TY_STRING, RK_PTR, 1, 0);
+    Repr t_box = lir_test_repr(TY_POLY, RK_BOXED, 0, 1);
+    ScopeAbi cabi;
+    memset(&cabi, 0, sizeof cabi);
+    cabi.ret = t_str;
+    LirFunc *fn = lir_func_new(NULL, cabi, 0);
+    LirSlotDesc cs;
+    memset(&cs, 0, sizeof cs);
+    cs.kind = HK_CONST; cs.cid = -1; cs.idx = 0; cs.ivar_nilbit_idx = -1;
+    cs.ty = TY_INT; cs.repr = t_int; cs.c_name = "cst_MAX";
+    int csid = lir_add_slot(fn, &cs);
+    int b0 = lir_new_block(fn);
+    int v_c = lir_new_val(fn, t_int);
+    int v_s = lir_new_val(fn, t_str); fn->vals[v_s].non_null = 1;
+    int v_a = lir_new_val(fn, t_str); fn->vals[v_a].non_null = 1;
+    int v_b = lir_new_val(fn, t_box);
+    LirInst *ld = lir_emit(fn, b0, LIR_LOAD_SLOT, v_c, 0); ld->u.slot_id = csid;
+    LirInst *ts = lir_emit(fn, b0, LIR_TO_S, v_s, 0); ts->a = v_c;
+    LirInst *ac = lir_emit(fn, b0, LIR_CONST_STR, v_a, 0); ac->u.str.bytes = ""; ac->u.str.len = 0; ac->u.str.frozen = 0;
+    LirInst *ap = lir_emit(fn, b0, LIR_STR_APPEND, -1, 0); ap->a = v_a; ap->b = v_s; ap->u.str_append_allow_nil = 1;
+    LirInst *bx = lir_emit(fn, b0, LIR_BOX, v_b, 0); bx->a = v_a;
+    LirInst *pt = lir_emit(fn, b0, LIR_KERNEL_PUTS, -1, 0); pt->a = v_b;
+    LirInst *kp = lir_emit(fn, b0, LIR_KERNEL_P, -1, 0); kp->a = v_b; kp->u.i = 1;
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = v_a;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#19a valid const/to_s/str_append/puts/p)\n");
+      fails++;
+    }
+    LirInst *st = lir_emit(fn, b0, LIR_STORE_SLOT, -1, 0); st->u.slot_id = csid; st->a = v_c;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#19b accepted store to HK_CONST)\n");
       fails++;
     }
     lir_func_free(fn);

@@ -165,3 +165,22 @@ v52_gc2_match=true
 [:v52_blank, :nme, false, :nme]
 v52_nil_ov_lir=true
 [:v52_nil_ov, false, false, false, false]
+v53_all_lir=true
+v53_gc2_match=true
+[:v53_str, ["abbb", "abbb!abbb!", "ab!ab!"]]
+[:v53_str_err, :te, :fe, :fe]
+[:v53_const, [17, 3, 4, nil, 17, 17]]
+[:v53_interp, "42-1.5-true-ok-xy-"]
+[:v53_fresh, ["hi", "hi!"]]
+[:v53_mut, "ab-ab", "a-other", "aab"]
+[:v53_nested, "litfold:outer(in:9)"]
+[:v53_enc, :ece]
+line1
+2
+[:v53_puts_ret, true]
+11
+11
+"z"
+[:v53_p_ret, [11, [11, "z"]]]
+v53_puts_ov_declined=true
+[:v53_puts_sub, [:sub_puts, 99]]

@@ -470,6 +470,66 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
         buf_printf(b, "if (SP_UNLIKELY(%s.nil)) sp_raise_cls(\"TypeError\", \"nil can't be coerced into %s\");\n  %s = %s.v;\n",
                    ra, av->repr.as_ty == TY_FLOAT ? "Float" : "Integer", rd, ra);
       break;
+    case LIR_TO_S: {
+      if (av->repr.kind == RK_BOXED) {
+        g_tu_poly_values = 1;
+        buf_printf(b, "{ int _sp_in = 0; %s = sp_interp_string(%s, &_sp_in); }\n", rd, ra);
+      }
+      else if (av->repr.kind == RK_OPT) {
+        if (av->repr.as_ty == TY_FLOAT)
+          buf_printf(b, "%s = sp_String_new_fresh(%s.nil ? sp_str_empty : sp_float_to_s(%s.v));\n", rd, ra, ra);
+        else
+          buf_printf(b, "%s = sp_String_new_fresh(%s.nil ? sp_str_empty : sp_int_to_s(%s.v));\n", rd, ra, ra);
+      }
+      else if (av->repr.as_ty == TY_INT) {
+        buf_printf(b, "%s = sp_String_new_fresh(sp_int_to_s(%s));\n", rd, ra);
+      }
+      else if (av->repr.as_ty == TY_FLOAT) {
+        buf_printf(b, "%s = sp_String_new_fresh(sp_float_to_s(%s));\n", rd, ra);
+      }
+      else if (av->repr.as_ty == TY_BOOL) {
+        buf_printf(b, "%s = sp_String_new_unfrozen(%s ? SPL(\"true\") : SPL(\"false\"));\n", rd, ra);
+      }
+      else if (av->repr.as_ty == TY_SYMBOL) {
+        buf_printf(b, "%s = sp_String_new_fresh(%s == (sp_sym)-1 ? sp_str_empty : sp_sym_to_s(%s));\n", rd, ra, ra);
+      }
+      else {
+        assert(0 && "unhandled LIR_TO_S operand");
+        abort();
+      }
+      break;
+    }
+    case LIR_STR_APPEND:
+      if (in->u.str_append_allow_nil == 2) {
+        buf_printf(b, "if (%s) { const char *_sp_t = sp_String_cstr(%s); "
+                      "if (!%s->binary && sp_str_is_binary(_sp_t)) sp_String_force_encoding(%s, 1); "
+                      "sp_String_append_bin(%s, _sp_t); }\n",
+                   rb, rb, ra, ra, ra);
+      }
+      else if (in->u.str_append_allow_nil == 1) {
+        if (bv->non_null) buf_printf(b, "sp_String_append_bin(%s, sp_String_cstr(%s));\n", ra, rb);
+        else buf_printf(b, "if (%s) sp_String_append_bin(%s, sp_String_cstr(%s));\n", rb, ra, rb);
+      }
+      else {
+        if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"<<\");\n  ", ra);
+        buf_printf(b, "if (SP_UNLIKELY(sp_String_is_immutable(%s))) sp_raise_frozen_str(%s->data);\n  ", ra, ra);
+        if (!bv->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_raise_cls(\"TypeError\", \"no implicit conversion of nil into String\");\n  ", rb);
+        buf_printf(b, "{ sp_String *_sp_sa = %s; sp_String_concat_multi(%s, 1, &_sp_sa); }\n", rb, ra);
+      }
+      break;
+    case LIR_KERNEL_PUTS:
+      if (in->a < 0) {
+        buf_puts(b, "putchar('\\n');\n");
+      }
+      else {
+        g_tu_poly_values = 1;
+        buf_printf(b, "sp_poly_puts(%s);\n", ra);
+      }
+      break;
+    case LIR_KERNEL_P:
+      g_tu_poly_values = 1;
+      buf_printf(b, "sp_p_line(sp_poly_inspect(%s));%s\n", ra, in->u.i ? " fflush(stdout);" : "");
+      break;
     case LIR_ARRAY_ALLOC: {
       TyKind at = in->u.alloc.ty;
       const char *k = lir_arr_cname(at);
@@ -549,7 +609,12 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       if (in->dst >= 0 && !cd->abi.ret_void) buf_printf(b, "%s = ", rd);
       buf_printf(b, "%s(", cd->c_name);
       int first = 1;
+      if (cd->abi.takes_self_cls) {
+        buf_printf(b, "((sp_Class){%d})", cd->self_cls_id);
+        first = 0;
+      }
       if (cd->abi.takes_self) {
+        if (!first) buf_puts(b, ", ");
         buf_puts(b, cd->abi.self_kind == SA_SELF_NIL ? "0" : ra);
         first = 0;
       }
@@ -847,6 +912,7 @@ static void lir_dump_slot(const LirFunc *fn, int slot_id, Buf *b) {
     case HK_LOCAL: buf_printf(b, "local#%d(%s)", sl->idx, dn); break;
     case HK_IVAR:  buf_printf(b, "ivar#%d.%d(%s)", sl->cid, sl->idx, dn); break;
     case HK_GVAR:  buf_printf(b, "gvar#%d($%s)", sl->idx, dn); break;
+    case HK_CONST: buf_printf(b, "const(%s)", dn); break;
     default:       buf_puts(b, "slot?"); break;
   }
 }
@@ -933,6 +999,12 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_OPT_UNWRAP:    buf_printf(b, "opt_unwrap v%d", in->a); break;
         case LIR_IS_NIL:        buf_printf(b, "is_nil v%d", in->a); break;
         case LIR_TRUTHY:        buf_printf(b, "truthy v%d", in->a); break;
+        case LIR_TO_S:          buf_printf(b, "to_s v%d", in->a); break;
+        case LIR_STR_APPEND:    buf_printf(b, "str_append%s v%d, v%d",
+                                           in->u.str_append_allow_nil == 2 ? "_enc" :
+                                           in->u.str_append_allow_nil == 1 ? "_nil" : "", in->a, in->b); break;
+        case LIR_KERNEL_PUTS:   if (in->a < 0) buf_puts(b, "kernel_puts"); else buf_printf(b, "kernel_puts v%d", in->a); break;
+        case LIR_KERNEL_P:      buf_printf(b, "kernel_p%s v%d", in->u.i ? "_flush" : "", in->a); break;
         case LIR_ARRAY_ALLOC:   buf_printf(b, "array_alloc(%s, cap=%d)", ty_name(in->u.alloc.ty), in->u.alloc.cap); break;
         case LIR_ARRAY_GET:     buf_printf(b, "array_get%s v%d, v%d", in->u.get.opt ? "_opt" : "", in->a, in->b); break;
         case LIR_ARRAY_SET:     buf_printf(b, "array_set v%d, v%d, v%d", in->a, in->b, in->c_op); break;

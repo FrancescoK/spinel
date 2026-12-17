@@ -97,6 +97,7 @@ typedef struct {
   char *c_name;             /* C function symbol (mc_method) */
   ScopeAbi abi;             /* settled callee ABI */
   TyKind self_ty;           /* expected receiver TyKind when SA_SELF_PTR */
+  int self_cls_id;          /* leading sp_Class id when abi.takes_self_cls, else -1 */
   int nparams;
   Repr *param_reprs;        /* [nparams] expected parameter Reprs */
 } LirCalleeDesc;
@@ -134,6 +135,8 @@ typedef enum {
   LIR_OPT_UNWRAP,   /* sp_oint -> sp_int / sp_ofloat -> sp_float (raises on nil) */
   LIR_IS_NIL,       /* unified nil test over Repr (RK_OPT, RK_PTR, RK_BOXED, TY_NIL, RK_SCALAR) */
   LIR_TRUTHY,       /* any LirVal -> sp_bool */
+  LIR_TO_S,         /* scalar/boxed/nil -> fresh TY_STRING handle (interpolation / display) */
+  LIR_STR_APPEND,   /* append TY_STRING b onto mutable TY_STRING a (u.str_append_allow_nil) */
   /* containers (atomic alloc + element ops; no macro-instructions) */
   LIR_ARRAY_ALLOC,  /* allocate empty typed or poly Array (u.alloc.ty, u.alloc.cap) */
   LIR_ARRAY_GET,    /* a[b] (u.get.opt=1 -> RK_OPT for Int/Float) */
@@ -147,6 +150,8 @@ typedef enum {
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
   LIR_LOOP_POLL,    /* safepoint / finalizer / signal poll (u.poll_flags) */
+  LIR_KERNEL_PUTS,  /* Kernel#puts one boxed value (or a=-1 for bare newline) */
+  LIR_KERNEL_P,     /* Kernel#p one boxed value (u.i=1 flushes stdout after write) */
   /* exception & cleanup region primitives */
   LIR_EXC_POP,      /* pop active exception handler frame on normal/return exit */
   LIR_EXC_LAND,     /* catch entry: pop handler frame and restore GC/rescue watermarks */
@@ -187,6 +192,7 @@ typedef struct {
     struct { TyKind ty; int cap; } alloc;                             /* ARRAY_ALLOC */
     struct { unsigned char opt; const char *nil_msg; } get;           /* ARRAY_GET, HASH_GET */
     unsigned char skip_frozen; /* HASH_SET (1 => fresh LIR_HASH_ALLOC literal init) */
+    unsigned char str_append_allow_nil; /* STR_APPEND (0 => String#<< TypeError, 1 => interp nil->"", 2 => interp first-enc nil->"") */
     const char *nil_msg;  /* OPT_UNWRAP / ARRAY_PUSH selector name */
     struct { int callee_id; const char *name; } call;                 /* CALL_DIRECT */
     struct {
@@ -262,6 +268,8 @@ typedef struct {
   int nvals, cap_vals;
   LirBlock *blocks;
   int nblocks, cap_blocks;
+  char **owned_strs;
+  int nowned_strs, cap_owned_strs;
 } LirFunc;
 
 /* Separated physical frame & expression-inlining plan (computed and verified
@@ -286,6 +294,7 @@ void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name);
 int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc);
 int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc);
 int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc);
+const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len);
 int lir_new_block(LirFunc *fn);
 int lir_block_add_param(LirFunc *fn, int bb_id, Repr repr);
 int lir_new_val(LirFunc *fn, Repr repr);
