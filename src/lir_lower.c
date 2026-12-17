@@ -178,6 +178,16 @@ static int lir_new_val_ty(LirBuild *b, TyKind t) {
   return lir_new_val(b->fn, lir_val_repr(repr_storage(b->c, t)));
 }
 
+/* Freeze the path from an actual class to the declared receiver or parameter. */
+static void snapshot_ancestry(LirBuild *b, int child, int ancestor) {
+  while (child >= 0 && child != ancestor) {
+    int parent = b->c->classes[child].parent;
+    if (parent < 0) break;
+    lir_record_parent(b->fn, child, parent);
+    child = parent;
+  }
+}
+
 static int lower_coerce(LirBuild *b, int vid, Repr want, int node);
 static int lower_const_nil_as(LirBuild *b, Repr r, int node);
 
@@ -269,6 +279,7 @@ static int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
     if (is_descendant(b->c, hcid, wcid) &&
         comp_class_is_plain_heap_obj(b->c, hcid) && !class_is_builtin_reopen(b->c, hcid) &&
         comp_class_is_plain_heap_obj(b->c, wcid) && !class_is_builtin_reopen(b->c, wcid)) {
+      snapshot_ancestry(b, hcid, wcid);
       Repr dst_r = want;
       if (!b->fn->vals[vid].non_null && have.may_nil) dst_r.may_nil = 1;
       int d = lir_new_val(b->fn, dst_r);
@@ -1832,6 +1843,8 @@ static int lower_obj_cast(LirBuild *b, int rv, int target_cid, int node) {
   Repr tr = lir_val_repr(repr_storage(b->c, ty_object(target_cid)));
   if (b->fn->vals[rv].repr.kind == RK_PTR && b->fn->vals[rv].repr.as_ty == tr.as_ty)
     return rv;
+  int source = ty_object_class(b->fn->vals[rv].repr.as_ty);
+  if (is_descendant(b->c, source, target_cid)) snapshot_ancestry(b, source, target_cid);
   tr.may_nil = b->fn->vals[rv].non_null ? 0 : 1;
   int d = lir_new_val(b->fn, tr);
   b->fn->vals[d].non_null = b->fn->vals[rv].non_null;
@@ -1941,6 +1954,7 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
       int u = sw.by_class[k];
       if (u <= 0) continue;
       LirSwitchCase *cs = &st->cases[st->ncases++];
+      snapshot_ancestry(b, k, cid);
       cs->key = k;
       lir_edge_set(&cs->edge, arms[u].bb, NULL, 0);
     }

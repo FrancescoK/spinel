@@ -112,6 +112,9 @@ typedef struct {
   Repr *param_reprs;        /* [nparams] expected initialize parameter Reprs */
 } LirCtorDesc;
 
+/* Only parent links used by casts in this method. No Compiler access during verification. */
+typedef struct { int child, parent; } LirParent;
+
 /* Frozen method-local object field descriptor for plain attr_reader/attr_writer
    and Struct/Data member accesses (snapshotted during lowering). */
 typedef struct {
@@ -290,6 +293,8 @@ typedef struct {
   int ncallees, cap_callees;
   LirCtorDesc *ctors;
   int nctors, cap_ctors;
+  LirParent *parents;
+  int nparents, cap_parents;
   LirFieldDesc *fields;
   int nfields, cap_fields;
   LirVal *vals;
@@ -322,6 +327,8 @@ void lir_set_local_cname(LirFunc *fn, int idx, const char *c_name);
 int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc);
 int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc);
 int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc);
+void lir_record_parent(LirFunc *fn, int child, int parent);
+int lir_subtype(const LirFunc *fn, int child, int ancestor);
 int lir_add_field(LirFunc *fn, const LirFieldDesc *desc);
 const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len);
 int lir_new_block(LirFunc *fn);

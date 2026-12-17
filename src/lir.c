@@ -102,6 +102,24 @@ int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc) {
   return id;
 }
 
+void lir_record_parent(LirFunc *fn, int child, int parent) {
+  for (int i = 0; i < fn->nparents; i++)
+    if (fn->parents[i].child == child && fn->parents[i].parent == parent) return;
+  SP_VEC_ENSURE(fn->parents, fn->cap_parents, fn->nparents + 1, 4);
+  fn->parents[fn->nparents++] = (LirParent){ child, parent };
+}
+
+int lir_subtype(const LirFunc *fn, int child, int ancestor) {
+  for (int depth = 0; depth <= fn->nparents; depth++) {
+    if (child == ancestor) return 1;
+    int i = 0;
+    while (i < fn->nparents && fn->parents[i].child != child) i++;
+    if (i == fn->nparents) break;
+    child = fn->parents[i].parent;
+  }
+  return 0;
+}
+
 int lir_add_field(LirFunc *fn, const LirFieldDesc *desc) {
   for (int i = 0; i < fn->nfields; i++) {
     const LirFieldDesc *f = &fn->fields[i];
@@ -167,6 +185,7 @@ void lir_func_free(LirFunc *fn) {
     free(fn->fields[i].c_field);
     free(fn->fields[i].c_mark_field);
   }
+  free(fn->parents);
   free(fn->fields);
   for (int i = 0; i < fn->nblocks; i++) {
     LirBlock *bb = &fn->blocks[i];
@@ -1435,9 +1454,42 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
 
 /* Cooper-Harvey-Kennedy immediate dominators over RPO (O(V+E)).
    Returns NULL on valid graph, or a static error string on the first violation. */
+/* A narrowing cast belongs to a class switch arm. Every incoming edge must
+   prove the target for this exact SSA receiver. A default edge proves nothing. */
+static int lir_cast_proven(const LirFunc *fn, const LirInst *in, int bi, const int *off,
+                           const int *pred, const LirInst *const *defs) {
+  int from = ty_object_class(fn->vals[in->a].repr.as_ty);
+  int to = ty_object_class(fn->vals[in->dst].repr.as_ty);
+  if (lir_subtype(fn, from, to)) return 1;
+  if (bi == 0 || !lir_subtype(fn, to, from) || off[bi] == off[bi+1]) return 0;
+  int last = -1;
+  for (int i = off[bi]; i < off[bi+1]; i++) {
+    if (pred[i] == last) continue;
+    last = pred[i];
+    const LirTerm *t = &fn->blocks[last].term;
+    if (t->kind != LIR_TERM_SWITCH || t->edge.target == bi ||
+        t->cond < 0 || t->cond >= fn->nvals) return 0;
+    const LirInst *tag = defs[t->cond];
+    if (!tag || tag->op != LIR_OBJ_CLS_ID || tag->a != in->a) return 0;
+    for (int k = 0; k < t->ncases; k++) {
+      if (t->cases[k].edge.target != bi) continue;
+      long long key = t->cases[k].key;
+      if (key < 0 || key > INT_MAX || !lir_subtype(fn, (int)key, to)) return 0;
+    }
+  }
+  return 1;
+}
+
 const char *lir_verify(const LirFunc *fn) {
   if (!fn || fn->nblocks <= 0) return "empty function";
   if (fn->blocks[0].nparams != 0) return "entry block has parameters";
+  for (int i = 0; i < fn->nparents; i++) {
+    LirParent p = fn->parents[i];
+    if (p.child < 0 || p.parent < 0 || lir_subtype(fn, p.parent, p.child))
+      return "invalid class parent";
+    for (int j = 0; j < i; j++)
+      if (fn->parents[j].child == p.child) return "ambiguous class parent";
+  }
   for (int i = 0; i < fn->nfields; i++) {
     const LirFieldDesc *fd = &fn->fields[i];
     if (fd->ivar_idx < 0 || !ty_is_object(fd->obj_ty) ||
@@ -1621,6 +1673,8 @@ const char *lir_verify(const LirFunc *fn) {
         err = "operand b does not dominate use";
       else if (in->c_op >= 0 && !lir_use_dominates(fn, in->c_op, bi, ii, def_bb, def_pos, idom))
         err = "operand c does not dominate use";
+      else if (in->op == LIR_OBJ_CAST && !lir_cast_proven(fn, in, bi, pred_off, pred_data, def_inst))
+        err = "object cast lacks ancestry or matching class guard";
       for (int k = 0; k < in->nargs && !err; k++)
         if (!lir_use_dominates(fn, in->args[k], bi, ii, def_bb, def_pos, idom))
           err = "call argument does not dominate use";
@@ -2906,6 +2960,11 @@ int lir_verify_self_test(void) {
     LirInst *ci = lir_emit(fn, b0, LIR_OBJ_CLS_ID, v_k, 0); ci->a = v_c; ci->u.nil_msg = "foo";
     fn->blocks[b0].term.kind = LIR_TERM_RET;
     fn->blocks[b0].term.ret_val = v_k;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#20 accepted unrelated object cast)\n");
+      fails++;
+    }
+    lir_record_parent(fn, 0, 1);
     if (lir_verify(fn) != NULL) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#20a valid obj_cast/obj_cls_id)\n");
       fails++;
@@ -2962,6 +3021,18 @@ int lir_verify_self_test(void) {
       fails++;
     }
     mc->u.math.op = BMATH_SQRT;
+    if (!lir_inst_effects(fn, mc).may_raise) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#21d sqrt missing exceptional effect)\n");
+      fails++;
+    }
+    fn->fields[fid].is_opt = 1;
+    fn->fields[fid].ivar_nilbit_idx = 0;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#21e accepted scalar field with nil bit)\n");
+      fails++;
+    }
+    fn->fields[fid].is_opt = 0;
+    fn->fields[fid].ivar_nilbit_idx = -1;
     fn->vals[vs].non_null = 0; /* nullable receiver missing nil_msg */
     if (!lir_verify(fn)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#21c accepted nullable field_get missing nil_msg)\n");
