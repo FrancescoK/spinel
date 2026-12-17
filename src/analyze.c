@@ -28387,6 +28387,10 @@ int sb_proc_only_literal(Compiler *c, int v, int depth) {
   if (vk != NK_LocalVariableReadNode) return 0;
   const char *vn = nt_str(nt, v, "name");
   Scope *vs = vn ? comp_scope_of(c, v) : NULL;
+  /* A parameter has an incoming value even when all local writes
+     are lambdas. A conditional write may leave that value intact. */
+  LocalVar *lv = vs ? scope_local(vs, vn) : NULL;
+  if (lv && (lv->is_param || lv->is_block_param)) return 0;
   int saw = 0;
   for (int w = vs ? comp_lvw_first_sc(c, (int)(vs - c->scopes), vn) : -1; w >= 0; w = comp_lvw_next_sc(c, w)) {
     if (comp_scope_of(c, w) != vs || !nt_str(nt, w, "name") || !sp_streq(nt_str(nt, w, "name"), vn)) continue;

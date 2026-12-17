@@ -39,3 +39,14 @@ fn = method(:read_back).to_proc
 p forward(fn, "x")
 p forward(fn, nil)
 p forward(fn, 3.8)
+
+p [method(:number)].first.call(maybe(1)) { nil }
+p [method(:number)].first.call(maybe(-1)) { nil }
+
+def identity(x) = x
+identity(1)
+def invoke(f, x, flag)
+  f = ->(v) { v } if flag
+  f.yield(x)
+end
+p invoke(method(:identity).to_proc, "s", false)
