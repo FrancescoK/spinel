@@ -1,0 +1,56 @@
+Earlier draft d89ce2bd29
+redo.rb Ruby "5\n"
+  default PASS / PASS
+  once=lir
+  LIR FAIL "0\n"  / FAIL "0\n"
+range-each.rb Ruby "[43]\n[42]\ntrue\n"
+  default FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+  mapped=lir filtered=lir includes_any=reason=call-block __enum_any?__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+array-each.rb Ruby "42\n[2, 3]\n"
+  default PASS / PASS
+  indexed=reason=local-slot mapped=lir __enum_each_with_index__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR PASS / PASS
+iterations.rb Ruby "[99, 3]\n9\n[10, 11, 12]\n21\n5\n7\n3\n"
+  default PASS / PASS
+  shadow=lir captured=lir locals=lir block_local=lir simple=lir append=lir implicit=reason=iter-blk-params
+  LIR PASS / PASS
+Updated draft 86c5511cfb
+redo.rb Ruby "5\n"
+  default PASS / PASS
+  once=lir
+  LIR PASS / PASS
+range-each.rb Ruby "[43]\n[42]\ntrue\n"
+  default FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+  mapped=lir filtered=lir includes_any=reason=call-block __enum_any?__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+array-each.rb Ruby "42\n[2, 3]\n"
+  default PASS / PASS
+  indexed=reason=local-slot mapped=lir __enum_each_with_index__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR PASS / PASS
+iterations.rb Ruby "[99, 3]\n9\n[10, 11, 12]\n21\n5\n7\n3\n"
+  default PASS / PASS
+  shadow=lir captured=lir locals=lir block_local=lir simple=lir append=lir implicit=reason=iter-blk-params
+  LIR PASS / PASS
+Updated draft nullable Array
+nullable-map.rb Ruby "[2, 3]\n[2, 3]\nnil\n:map\n"
+  default PASS / PASS
+  initialize=lir safe_list=lir strict_list=lir
+  LIR PASS / PASS
+Experiment with iterator.patch
+redo.rb Ruby "5\n"
+  default PASS / PASS
+  once=lir
+  LIR PASS / PASS
+range-each.rb Ruby "[43]\n[42]\ntrue\n"
+  default FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+  mapped=reason=call-block filtered=reason=call-block includes_any=reason=call-block __enum_any?__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR FAIL "[2, 3]\n[]\ntrue\n"  / FAIL "[2, 3]\n[]\ntrue\n"
+array-each.rb Ruby "42\n[2, 3]\n"
+  default PASS / PASS
+  indexed=reason=local-slot mapped=lir __enum_each_with_index__0=reason=entry-yield __enum_to_a=reason=call-block each#pf=reason=entry-yield
+  LIR PASS / PASS
+iterations.rb Ruby "[99, 3]\n9\n[10, 11, 12]\n21\n5\n7\n3\n"
+  default PASS / PASS
+  shadow=lir captured=lir locals=lir block_local=lir simple=lir append=lir implicit=reason=iter-blk-params
+  LIR PASS / PASS

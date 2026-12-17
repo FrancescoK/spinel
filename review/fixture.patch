@@ -1,0 +1,83 @@
+--- a/test/lir_prototype.rb
++++ b/test/lir_prototype.rb
+@@ -1288,6 +1288,40 @@
+     nm2 = nil
+     begin; v54_nil_times(true ? nil : 1); rescue NoMethodError => e; nm2 = e.message.include?("times"); end
+     p [:v54_nil_sel, nm1, nm2]
++    class V54MaybeItems
++      def initialize(flag)
++        @items = [1,2] if flag
++      end
++      def v54_safe_list
++        @items&.map { |x| x + 1 }
++      end
++      def v54_strict_list
++        @items.map { |x| x + 1 }
++      end
++    end
++    full = V54MaybeItems.new(true)
++    empty = V54MaybeItems.new(false)
++    p full.v54_safe_list, full.v54_strict_list, empty.v54_safe_list
++    begin
++      p empty.v54_strict_list
++    rescue NoMethodError => e
++      p e.name
++    end
++
++    def v54_poly_safe(flag)
++      a = flag ? [10, 20] : nil
++      a&.map { |x| x + 1 }
++    end
++    def v54_poly_strict(flag)
++      a = flag ? [1] : nil
++      a.map { |x| x }
++    end
++    p v54_poly_safe(true), v54_poly_safe(false), v54_poly_strict(true)
++    begin
++      v54_poly_strict(false)
++    rescue NoMethodError => e
++      p e.name
++    end
+   RUBY
+   v54src = File.join(dir, "v54_slice.rb")
+   v54bin = File.join(dir, "v54_slice")
+@@ -1295,10 +1329,14 @@
+   v54trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54src, "-o", v54bin, err: [:child, :out]], &:read)
+   v54_all_lir = %w[v54_times_basic v54_times_ctrl v54_upto_downto v54_int_bounds
+                    v54_range_iters v54_arr_each_mut v54_arr_each_redo v54_arr_map
+-                   v54_safe_map v54_arr_select_reject v54_nil_map v54_nil_times].all? do |m|
++                   v54_safe_map v54_arr_select_reject v54_nil_map v54_nil_times v54_safe_list v54_strict_list].all? do |m|
+     v54trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+   end
+   puts "v54_all_lir=#{v54_all_lir}"
++  v54_poly_declined = %w[v54_poly_safe v54_poly_strict].all? do |m|
++    v54trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy reason=call-block") }
++  end
++  puts "v54_poly_declined=#{v54_poly_declined}"
+   v54out = IO.popen([v54bin], &:read)
+   v54gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v54bin], &:read)
+   puts "v54_gc2_match=#{v54out == v54gc2}"
+--- a/test/lir_prototype.rb.expected
++++ b/test/lir_prototype.rb.expected
+@@ -185,6 +185,7 @@
+ v53_puts_ov_declined=true
+ [:v53_puts_sub, [:sub_puts, 99]]
+ v54_all_lir=true
++v54_poly_declined=true
+ v54_gc2_match=true
+ [:v54_times, [0, 0], [-3, 0], [4, 6]]
+ [:v54_times_ctrl, [:stopped, 99, [[0, 1], [2, 1], [20, 2], [3, 1]]]]
+@@ -197,5 +198,13 @@
+ [:v54_safe_map, [11, 21], nil]
+ [:v54_sel_rej, [[2, 4], [1, 4]]]
+ [:v54_nil_sel, true, true]
++[2, 3]
++[2, 3]
++nil
++:map
++[11, 21]
++nil
++[1]
++:map
+ v54_reopen_declined=true
+ [:v54_reopen, [:reopened_times, :reopened_map]]

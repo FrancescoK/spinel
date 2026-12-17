@@ -1,0 +1,100 @@
+--- a/src/lir.c
++++ b/src/lir.c
+@@ -989,6 +989,12 @@
+         return "str_append arity error";
+       if (in->u.str_append_allow_nil > 2)
+         return "str_append invalid mode";
++      if (in->u.str_append_allow_nil) {
++        const LirInst *init=def_inst[in->a];
++        if (!init || init->op!=LIR_CONST_STR || init->u.str.frozen ||
++            init->u.str.len!=0 || !av->non_null)
++          return "interpolation requires mutable empty buffer";
++      }
+       if (av->repr.kind != RK_PTR || av->repr.as_ty != TY_STRING || !av->repr.handle ||
+           bv->repr.kind != RK_PTR || bv->repr.as_ty != TY_STRING || !bv->repr.handle)
+         return "str_append requires String handle operands";
+@@ -1237,6 +1243,56 @@
+       return NULL;
+   }
+   return "unknown instruction op";
++}
++
++/* Run after dominance and edge validation. In this structured subset a
++   handler's own unwind target is its parent, so a block's entry label
++   identifies the complete active try stack. */
++static const char *check_handlers(const LirFunc *fn, const unsigned char *seen) {
++  if (fn->blocks[0].unwind_bb != -1) return "entry in protected region";
++  for (int bi=0; bi<fn->nblocks; ++bi) {
++    if (!seen[bi]) continue;
++    const LirBlock *b=&fn->blocks[bi];
++    int active=b->unwind_bb;
++    for (int i=0; i<b->ninsts; ++i) {
++      LirOp op=b->insts[i].op;
++      if (op==LIR_EXC_LAND && (i!=0 || bi==0))
++        return "unexpected landing";
++      if (op==LIR_EXC_POP) {
++        if (active<0) return "exception stack underflow";
++        active=fn->blocks[active].unwind_bb;
++      }
++    }
++    const LirTerm *t=&b->term;
++    switch (t->kind) {
++      case LIR_TERM_RET:
++      case LIR_TERM_RET_VOID:
++        if (active!=-1) return "return leaves handler installed";
++        break;
++      case LIR_TERM_TRY: {
++        const LirBlock *land=&fn->blocks[t->else_edge.target];
++        if (!land->ninsts || land->insts[0].op!=LIR_EXC_LAND ||
++            land->unwind_bb!=active)
++          return "missing landing or inconsistent parent";
++        active=t->else_edge.target;
++        break;
++      }
++      default: break;
++    }
++    int edges=t->kind==LIR_TERM_SWITCH ? t->ncases+1 :
++              t->kind==LIR_TERM_BRANCH ? 2 :
++              (t->kind==LIR_TERM_JMP || t->kind==LIR_TERM_TRY);
++    for (int j=0; j<edges; ++j) {
++      int target=j==0 ? t->edge.target :
++                 t->kind==LIR_TERM_BRANCH ? t->else_edge.target :
++                 t->cases[j-1].edge.target;
++      const LirBlock *dst=&fn->blocks[target];
++      if (dst->unwind_bb!=active) return "unwind target disagrees with active handler";
++      if (dst->ninsts && dst->insts[0].op==LIR_EXC_LAND)
++        return "ordinary edge enters landing";
++    }
++  }
++  return NULL;
+ }
+
+ /* Cooper-Harvey-Kennedy immediate dominators over RPO (O(V+E)).
+@@ -1484,6 +1540,7 @@
+     }
+   }
+
++  if (!err) err = check_handlers(fn, seen);
+   free(idom);
+   free(pred_cur);
+   free(pred_data);
+@@ -2066,6 +2123,19 @@
+         err = "frame home C storage type mismatch";
+     }
+   }
++  for (int bi=0; bi<fn->nblocks && !err; ++bi) {
++    const LirBlock *b=&fn->blocks[bi];
++    for (int i=0; i<b->ninsts; ++i) {
++      const LirInst *in=&b->insts[i];
++      int v=in->dst;
++      if (v<0 || !plan->inlined[v]) continue;
++      if (fn->vals[v].needs_root || plan->def_inst[v]!=in ||
++          !(lir_inst_is_pure_const(in) || lir_inst_is_pure_inline_op(fn,in))) {
++        err="invalid inline producer";
++        break;
++      }
++    }
++  }
+   /* Every member of a shared home (including the canonical home itself!) must be
+      an instruction-defined, non-inlined, non-aliased intra-block value with a
+      valid interval [def_ii, end_ii). */

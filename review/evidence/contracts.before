@@ -1,0 +1,8 @@
+built-in failures: 0
+protected (control): ACCEPTED, held.needs_root=1
+unwind missing: ACCEPTED, held.needs_root=0
+pop missing: ACCEPTED, held.needs_root=1
+landing missing: ACCEPTED, held.needs_root=1
+force-inline collecting producer: ACCEPTED, held.needs_root=1
+builder (control): ACCEPTED
+frozen interpolation destination: ACCEPTED

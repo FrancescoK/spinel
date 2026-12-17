@@ -1,0 +1,2 @@
+spinel flat 8000 2
+spinel guarded 8000 2

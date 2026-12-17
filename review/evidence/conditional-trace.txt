@@ -1,0 +1,12 @@
+method v54_times_basic entry=sp_v54_times_basic backend=lir reason=-
+method v54_times_ctrl entry=sp_v54_times_ctrl backend=lir reason=-
+method v54_upto_downto entry=sp_v54_upto_downto backend=lir reason=-
+method v54_int_bounds entry=sp_v54_int_bounds backend=lir reason=-
+method v54_range_iters entry=sp_v54_range_iters backend=lir reason=-
+method v54_arr_each_mut entry=sp_v54_arr_each_mut backend=lir reason=-
+method v54_arr_each_redo entry=sp_v54_arr_each_redo backend=lir reason=-
+method v54_arr_map entry=sp_v54_arr_map backend=lir reason=-
+method v54_safe_map entry=sp_v54_safe_map backend=lir reason=-
+method v54_arr_select_reject entry=sp_v54_arr_select_reject backend=lir reason=-
+method v54_nil_map entry=sp_v54_nil_map backend=lir reason=-
+method v54_nil_times entry=sp_v54_nil_times backend=lir reason=-

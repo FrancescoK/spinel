@@ -1,0 +1,329 @@
+diff --git a/src/call_plan.c b/src/call_plan.c
+index e18304bf112774fb5c3a4549e89fa4a51e49e1b1..891f9d6715c907b96c9296008e712d874e4e5b52 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -29871,16 +29871,6 @@ static int cplan_iter_core_overridden(Compiler *c, int id, int core_slot, const
+   return 0;
+ }
+
+-static int cplan_iter_chain_overridden(Compiler *c, int id, const int *slots, int nslots,
+-                                       const char *nm, const char *wnm) {
+-  int check_w = (wnm && nm && !sp_streq(wnm, nm));
+-  for (int i = 0; i < nslots; i++) {
+-    if (cplan_iter_core_overridden(c, id, slots[i], nm)) return 1;
+-    if (check_w && cplan_iter_core_overridden(c, id, slots[i], wnm)) return 1;
+-  }
+-  return 0;
+-}
+-
+ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out) {
+   if (!out) return 0;
+   memset(out, 0, sizeof *out);
+@@ -29921,9 +29911,6 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
+
+   IterPlanKind kind = IP_NONE;
+   if (range_node >= 0 && nt_kind(nt, range_node) == NK_RangeNode) {
+-    static const int range_slots[] = {
+-      CORE_RANGE, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
+-    };
+     if (ac != 0) return 0;
+     int rlo = nt_ref(nt, range_node, "left");
+     int rhi = nt_ref(nt, range_node, "right");
+@@ -29940,18 +29927,16 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
+     else if (sp_streq(nm, "all?")) kind = IP_RANGE_ALL;
+     else if (sp_streq(nm, "none?")) kind = IP_RANGE_NONE;
+     else return 0;
+-    if (cplan_iter_chain_overridden(c, id, range_slots, 5, nm, wnm)) return 0;
+-    /* Enumerable methods on Range dispatch through Range#each. */
+-    if (kind != IP_RANGE_EACH &&
+-        cplan_iter_chain_overridden(c, id, range_slots, 5, "each", NULL))
++    if (cplan_iter_core_overridden(c, id, CORE_RANGE, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_ENUMERABLE, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_OBJECT, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_KERNEL, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_BASIC_OBJECT, nm))
+       return 0;
+     out->range_node = range_node;
+     out->range_excl = nt_range_excl(nt, range_node) ? 1 : 0;
+   }
+   else if (recv_ty == TY_INT) {
+-    static const int int_slots[] = {
+-      CORE_INTEGER, CORE_NUMERIC, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
+-    };
+     if (sp_streq(nm, "times")) {
+       if (ac != 0) return 0;
+       kind = IP_TIMES;
+@@ -29963,12 +29948,14 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
+       kind = sp_streq(nm, "upto") ? IP_UPTO : IP_DOWNTO;
+     }
+     else return 0;
+-    if (cplan_iter_chain_overridden(c, id, int_slots, 5, nm, wnm)) return 0;
++    if (cplan_iter_core_overridden(c, id, CORE_INTEGER, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_NUMERIC, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_OBJECT, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_KERNEL, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_BASIC_OBJECT, nm))
++      return 0;
+   }
+   else if (ty_is_array(recv_ty)) {
+-    static const int arr_slots[] = {
+-      CORE_ARRAY, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
+-    };
+     if (ac != 0) return 0;
+     if (sp_streq(nm, "each")) kind = IP_ARRAY_EACH;
+     else if (sp_streq(nm, "each_with_index")) kind = IP_ARRAY_EWI;
+@@ -29979,10 +29966,11 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
+     else if (sp_streq(nm, "all?")) kind = IP_ARRAY_ALL;
+     else if (sp_streq(nm, "none?")) kind = IP_ARRAY_NONE;
+     else return 0;
+-    if (cplan_iter_chain_overridden(c, id, arr_slots, 5, nm, wnm)) return 0;
+-    /* Enumerable#each_with_index on Array dispatches through Array#each. */
+-    if (kind == IP_ARRAY_EWI &&
+-        cplan_iter_chain_overridden(c, id, arr_slots, 5, "each", NULL))
++    if (cplan_iter_core_overridden(c, id, CORE_ARRAY, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_ENUMERABLE, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_OBJECT, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_KERNEL, nm) ||
++        cplan_iter_core_overridden(c, id, CORE_BASIC_OBJECT, nm))
+       return 0;
+   }
+   else {
+diff --git a/src/lir_lower.c b/src/lir_lower.c
+index e589a69ef79cc6e2c0ca20e38067c5852ec64887..f61ff069754e59066642525c37e7c14cbb0489a9 100644
+--- a/src/lir_lower.c
++++ b/src/lir_lower.c
+@@ -49,7 +49,6 @@ typedef struct {
+   int failed;
+   const char *reason;
+   char detail[96];
+-  Repr iter_hint;
+   LirLoop loops[LIR_MAX_LOOP_DEPTH];
+   int loop_depth;
+ } LirBuild;
+@@ -1078,15 +1077,7 @@ static int lower_empty_container_hint(LirBuild *b, int id, Repr hint) {
+ static int lower_val_hint(LirBuild *b, int id, Repr hint) {
+   int v = lower_empty_container_hint(b, id, hint);
+   if (v >= 0) return v;
+-  Repr saved_hint = b->iter_hint;
+-  if (nt_kind(b->nt, id) == NK_CallNode && nt_ref(b->nt, id, "block") >= 0 &&
+-      hint.kind == RK_PTR && hint.as_ty == TY_POLY_ARRAY)
+-    b->iter_hint = hint;
+-  else
+-    memset(&b->iter_hint, 0, sizeof b->iter_hint);
+-  v = lower_val(b, id);
+-  b->iter_hint = saved_hint;
+-  return v;
++  return lower_val(b, id);
+ }
+
+ static int lower_plain_call_args(LirBuild *b, Scope *cal, const int *av, int ac,
+@@ -1375,23 +1366,13 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+   }
+
+   /* Determine output array type and element Repr for map/select/reject. */
+-  Repr hint_r = b->iter_hint;
+-  memset(&b->iter_hint, 0, sizeof b->iter_hint);
+   int out_v = -1;
+   TyKind out_ty = TY_UNKNOWN;
+-  int use_hint_arr = 0;
+   Repr elem_out_r;
+   memset(&elem_out_r, 0, sizeof elem_out_r);
+   if (want_val && (is_map || is_filter)) {
+     Repr call_r = repr_of(b->c, id);
+-    if (hint_r.kind == RK_PTR && hint_r.as_ty == TY_POLY_ARRAY &&
+-        call_r.kind == RK_PTR && ty_is_array(call_r.as_ty) &&
+-        call_r.as_ty != TY_POLY_ARRAY &&
+-        (body_n < 0 || !nt_subtree_has_kind(b->nt, body_n, NK_BreakNode))) {
+-      out_ty = TY_POLY_ARRAY;
+-      use_hint_arr = 1;
+-    }
+-    else if (ty_is_array(ip.ret_arr_ty) && lir_supported_repr(b->c, repr_storage(b->c, ip.ret_arr_ty))) {
++    if (ty_is_array(ip.ret_arr_ty) && lir_supported_repr(b->c, repr_storage(b->c, ip.ret_arr_ty))) {
+       out_ty = ip.ret_arr_ty;
+     }
+     else if (call_r.kind == RK_BOXED) {
+@@ -1404,18 +1385,13 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+       TyKind oet = ty_array_elem(out_ty);
+       if (oet == TY_INT || oet == TY_FLOAT) {
+         int need_opt = (body_n < 0) || nt_subtree_has_kind(b->nt, body_n, NK_NextNode);
+-        if (!need_opt) {
+-          int tail_n = body_n;
+-          if (nt_kind(b->nt, body_n) == NK_StatementsNode) {
+-            int bn = 0;
+-            const int *bs = nt_arr(b->nt, body_n, "body", &bn);
+-            tail_n = (bn > 0) ? bs[bn - 1] : -1;
+-          }
+-          if (tail_n < 0) need_opt = 1;
++        if (!need_opt && nt_kind(b->nt, body_n) == NK_StatementsNode) {
++          int bn = 0;
++          const int *bs = nt_arr(b->nt, body_n, "body", &bn);
++          if (bn == 0) need_opt = 1;
+           else {
+-            Repr br = repr_of(b->c, tail_n);
+-            if (br.kind == RK_OPT || br.kind == RK_BOXED || br.may_nil || br.as_ty == TY_NIL)
+-              need_opt = 1;
++            Repr br = repr_of(b->c, bs[bn - 1]);
++            if (br.kind == RK_OPT || br.may_nil || br.as_ty == TY_NIL) need_opt = 1;
+           }
+         }
+         elem_out_r = need_opt ? lir_opt_repr(b->c, oet) : repr_storage(b->c, oet);
+@@ -1441,14 +1417,7 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+   int exit_bb = lir_add_block(b);
+
+   Repr res_r;
+-  int exit_v;
+-  if (use_hint_arr) {
+-    res_r = lir_val_repr(repr_storage(b->c, out_ty));
+-    exit_v = lir_block_add_param(b->fn, exit_bb, res_r);
+-  }
+-  else {
+-    exit_v = lir_merge_param(b, id, want_val, exit_bb, &res_r);
+-  }
++  int exit_v = lir_merge_param(b, id, want_val, exit_bb, &res_r);
+   if (b->failed) return -1;
+
+   int i_param = lir_block_add_param(b->fn, hdr_bb, repr_storage(b->c, TY_INT));
+@@ -1659,19 +1628,7 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+     if (is_select) lir_set_branch(b, step_v, push_bb, inc_bb, id);
+     else lir_set_branch(b, step_v, inc_bb, push_bb, id);
+     b->cur_bb = push_bb;
+-    int push_v = elem_push;
+-    TyKind oet = ty_array_elem(out_ty);
+-    Repr per = b->fn->vals[elem_push].repr;
+-    if (!((out_ty == TY_INT_ARRAY || out_ty == TY_FLOAT_ARRAY) &&
+-          per.kind == RK_OPT && per.as_ty == oet)) {
+-      push_v = lower_coerce(b, elem_push, repr_storage(b->c, oet), id);
+-      if (b->failed) return -1;
+-    }
+-    ArrayPushPlan app = repr_array_push(out_ty, b->fn->vals[push_v].repr);
+-    if (app.input == AP_CHECK || app.input == AP_UNRESOLVED ||
+-        (ty_is_ptr_array(out_ty) && app.input != AP_HOLD))
+-      return lir_fail(b, "iter-filter-push");
+-    lir_array_push(b, id, out_v, push_v, NULL);
++    lir_array_push(b, id, out_v, elem_push, NULL);
+     if (b->failed) return -1;
+     lir_set_jmp(b, inc_bb, NULL, 0, id);
+     b->cur_bb = inc_bb;
+@@ -3070,8 +3027,6 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
+       }
+
+       b->cur_bb = body_bb;
+-      if (body_n >= 0 && nt_subtree_has_kind(b->nt, body_n, NK_RedoNode))
+-        lir_emit_loop_poll(b, body_n);
+       lower_stmts(b, body_n, 0);
+       b->loop_depth--;
+       if (b->failed) return -1;
+@@ -3201,8 +3156,6 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
+       return -1;
+     }
+     case NK_CallNode: {
+-      Repr call_iter_hint = b->iter_hint;
+-      memset(&b->iter_hint, 0, sizeof b->iter_hint);
+       const char *nm = nt_str(b->nt, id, "name");
+       int recv_n = nt_ref(b->nt, id, "receiver");
+       int args_n = nt_ref(b->nt, id, "arguments");
+@@ -3243,10 +3196,8 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
+
+       if (recv_n >= 0 && !safe_nav && nt_ref(b->nt, id, "block") >= 0) {
+         int rnode = lir_iter_unwrap_range(b->nt, recv_n);
+-        if (rnode >= 0) {
+-          b->iter_hint = call_iter_hint;
++        if (rnode >= 0)
+           return lower_iter_call(b, id, -1, rnode, av, ac, want_val, 1);
+-        }
+       }
+
+       if (safe_nav) {
+@@ -3286,7 +3237,6 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
+         rv = lower_val(b, recv_n);
+         if (b->failed || lir_terminated(b)) return -1;
+       }
+-      b->iter_hint = call_iter_hint;
+       return lower_call_core(b, id, rv, nm, av, ac, want_val, 0);
+     }
+     default:
+diff --git a/test/lir_prototype.rb b/test/lir_prototype.rb
+index 3563392dfddcf62955ae021d626861cc3741957e..b2d3b6d9e488c7994ffabb86f8f90b40ffd51544 100644
+--- a/test/lir_prototype.rb
++++ b/test/lir_prototype.rb
+@@ -1253,7 +1253,7 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+       a&.map { |x| x + 1 }
+     end
+
+-    # 6. Array#select / reject (param reassignment does not alter kept elem, nil holes, widened poly_array)
++    # 6. Array#select / reject (param reassignment does not alter kept elem, nil holes)
+     def v54_arr_select_reject(a)
+       sel = a.select do |x|
+         keep = !x.nil? && x > 1
+@@ -1263,15 +1263,6 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+       rej = a.reject { |x| x.nil? || x == 2 }
+       [sel, rej]
+     end
+-    def v54_widen_select_to_s(a, f, s)
+-      r1 = a.select { |x| x > 1 }
+-      r1 << "s"
+-      r2 = (1..3).select { |i| i > 1 }
+-      r2 << "r"
+-      t = s.to_s
+-      t << "!"
+-      [r1, r2, f.to_s, s]
+-    end
+
+     # 7. Nil receiver written selector
+     def v54_nil_map(flag)
+@@ -1292,7 +1283,6 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+     ah = [1, 2]
+     ah[3] = 4
+     p [:v54_sel_rej, v54_arr_select_reject(ah)]
+-    p [:v54_widen_to_s, v54_widen_select_to_s([1, 2, 3], 2.5, +"abc")]
+     nm1 = nil
+     begin; v54_nil_map(false); rescue NoMethodError => e; nm1 = e.message.include?("map"); end
+     nm2 = nil
+@@ -1305,7 +1295,7 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+   v54trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54src, "-o", v54bin, err: [:child, :out]], &:read)
+   v54_all_lir = %w[v54_times_basic v54_times_ctrl v54_upto_downto v54_int_bounds
+                    v54_range_iters v54_arr_each_mut v54_arr_each_redo v54_arr_map
+-                   v54_safe_map v54_arr_select_reject v54_widen_select_to_s v54_nil_map v54_nil_times].all? do |m|
++                   v54_safe_map v54_arr_select_reject v54_nil_map v54_nil_times].all? do |m|
+     v54trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+   end
+   puts "v54_all_lir=#{v54_all_lir}"
+@@ -1325,25 +1315,15 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+         :reopened_map
+       end
+     end
+-    class Range
+-      def each
+-        yield 99
+-        self
+-      end
+-    end
+     def v54_reopen_call(n, a)
+       [n.times { |i| i }, a.map { |x| x }]
+     end
+-    def v54_reopen_range_map
+-      (1..3).map { |x| x * 2 }
+-    end
+     p [:v54_reopen, v54_reopen_call(3, [1, 2])]
+-    p v54_reopen_range_map if ARGV.length > 999
+   RUBY
+   v54rsrc = File.join(dir, "v54_reopen.rb")
+   v54rbin = File.join(dir, "v54_reopen")
+   File.write(v54rsrc, v54_reopen_fixture)
+   v54rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54rsrc, "-o", v54rbin, err: [:child, :out]], &:read)
+-  puts "v54_reopen_declined=#{v54rtrace.lines.any? { |l| l.include?("method v54_reopen_call ") && l.include?("backend=legacy") } && v54rtrace.lines.any? { |l| l.include?("method v54_reopen_range_map ") && l.include?("backend=legacy") }}"
++  puts "v54_reopen_declined=#{v54rtrace.lines.any? { |l| l.include?("method v54_reopen_call ") && l.include?("backend=legacy") }}"
+   puts IO.popen([v54rbin], &:read)
+ end
+diff --git a/test/lir_prototype.rb.expected b/test/lir_prototype.rb.expected
+index 7beb7601128e754b32e485865cc6a202121fc417..f9c4788822a62731db89c1cb0f424b1c6a3a7ea2 100644
+--- a/test/lir_prototype.rb.expected
++++ b/test/lir_prototype.rb.expected
+@@ -196,7 +196,6 @@ v54_gc2_match=true
+ [:v54_map, [[nil, 3, 100, 9], ["0", "1", "2", "3"], :early, [nil, nil, nil, nil]]]
+ [:v54_safe_map, [11, 21], nil]
+ [:v54_sel_rej, [[2, 4], [1, 4]]]
+-[:v54_widen_to_s, [[2, 3, "s"], [2, 3, "r"], "2.5", "abc!"]]
+ [:v54_nil_sel, true, true]
+ v54_reopen_declined=true
+ [:v54_reopen, [:reopened_times, :reopened_map]]

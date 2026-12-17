@@ -1,0 +1,44 @@
+fn sp_once(n: int) -> int  # vals=19 blocks=8 roots=0
+  bb0:
+    v0: int = const_int 0
+    store_slot local#1(sum), v0
+    v1: bool = const_bool true
+    store_slot local#2(again), v1
+    v2: int [alias=lv#0] = load_slot local#0(n)
+    v4: int = const_int 0
+    jmp bb1(v4)
+  bb1(v3: int):
+    v5: bool = binop lt v3, v2
+    br v5, bb2, bb5
+  bb2:
+    v6: int = const_int 0
+    store_slot local#3(B9_p4once_10_x), v6
+    store_slot local#4(P_B9_p4once_10_x), v3
+    v7: int = load_slot local#4(P_B9_p4once_10_x)
+    store_slot local#3(B9_p4once_10_x), v7
+    jmp bb3
+  bb3:
+    loop_poll(0x4)
+    v8: bool = load_slot local#2(again)
+    br v8, bb6, bb7
+  bb4:
+    v16: int = const_int 1
+    v17: int = binop add v3, v16
+    jmp bb1(v17)
+  bb5:
+    v18: int = load_slot local#1(sum)
+    ret v18
+  bb6:
+    v9: bool = const_bool false
+    store_slot local#2(again), v9
+    v10: int = load_slot local#3(B9_p4once_10_x)
+    v11: int = const_int 5
+    v12: int = binop add v10, v11
+    store_slot local#3(B9_p4once_10_x), v12
+    jmp bb3
+  bb7:
+    v13: int = load_slot local#1(sum)
+    v14: int = load_slot local#3(B9_p4once_10_x)
+    v15: int = binop add v13, v14
+    store_slot local#1(sum), v15
+    jmp bb4

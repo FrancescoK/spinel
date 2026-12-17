@@ -1,0 +1,71 @@
+diff --git a/src/lir_lower.c b/src/lir_lower.c
+index f61ff069754e59066642525c37e7c14cbb0489a9..a015be843ee228c02c19ae23690949629ee002fe 100644
+--- a/src/lir_lower.c
++++ b/src/lir_lower.c
+@@ -1513,22 +1513,8 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+
+   if (lower_block_locals_reset(b, blk) < 0) return -1;
+   if (pnames[0] && lower_iter_bind_param(b, pnames[0], elem_p0, blk) < 0) return -1;
+   if (ip.kind == IP_ARRAY_EWI && pnames[1] && lower_iter_bind_param(b, pnames[1], i_param, blk) < 0) return -1;
+-
+-  /* Emit desugar_reassigned_block_params setup statements (`bp_rebind`) BEFORE
+-     body_bb (the `redo` target), so `redo` keeps reassigned parameter values. */
+-  int rebind_n = 0;
+-  int body_stmts_n = 0;
+-  const int *body_stmts = NULL;
+-  if (body_n >= 0 && nt_kind(b->nt, body_n) == NK_StatementsNode) {
+-    body_stmts = nt_arr(b->nt, body_n, "body", &body_stmts_n);
+-    rebind_n = block_param_rebind_len(b->nt, body_n);
+-    for (int ri = 0; ri < rebind_n; ri++) {
+-      lower_expr(b, body_stmts[ri], 0);
+-      if (b->failed || lir_terminated(b)) return -1;
+-    }
+-  }
+   lir_set_jmp(b, body_bb, NULL, 0, id);
+
+   /* step_bb parameter & loop registration */
+   int next_want = 0;
+@@ -1558,39 +1544,18 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+     .rescue_depth = b->rescue_depth,
+     .ensure_active = b->ensure_active
+   };
+
+-  /* body_bb: poll, lower remaining block body (after bp_rebind), fallthrough -> step_bb */
++  /* body_bb: poll, lower block body, fallthrough -> step_bb */
+   b->cur_bb = body_bb;
+   lir_emit_loop_poll(b, body_n >= 0 ? body_n : id);
+   int bval = -1;
+-  if (rebind_n > 0) {
+-    int want_b = (next_want != 0);
+-    if (rebind_n >= body_stmts_n) {
+-      if (want_b) bval = lower_const_nil_as(b, repr_storage(b->c, TY_POLY), body_n);
+-    }
+-    else {
+-      for (int si = rebind_n; si < body_stmts_n; si++) {
+-        if (b->failed || lir_terminated(b)) break;
+-        if (want_b && si == body_stmts_n - 1) {
+-          int hv = (next_want == 1) ? lower_empty_container_hint(b, body_stmts[si], next_r) : -1;
+-          bval = (hv >= 0) ? hv : lower_expr(b, body_stmts[si], 1);
+-        }
+-        else {
+-          bval = lower_expr(b, body_stmts[si], 0);
+-        }
+-      }
+-    }
+-  }
+-  else if (next_want == 1) {
++  if (next_want == 1)
+     bval = lower_stmts_hint(b, body_n, 1, next_r);
+-  }
+-  else if (next_want == 2) {
++  else if (next_want == 2)
+     bval = lower_stmts(b, body_n, 1);
+-  }
+-  else {
++  else
+     lower_stmts(b, body_n, 0);
+-  }
+   b->loop_depth--;
+   if (b->failed) return -1;
+
+   if (!lir_terminated(b)) {

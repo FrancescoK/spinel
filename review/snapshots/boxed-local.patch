@@ -1,0 +1,22 @@
+diff --git a/test/lir_prototype.rb b/test/lir_prototype.rb
+index b2d3b6d9e488c7994ffabb86f8f90b40ffd51544..162956b49ccd0c5a4fa62a70d988ec379e19c0bf 100644
+--- a/test/lir_prototype.rb
++++ b/test/lir_prototype.rb
+@@ -1249,7 +1249,7 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+       [m1, m2, m3, m4]
+     end
+     def v54_safe_map(flag)
+-      a = [10, 20] if flag
++      a = flag ? [10, 20] : nil
+       a&.map { |x| x + 1 }
+     end
+
+@@ -1266,7 +1266,7 @@ Dir.mktmpdir("spinel_lir_") do |dir|
+
+     # 7. Nil receiver written selector
+     def v54_nil_map(flag)
+-      a = [1] if flag
++      a = flag ? [1] : nil
+       a.map { |x| x }
+     end
+     def v54_nil_times(n) = n.times { |i| i }

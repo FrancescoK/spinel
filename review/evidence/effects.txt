@@ -1,0 +1,3 @@
+  { TY_SYMBOL, "id2name",         0,   0, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_sym_to_s($r)", 0, 0, 0, .prim = BP_ZERO_TEMPLATE, .eff_flags = BOP_EFF_NO_GC },
+bop-contract-error: row id2name BOP_EFF_NO_GC requires allocating sp_String_new_fresh wrapper
+checker status 1

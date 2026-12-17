@@ -1,0 +1,119 @@
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -29933,6 +29933,9 @@
+         cplan_iter_core_overridden(c, id, CORE_KERNEL, nm) ||
+         cplan_iter_core_overridden(c, id, CORE_BASIC_OBJECT, nm))
+       return 0;
++    /* Range's Enumerable consumers call each. */
++    if (kind != IP_RANGE_EACH &&
++        cplan_iter_core_overridden(c, id, CORE_RANGE, "each")) return 0;
+     out->range_node = range_node;
+     out->range_excl = nt_range_excl(nt, range_node) ? 1 : 0;
+   }
+@@ -29966,6 +29969,8 @@
+     else if (sp_streq(nm, "all?")) kind = IP_ARRAY_ALL;
+     else if (sp_streq(nm, "none?")) kind = IP_ARRAY_NONE;
+     else return 0;
++    if (kind == IP_ARRAY_EWI &&
++        cplan_iter_core_overridden(c, id, CORE_ARRAY, "each")) return 0;
+     if (cplan_iter_core_overridden(c, id, CORE_ARRAY, nm) ||
+         cplan_iter_core_overridden(c, id, CORE_ENUMERABLE, nm) ||
+         cplan_iter_core_overridden(c, id, CORE_OBJECT, nm) ||
+--- a/src/lir_lower.c
++++ b/src/lir_lower.c
+@@ -388,7 +388,7 @@
+
+ static int lower_empty_container_hint(LirBuild *b, int id, Repr hint);
+
+-static int lower_stmts_hint(LirBuild *b, int stmts_id, int want_val, Repr hint) {
++static int lower_stmts_from(LirBuild *b, int stmts_id, int want_val, Repr hint, int start) {
+   if (stmts_id < 0)
+     return want_val ? lower_const_nil_as(b, repr_storage(b->c, TY_POLY), -1) : -1;
+   if (nt_kind(b->nt, stmts_id) != NK_StatementsNode) {
+@@ -403,7 +403,7 @@
+   if (n == 0)
+     return want_val ? lower_const_nil_as(b, repr_storage(b->c, TY_POLY), stmts_id) : -1;
+   int last = -1;
+-  for (int i = 0; i < n; i++) {
++  for (int i = start; i < n; i++) {
+     if (b->failed || lir_terminated(b)) break;
+     if (want_val && i == n - 1) {
+       int hv = lower_empty_container_hint(b, body[i], hint);
+@@ -414,6 +414,10 @@
+     }
+   }
+   return last;
++}
++
++static int lower_stmts_hint(LirBuild *b, int stmts_id, int want_val, Repr hint) {
++  return lower_stmts_from(b, stmts_id, want_val, hint, 0);
+ }
+
+ static int lower_stmts(LirBuild *b, int stmts_id, int want_val) {
+@@ -1514,17 +1518,14 @@
+   if (lower_block_locals_reset(b, blk) < 0) return -1;
+   if (pnames[0] && lower_iter_bind_param(b, pnames[0], elem_p0, blk) < 0) return -1;
+   if (ip.kind == IP_ARRAY_EWI && pnames[1] && lower_iter_bind_param(b, pnames[1], i_param, blk) < 0) return -1;
+-
+-  /* Emit desugar_reassigned_block_params setup statements (`bp_rebind`) BEFORE
+-     body_bb (the `redo` target), so `redo` keeps reassigned parameter values. */
+-  int rebind_n = 0;
+-  int body_stmts_n = 0;
+-  const int *body_stmts = NULL;
+-  if (body_n >= 0 && nt_kind(b->nt, body_n) == NK_StatementsNode) {
+-    body_stmts = nt_arr(b->nt, body_n, "body", &body_stmts_n);
+-    rebind_n = block_param_rebind_len(b->nt, body_n);
+-    for (int ri = 0; ri < rebind_n; ri++) {
+-      lower_expr(b, body_stmts[ri], 0);
++  /* The desugarer's parameter copies are part of binding, once per yield. */
++  int head = block_param_rebind_len(b->nt, body_n);
++  if (head) {
++    int count = 0;
++    const int *stmts = nt_arr(b->nt, body_n, "body", &count);
++    if (head >= count) return lir_fail(b, "iter-rebind-only");
++    for (int i = 0; i < head; ++i) {
++      lower_expr(b, stmts[i], 0);
+       if (b->failed || lir_terminated(b)) return -1;
+     }
+   }
+@@ -1559,36 +1560,11 @@
+     .ensure_active = b->ensure_active
+   };
+
+-  /* body_bb: poll, lower remaining block body (after bp_rebind), fallthrough -> step_bb */
++  /* body_bb: poll, lower block body, fallthrough -> step_bb */
+   b->cur_bb = body_bb;
+   lir_emit_loop_poll(b, body_n >= 0 ? body_n : id);
+-  int bval = -1;
+-  if (rebind_n > 0) {
+-    int want_b = (next_want != 0);
+-    if (rebind_n >= body_stmts_n) {
+-      if (want_b) bval = lower_const_nil_as(b, repr_storage(b->c, TY_POLY), body_n);
+-    }
+-    else {
+-      for (int si = rebind_n; si < body_stmts_n; si++) {
+-        if (b->failed || lir_terminated(b)) break;
+-        if (want_b && si == body_stmts_n - 1) {
+-          int hv = (next_want == 1) ? lower_empty_container_hint(b, body_stmts[si], next_r) : -1;
+-          bval = (hv >= 0) ? hv : lower_expr(b, body_stmts[si], 1);
+-        }
+-        else {
+-          bval = lower_expr(b, body_stmts[si], 0);
+-        }
+-      }
+-    }
+-  }
+-  else if (next_want == 1) {
+-    bval = lower_stmts_hint(b, body_n, 1, next_r);
+-  }
+-  else if (next_want == 2) {
+-    bval = lower_stmts(b, body_n, 1);
+-  }
+-  else {
+-    lower_stmts(b, body_n, 0);
+-  }
++  Repr hint = next_want == 1 ? next_r :
++    (Repr){ .ty = TY_UNKNOWN, .as_ty = TY_UNKNOWN, .kind = RK_NONE };
++  int bval = lower_stmts_from(b, body_n, next_want != 0, hint, head);
+   b->loop_depth--;
+   if (b->failed) return -1;

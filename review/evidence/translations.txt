@@ -1,0 +1,5 @@
+v5.3 and contracts.patch sorted per-file translation records agree
+sha256 f14f1bd81a26ade980a7c3b3644ed3efd186348cd0f3de5342b3dc3ee1152c25
+15434 test/*.rb with .expected, plain integer mode, --lir --lir-trace -S
+test/promote_rational_bignum.rb	0	0	FAIL spinel: 1 refusal, nothing written
+The refusal also occurs with LIR disabled. --int-overflow=promote --lir succeeds.
