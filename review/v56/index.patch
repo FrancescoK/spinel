@@ -1,0 +1,111 @@
+diff --git a/src/lir.c b/src/lir.c
+index a0b0d406a2..38dcb2c3f0 100644
+--- a/src/lir.c
++++ b/src/lir.c
+@@ -325,6 +325,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
+           fn->vals[in->a].repr.as_ty == TY_INT)
+         ef.may_raise = 1;
+       return ef;
++    case LIR_INDEX_INT:
+     case LIR_OPT_UNWRAP:
+       ef.may_raise = 1;
+       return ef;
+@@ -1015,12 +1016,15 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
+           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
+         return "bad opt_wrap";
+       return NULL;
++    case LIR_INDEX_INT:
+     case LIR_OPT_UNWRAP:
+       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
+           av->repr.kind != RK_OPT || dv->repr.kind != RK_SCALAR ||
+           av->repr.as_ty != dv->repr.as_ty ||
+           (av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT))
+         return "bad opt_unwrap";
++      if (in->op == LIR_INDEX_INT && av->repr.as_ty != TY_INT)
++        return "index conversion requires optional Integer";
+       return NULL;
+     case LIR_IS_NIL:
+     case LIR_TRUTHY:
+@@ -2051,6 +2055,7 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
+         case LIR_BINOP:
+           if (fn->vals[in->a].repr.kind == RK_OPT || fn->vals[in->b].repr.kind == RK_OPT) { ma = 1; mb = 1; }
+           break;
++        case LIR_INDEX_INT:
+         case LIR_OPT_UNWRAP:
+         case LIR_BOX:
+         case LIR_UNBOX:
+diff --git a/src/lir.h b/src/lir.h
+index 80075489b6..f07b13e4ed 100644
+--- a/src/lir.h
++++ b/src/lir.h
+@@ -149,6 +149,7 @@ typedef enum {
+   LIR_INT_TO_FLOAT,
+   LIR_OPT_WRAP,     /* sp_int -> sp_oint / sp_float -> sp_ofloat */
+   LIR_OPT_UNWRAP,   /* sp_oint -> sp_int / sp_ofloat -> sp_float (raises on nil) */
++  LIR_INDEX_INT,    /* Optional Integer in an index or length position. Raises TypeError on nil. */
+   LIR_IS_NIL,       /* unified nil test over Repr (RK_OPT, RK_PTR, RK_BOXED, TY_NIL, RK_SCALAR) */
+   LIR_TRUTHY,       /* any LirVal -> sp_bool */
+   LIR_TO_S,         /* scalar/boxed/nil -> fresh TY_STRING handle (interpolation / display) */
+diff --git a/src/lir_emit.c b/src/lir_emit.c
+index b6f455e385..8b0f2ef7d0 100644
+--- a/src/lir_emit.c
++++ b/src/lir_emit.c
+@@ -485,6 +485,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
+       else emit_unbox_repr(c, dv->repr, ra, b);
+       buf_puts(b, ";\n");
+       break;
++    case LIR_INDEX_INT:
++      buf_printf(b, "%s = sp_oint_arg(%s);\n", rd, ra);
++      break;
+     case LIR_OPT_UNWRAP:
+       if (in->u.nil_msg)
+         buf_printf(b, "if (SP_UNLIKELY(%s.nil)) sp_nil_recv(\"%s\");\n  %s = %s.v;\n", ra, in->u.nil_msg, rd, ra);
+@@ -1096,6 +1099,7 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
+         case LIR_UNBOX:         buf_printf(b, "unbox(%s) v%d", ty_name(in->u.ty), in->a); break;
+         case LIR_INT_TO_FLOAT:  buf_printf(b, "int_to_float v%d", in->a); break;
+         case LIR_OPT_WRAP:      buf_printf(b, "opt_wrap v%d", in->a); break;
++        case LIR_INDEX_INT:     buf_printf(b, "index_int v%d", in->a); break;
+         case LIR_OPT_UNWRAP:    buf_printf(b, "opt_unwrap v%d", in->a); break;
+         case LIR_IS_NIL:        buf_printf(b, "is_nil v%d", in->a); break;
+         case LIR_TRUTHY:        buf_printf(b, "truthy v%d", in->a); break;
+diff --git a/src/lir_lower.c b/src/lir_lower.c
+index bbcb732b06..6f9d27e046 100644
+--- a/src/lir_lower.c
++++ b/src/lir_lower.c
+@@ -738,6 +738,14 @@ static int lir_prim_to_binop(BopPrim p, LirBinOp *out) {
+   }
+ }
+
++/* Only after all operands have run and the receiver and integer shapes are proven. */
++static int lower_index_int(LirBuild *b, int vid, int node) {
++  if (b->fn->vals[vid].repr.kind == RK_SCALAR) return vid;
++  int d = lir_new_val_ty(b, TY_INT);
++  lir_emit(b->fn, b->cur_bb, LIR_INDEX_INT, d, node)->a = vid;
++  return d;
++}
++
+ static int lower_opt_unwrap_recv(LirBuild *b, int vid, const char *op_nm, int node) {
+   if (b->failed || vid < 0) return -1;
+   Repr sr = b->fn->vals[vid].repr;
+@@ -2519,7 +2527,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
+       if (ir.as_ty != TY_INT ||
+           !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && b->fn->vals[rv].non_null)))
+         return lir_fail(b, "str-getbyte-idx");
+-      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
++      idx = lower_index_int(b, idx, av[0]);
+       if (b->failed) return -1;
+       return emit_lir_call_op(b, id, row, written_nm, rv, idx, lir_opt_repr(b->c, TY_INT), 0);
+     }
+@@ -2542,10 +2550,10 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
+         if (lr.as_ty != TY_INT || !(lr.kind == RK_SCALAR || (lr.kind == RK_OPT && rv_nn)))
+           return lir_fail(b, "str-slice-len");
+       }
+-      idx = lower_coerce(b, idx, repr_storage(b->c, TY_INT), av[0]);
++      idx = lower_index_int(b, idx, av[0]);
+       if (b->failed) return -1;
+       if (ac == 2) {
+-        len = lower_coerce(b, len, repr_storage(b->c, TY_INT), av[1]);
++        len = lower_index_int(b, len, av[1]);
+         if (b->failed) return -1;
+       }
+       Repr ret_r = lir_val_repr(repr_storage(b->c, TY_STRING));

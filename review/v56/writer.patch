@@ -1,0 +1,115 @@
+diff --git a/src/call_plan.c b/src/call_plan.c
+index 4e77597e51..2bdbb77cc0 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -30073,6 +30073,19 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
+   return 1;
+ }
+
++int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
++  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
++  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
++  *defc = awins ? wml.def_class : -1;
++  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
++    for (int k = arc; k >= 0; k = c->classes[k].parent) {
++      if (k == ml.def_class) { awins = 0; break; }
++      if (k == *defc) { awins = 1; break; }
++    }
++  }
++  return awins;
++}
++
+ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+                       int is_write, int allow_private, CplanAttrAccess *out) {
+   if (!out) return 0;
+@@ -30093,16 +30106,8 @@ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+   if (is_write) {
+     char *b = setter_base_of(name, base_buf, sizeof base_buf);
+     if (!b) return 0;
+-    MethodLookup wml = { .def_class = -1 }, ml = { .def_class = -1 };
+-    int awins = call_attr_target(c, id, cid, b, CT_ATTR | CT_WRITER, &wml);
+-    int defc = awins ? wml.def_class : -1;
+-    if (awins && cplan_method_target(c, id, cid, name, 0, &ml) >= 0) {
+-      for (int k = cid; k >= 0; k = c->classes[k].parent) {
+-        if (k == ml.def_class) { awins = 0; break; }
+-        if (k == defc) { awins = 1; break; }
+-      }
+-    }
+-    if (!awins) {
++    int defc;
++    if (!cplan_attr_writer_field(c, id, cid, b, name, &defc)) {
+       if (b != base_buf) free(b);
+       return 0;
+     }
+diff --git a/src/call_plan.h b/src/call_plan.h
+index ff5719b065..62b427709f 100644
+--- a/src/call_plan.h
++++ b/src/call_plan.h
+@@ -3703,6 +3703,10 @@ typedef struct {
+   unsigned char has_dyn_cls;
+ } CplanAttrAccess;
+
++/* For one receiver class, does the generated writer win over an explicit
++   setter? On success *defc is its owner, or -1 for the receiver class. */
++int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc);
++
+ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+                       int is_write, int allow_private, CplanAttrAccess *out);
+
+diff --git a/src/codegen_call_class.c b/src/codegen_call_class.c
+index 05bc768f13..bff5356acc 100644
+--- a/src/codegen_call_class.c
++++ b/src/codegen_call_class.c
+@@ -2497,25 +2497,6 @@ static void ffi_arg_hold(Buf *call, size_t at, Buf *pre, int tb, int ai) {
+   free(arg.p);
+ }
+
+-/* Does call `call`, `obj.x = v` (receiver class arc, writer base name
+-   `x`), reach the field of an attr writer, rather than an explicit `def x=` at an
+-   equal-or-more-derived class? The class that defines the writer in *defc,
+-   or -1 for the receiver's own. CRuby: attr_accessor defines an ordinary
+-   writer method. Both as the plan answers the call: the writer where an
+-   attr_writer of the name has run at it, the def it binds. */
+-static int attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
+-  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
+-  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
+-  *defc = awins ? wml.def_class : -1;
+-  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
+-    for (int k = arc; k >= 0; k = c->classes[k].parent) {
+-      if (k == ml.def_class) { awins = 0; break; }
+-      if (k == *defc) { awins = 1; break; }
+-    }
+-  }
+-  return awins;
+-}
+-
+ /* The classes that define call `call`'s writer wn (`x=`, base name base)
+    themselves, as a boxed receiver's dispatch reaches them: their count, and for the last
+    one its explicit `def x=` in *mi, or -1 and its class in *cls for an attr
+@@ -2526,7 +2507,7 @@ static int boxed_writer_defs(Compiler *c, int call, const char *wn, const char *
+   for (int k = 0; k < c->nclasses; k++) {
+     int m = call_target(c, call, k, wn, CT_OWN, NULL), dc;
+     if (m >= 0) { found++; *mi = m; *cls = k; }
+-    else if (attr_writer_field(c, call, k, base, wn, &dc) && (dc < 0 || dc == k)) { found++; *mi = -1; *cls = k; }
++    else if (cplan_attr_writer_field(c, call, k, base, wn, &dc) && (dc < 0 || dc == k)) { found++; *mi = -1; *cls = k; }
+   }
+   return found;
+ }
+@@ -2560,7 +2541,7 @@ int attr_assign_slot(Compiler *c, int id, HolderRef *out) {
+   }
+   if (!ty_is_object(rt)) return 0;
+   int defc;
+-  if (!attr_writer_field(c, id, ty_object_class(rt), base, name, &defc)) return 0;
++  if (!cplan_attr_writer_field(c, id, ty_object_class(rt), base, name, &defc)) return 0;
+   snprintf(ivn, sizeof ivn, "@%s", base);
+   return holder_ivar_named(c, defc < 0 ? ty_object_class(rt) : defc, ivn, IVS_INST | IVS_CLASS, out);
+ }
+@@ -3557,7 +3538,7 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
+       if (base) {
+         int _arc = ty_object_class(_art), _adefc = -1;
+         /* An explicit writer or subclass dispatch takes priority over a field store. */
+-        int _awins = attr_writer_field(c, id, _arc, base, name, &_adefc);
++        int _awins = cplan_attr_writer_field(c, id, _arc, base, name, &_adefc);
+         if (_awins && cplan_subclass_dispatch(c, id, _arc, name)) _awins = 0;
+         int owner = _adefc < 0 ? _arc : _adefc;
+         HolderRef _ah;

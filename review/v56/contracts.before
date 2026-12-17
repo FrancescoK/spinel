@@ -1,0 +1,5 @@
+sin(-1) control: ACCEPTED, held.needs_root=0
+sqrt(-1): ACCEPTED, held.needs_root=0
+scalar field control: ACCEPTED
+cast without hierarchy or guard: ACCEPTED
+optional field with scalar Repr: ACCEPTED

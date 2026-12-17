@@ -1,0 +1,285 @@
+benchmark/bm_ackermann.rb 1 1
+benchmark/bm_ao_render.rb 39 36
+benchmark/bm_attr_accessor.rb 2 2
+benchmark/bm_bigint_fib.rb 0 0
+benchmark/bm_binary_trees.rb 3 3
+benchmark/bm_csv_build.rb 2 0
+benchmark/bm_csv_process.rb 2 1
+benchmark/bm_fannkuch.rb 1 0
+benchmark/bm_fasta.rb 3 2
+benchmark/bm_fib.rb 1 1
+benchmark/bm_gcbench.rb 6 6
+benchmark/bm_getivar.rb 2 1
+benchmark/bm_getivar_module.rb 1 0
+benchmark/bm_handle_read_loop.rb 1 1
+benchmark/bm_handle_readonly_param.rb 3 2
+benchmark/bm_hash_delete.rb 0 0
+benchmark/bm_histogram.rb 1 0
+benchmark/bm_huffman.rb 3 3
+benchmark/bm_inline.rb 6 6
+benchmark/bm_io_wordcount.rb 0 0
+benchmark/bm_jekyll_lite.rb 14 10
+benchmark/bm_json_lib_parse.rb 8 0
+benchmark/bm_json_parse.rb 10 9
+benchmark/bm_keyword_args.rb 1 1
+benchmark/bm_life.rb 3 1
+benchmark/bm_linked_list.rb 5 5
+benchmark/bm_loops_times.rb 0 0
+benchmark/bm_mandel_term.rb 2 0
+benchmark/bm_matmul.rb 2 0
+benchmark/bm_micro_lisp.rb 19 10
+benchmark/bm_nbody.rb 3 3
+benchmark/bm_nested_loop.rb 0 0
+benchmark/bm_nil_recv_loop.rb 3 3
+benchmark/bm_nqueens.rb 1 0
+benchmark/bm_object_new.rb 2 1
+benchmark/bm_object_new_init.rb 2 0
+benchmark/bm_object_new_no_escape.rb 2 0
+benchmark/bm_partial_sums.rb 0 0
+benchmark/bm_pidigits.rb 0 0
+benchmark/bm_point_in_polygon.rb 6 5
+benchmark/bm_poly_cells.rb 8 7
+benchmark/bm_range_each.rb 0 0
+benchmark/bm_rbs_items.rb 2 1
+benchmark/bm_rbs_items_control.rb 2 0
+benchmark/bm_rbtree.rb 7 7
+benchmark/bm_reader_index.rb 4 2
+benchmark/bm_ruby_xor.rb 1 0
+benchmark/bm_send_bmethod.rb 2 2
+benchmark/bm_send_cfunc_block.rb 0 0
+benchmark/bm_send_rubyfunc_block.rb 1 1
+benchmark/bm_setivar.rb 2 2
+benchmark/bm_setivar_object.rb 2 2
+benchmark/bm_setivar_young.rb 3 3
+benchmark/bm_sieve.rb 0 0
+benchmark/bm_sinatra_mini.rb 10 9
+benchmark/bm_so_lists.rb 1 0
+benchmark/bm_so_mandelbrot.rb 0 0
+benchmark/bm_sort_by.rb 2 2
+benchmark/bm_spectral_norm.rb 4 2
+benchmark/bm_splay.rb 6 6
+benchmark/bm_stark_field.rb 17 13
+benchmark/bm_str_concat.rb 1 1
+benchmark/bm_str_readonly_param.rb 3 2
+benchmark/bm_structaref.rb 1 1
+benchmark/bm_structaset.rb 1 1
+benchmark/bm_sudoku.rb 5 0
+benchmark/bm_tak.rb 1 1
+benchmark/bm_tarai.rb 1 1
+benchmark/bm_template.rb 1 1
+benchmark/bm_template_render.rb 4 2
+benchmark/bm_threaded_render.rb 8 4
+benchmark/bm_throw.rb 1 0
+benchmark/bm_tree_walker.rb 7 6
+benchmark/bm_tree_walker_frames.rb 15 14
+benchmark/bm_wordfreq.rb 1 1
+test/array_concat_boxed_into_nilable_number.rb 2 0
+test/array_concat_nil_operand.rb 1 1 pass pass
+test/array_concat_to_ary_maybe_nil.rb 2 2 pass pass
+test/array_concat_to_ary_nil.rb 1 1 pass pass
+test/array_concat_typed_nil_operand.rb 0 0
+test/array_count_arg_nil.rb 6 3 pass pass
+test/array_each_nil_receiver_raises.rb 5 5 pass pass
+test/array_fetch_forwarded_nil_block.rb 0 0
+test/array_fetch_nil_default_block.rb 0 0
+test/array_fill_nil_offsets.rb 2 2 pass pass
+test/array_gap_is_nil.rb 0 0
+test/array_index_answer_never_nil_bit_recv.rb 6 2 pass pass
+test/array_index_answer_never_nil_bit_recv_dm.rb 9 0
+test/array_index_answer_never_nil_bit_recv_rebind.rb 4 1 pass pass
+test/array_index_answer_never_nil_bit_recv_unseen.rb 3 1 pass pass
+test/array_index_blockless_nilable_paren_recv.rb 0 0
+test/array_index_int_opt_narrow.rb 1 0
+test/array_insert_pads_nil.rb 0 0
+test/array_ivar_unset_nil_receiver_raises.rb 25 3 pass pass
+test/array_literal_splat_keeps_nil.rb 0 0
+test/array_new_nil_block_arg.rb 17 0
+test/array_new_nilable_block_local.rb 18 0
+test/array_nil_bit_after_shift_and_backtrack.rb 0 0
+test/array_nil_elem_in_proved_loop.rb 57 48 pass pass
+test/array_nil_elem_through_answered_receiver.rb 62 32 pass pass
+test/array_nil_elem_through_splatted_yield.rb 5 3 pass pass
+test/array_nil_flag.rb 1 1 pass pass
+test/array_nil_flag_intersect_offset.rb 0 0
+test/array_operand_misfit_nil_receiver.rb 9 0
+test/array_or_nil_local_other_writes.rb 8 0
+test/array_plus_mixed_kind_gc_root.rb 2 0
+test/array_predicate_str_nil.rb 0 0
+test/array_rt_opt_edge.rb 0 0
+test/array_slice_start_oob_nil.rb 0 0
+test/array_splice_nilable_number.rb 1 0
+test/array_sum_nil_float_seed.rb 0 0
+test/array_sum_nil_seed.rb 0 0
+test/array_transpose_nil.rb 3 0
+test/bare_call_self_safe_nav.rb 3 1 pass pass
+test/bare_call_self_safe_nav_nil_override.rb 4 2 pass pass
+test/bignum_safe_nav_int_result.rb 1 0
+test/block_arg_safe_nav_reopened_to_proc.rb 4 0
+test/block_call_safe_nav_then_integer.rb 1 0
+test/block_value_gc_rooted.rb 2 1 pass pass
+test/bound_method_oint_boxed_call.rb 4 4 pass pass
+test/boxed_exception_safe_nav_message.rb 0 0
+test/boxed_safe_nav_dispatch_mutator.rb 10 3 pass pass
+test/builtin_ie_self_safe_nav_kernel_fn.rb 0 0
+test/case_in_diverging_else_safe_nav_arg.rb 5 0
+test/case_when_subclass_eqq_oint_param.rb 6 4 pass pass
+test/chr_boxed_nil_recv.rb 0 0
+test/class_new_rest_block_gc_root.rb 30 4 pass pass
+test/concat_chain_operand_gc_root.rb 1 0
+test/cond_nilclass_prepend_nullable_int_isa.rb 2 2 pass pass
+test/cvar_gc_root.rb 4 0
+test/empty_array_pop_shift_minmax_nil.rb 0 0
+test/enum_hop_nil_recv_raises.rb 0 0
+test/enum_nil_safe_nav.rb 10 6 pass pass
+test/exception_cause_safe_nav_message.rb 2 0
+test/exception_cause_safe_nav_message_override.rb 2 1 pass pass
+test/fiber_gc_root_isolation.rb 2 2 pass pass
+test/float_array_first_last_nil.rb 0 0
+test/frozen_string_literal_gc_root.rb 0 0
+test/fwd_block_reverse_each_maybe_nil_recv.rb 4 0
+test/gc_root_call_args.rb 3 2 pass pass
+test/gc_root_call_receiver_interp_arg.rb 3 2 pass pass
+test/gc_root_elide_ptr_param.rb 2 0
+test/gc_root_elide_two_ptr_params.rb 4 0
+test/gc_root_elided_array_slot.rb 6 1 pass pass
+test/gc_root_fixed_param_arg.rb 10 4 pass pass
+test/gc_root_frame_slots.rb 6 0
+test/gc_root_gathered_handle_param.rb 1 0
+test/gc_root_heap_param.rb 2 1 pass pass
+test/gc_root_hoisted_arg_once.rb 7 5 pass pass
+test/gc_root_paren_alloc_operands.rb 3 2 pass pass
+test/gc_root_paren_receiver_interp_key.rb 0 0
+test/gc_root_ptr_array_literal.rb 2 1 pass pass
+test/gc_root_range_slice_key.rb 2 0
+test/gc_root_stmt_local_arg.rb 6 4 pass pass
+test/gc_root_struct_box_operands.rb 5 1 pass pass
+test/gc_root_volatile_string_slot.rb 2 0
+test/gc_root_volatile_string_slot_plain.rb 2 0
+test/gc_rooted_builders.rb 0 0
+test/gc_roots_beyond_array.rb 1 0
+test/hash_store_operand_gc_root.rb 10 5 pass pass
+test/hash_temp_gc_root.rb 1 1 pass pass
+test/if_folded_empty_arm_oint_slot.rb 6 1 pass pass
+test/if_isa_fold_oint_arm.rb 3 0
+test/inline_string_operand_nil_recv.rb 0 0
+test/int_array_fetch_nil_slot.rb 1 0
+test/int_array_nil_cr2.rb 5 0
+test/int_array_nil_elements.rb 17 17 pass pass
+test/int_sentinel_class_nilclass.rb 0 0
+test/interp_reopened_array_hash_range_nil_to_s.rb 4 1 pass pass
+test/io_popen_array_options.rb 9 0
+test/kwsplat_split_safe_nav.rb 3 3 pass pass
+test/map_next_value_gc_rooted.rb 15 1 pass pass
+test/masgn_const_array_unless_nil.rb 9 6 pass pass
+test/masgn_ivar_oint_static.rb 4 1 pass pass
+test/multi_assign_operand_gc_root.rb 22 11 pass pass
+test/nil_class_param_equality_and_safe_nav.rb 1 0
+test/nil_oint_consumers.rb 0 0
+test/nil_recv_alias_of_reader.rb 10 7 pass pass
+test/nil_recv_cached_loop.rb 5 2 pass pass
+test/nil_recv_compare_nomethod.rb 12 3 pass pass
+test/nil_recv_integer_builtin.rb 28 12 pass pass
+test/nil_recv_missing_method_cond_masgn.rb 1 1 pass pass
+test/nilclass_bool_ops_conversions.rb 0 0
+test/nilclass_method_missing_on_nullable_receiver.rb 2 1 pass pass
+test/nilclass_numeric_reopen_over_object.rb 4 4 pass pass
+test/nilclass_reopen_block_param.rb 4 1 pass pass
+test/nilclass_reopen_recv_order.rb 3 0
+test/nilclass_reopen_yield.rb 5 1 pass pass
+test/nilfree_operand_nil_recv.rb 5 4 pass pass
+test/poly_array_sample_opt_edge.rb 2 1 pass pass
+test/poly_dispatch_arg_gc_root.rb 38 27 pass pass
+test/poly_dispatch_recv_gc_root.rb 6 2 pass pass
+test/poly_each_receiver_gc_root.rb 5 4 pass pass
+test/poly_fill_boxed_recv_value_gc_root.rb 5 1 pass pass
+test/poly_mode_oint_beside_stat.rb 1 1 pass pass
+test/poly_str_search_oint_beside_user_method.rb 5 1 pass pass
+test/proc_call_blk_gc_root.rb 2 0
+test/proc_call_literal_safe_navigation.rb 0 0
+test/proc_safe_nav_call.rb 6 0
+test/ptr_array_nil_elem_alias.rb 20 15 pass pass
+test/ptr_array_nil_elem_call.rb 8 5 pass pass
+test/ptr_array_nil_elem_read_begin.rb 7 5 pass pass
+test/ptr_array_nil_elem_read_case.rb 6 6 pass pass
+test/ptr_array_nil_elem_read_case_in.rb 6 5 pass pass
+test/ptr_array_nil_elem_read_elsif_ladder.rb 6 6 pass pass
+test/ptr_array_nil_elem_store_begin.rb 9 6 pass pass
+test/ptr_array_nil_elem_store_case.rb 8 7 pass pass
+test/ptr_array_nil_elem_store_case_in.rb 8 6 pass pass
+test/rfind_poly_safe_nav_subclass.rb 4 2 pass pass
+test/root_reopen_safe_navigation.rb 3 2 pass pass
+test/root_reopen_safe_navigation_forms.rb 4 3 pass pass
+test/rt_gc_root_stress.rb 4 1 pass pass
+test/safe_nav_arg_iterators.rb 2 2 pass pass
+test/safe_nav_arg_mutates_receiver.rb 17 7 pass pass
+test/safe_nav_arity_check.rb 6 6 pass pass
+test/safe_nav_arity_evaluates_all_args.rb 1 1 pass pass
+test/safe_nav_array_returning.rb 0 0
+test/safe_nav_attr_op_write.rb 6 3 pass pass
+test/safe_nav_attr_writer_nil_recv.rb 8 8 pass pass
+test/safe_nav_block_calls.rb 37 0
+test/safe_nav_block_family.rb 9 0
+test/safe_nav_block_param_shapes.rb 11 1 pass pass
+test/safe_nav_block_tail_value.rb 1 1 pass pass
+test/safe_nav_blockless_enumerator.rb 1 0
+test/safe_nav_boxed_recv_own_method.rb 6 3 pass pass
+test/safe_nav_boxed_size_dispatch.rb 4 4 pass pass
+test/safe_nav_builtin_pointer.rb 3 0
+test/safe_nav_builtin_scalar.rb 14 1 pass pass
+test/safe_nav_chain_receiver_once.rb 3 3 pass pass
+test/safe_nav_chunk_family.rb 2 1 pass pass
+test/safe_nav_chunk_family_to_a.rb 9 3 pass pass
+test/safe_nav_class_value_hoisted_arg.rb 4 2 pass pass
+test/safe_nav_copy_of_held_receiver.rb 3 1 pass pass
+test/safe_nav_hash_face_boxed.rb 5 3 pass pass
+test/safe_nav_inlined_yield_call.rb 11 3 pass pass
+test/safe_nav_int_into_nullable_slot.rb 6 6 pass pass
+test/safe_nav_int_sum.rb 2 0
+test/safe_nav_iter_stmt.rb 8 0
+test/safe_nav_lazy_chain_force.rb 9 4 pass pass
+test/safe_nav_nil_class_value.rb 9 1 pass pass
+test/safe_nav_no_c_nil_result.rb 6 0
+test/safe_nav_null_pointer_param.rb 6 0
+test/safe_nav_on_chained_producer_return.rb 11 9 pass pass
+test/safe_nav_on_forwarded_nil_local.rb 5 1 pass pass
+test/safe_nav_on_local_set_by_or_write.rb 9 1 pass pass
+test/safe_nav_on_nil_only_local_as_arg.rb 4 3 pass pass
+test/safe_nav_on_parameter_from_or_write.rb 5 0
+test/safe_nav_or_nil.rb 7 7 pass pass
+test/safe_nav_poly_builtin_surface.rb 79 1 pass pass
+test/safe_nav_poly_dispatch.rb 3 3 pass pass
+test/safe_nav_poly_each_nil_class.rb 1 0
+test/safe_nav_predicate.rb 1 1 pass pass
+test/safe_nav_push_nil_array.rb 3 3 pass pass
+test/safe_nav_range_literal_index_ends_once.rb 5 3 pass pass
+test/safe_nav_reopened_builtin.rb 37 23 pass pass
+test/safe_nav_specialized_miss.rb 19 8 pass pass
+test/safe_nav_step_skips_args_on_nil.rb 2 2 pass pass
+test/safe_nav_string_bang_arg_runs.rb 5 1 pass pass
+test/safe_nav_string_mutator_statement.rb 26 10 pass pass
+test/safe_nav_string_mutator_user_override.rb 5 2 pass pass
+test/safe_nav_tap_then_nil.rb 18 3 pass pass
+test/safe_nav_thread_attr_class_arm.rb 7 1 pass pass
+test/safe_nav_typed_receiver.rb 7 7 pass pass
+test/safe_nav_void_method.rb 12 11 pass pass
+test/safe_nav_writer_before_accessor.rb 4 3 pass pass
+test/safe_navigation_block_argument_order.rb 3 1 pass pass
+test/safe_navigation_returns_nil.rb 2 2 pass pass
+test/setter_value_oint_temp_per_call.rb 5 3 pass pass
+test/sized_poly_array_nil_n.rb 2 0
+test/str_array_compact_nil.rb 0 0
+test/str_array_include_nil_arg.rb 4 2 pass pass
+test/str_unpack_gc_root.rb 0 0
+test/string_affix_splat_safe_nav.rb 1 1 pass pass
+test/string_bang_chain_safe_nav_variable.rb 0 0
+test/string_dedup_fresh_gc_root.rb 2 2 pass pass
+test/string_split_inline_arg_gc_root.rb 2 1 pass pass
+test/struct_string_member_gc_root.rb 2 0
+test/times_upto_boxed_nil_recv.rb 0 0
+test/to_ary_version_typed_array_nil.rb 8 4 pass pass
+test/typed_array_assoc_nil.rb 1 1 pass pass
+test/typed_array_empty_pick_nil.rb 1 1 pass pass
+test/typed_array_empty_returns_nil.rb 0 0
+test/typed_array_nil_lo_rises.rb 1 1 pass pass
+test/typed_float_array_nil_pop_shift_min_max.rb 0 0
+test/typed_int_array_nil_pop_shift_min_max.rb 0 0

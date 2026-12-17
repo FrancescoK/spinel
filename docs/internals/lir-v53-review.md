@@ -1,18 +1,121 @@
-# Spinel LIR review • v5.3 and the iterator draft
+# Spinel LIR review through v5.6
 
-[#7100 phase 2](https://github.com/matz/spinel/issues/7100) · 17 December 2026 · [Design note](lir-design.md) · [Patches, probes and evidence](../../review)
+[#7100 phase 2](https://github.com/matz/spinel/issues/7100) · 17 December 2026 · [Reviewed proposal](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/docs/internals/lir-design.md) · [Prototype branch](https://github.com/FrancescoK/spinel/tree/lir-v56-contracts) · [Full prototype diff](https://github.com/FrancescoK/spinel/compare/79f935c06bb89fc7983a18c10d414dcfad0558b5...7e0b850818072cd9f3f446bf6305af01979d62a4) · [Evidence](../../review/v56)
+
+**Keep Path A and the opt-in boundary. Make the next landing a shared dispatch and storage contract.** The typed CFG handles an important case better than legacy already. It can hold a receiver across a reassignment inside an argument. But the two backends still disagree about how to evaluate a call, and both can call a parent setter where a child defined an attribute. I would pause expansion until one ordinary family works through the same resolution in both backends and the malformed-graph tests below are enforced.
+
+I reviewed [v5.5](https://github.com/FrancescoK/spinel/commit/aaa8efb98c7da4e57075575faabd5a1ddaef8e80) and [v5.6](https://github.com/FrancescoK/spinel/commit/79f935c06bb89fc7983a18c10d414dcfad0558b5) against [committed v5.4](https://github.com/FrancescoK/spinel/commit/2568297405e15c7dc494011ed27f5c3b75c8c42b). The [working prototype](https://github.com/FrancescoK/spinel/tree/7e0b850818072cd9f3f446bf6305af01979d62a4) starts at v5.6. Findings in this section refer to those revisions. The earlier review below preserves the historical measurements and experiments.
+
+## What the sample proves
+
+| Revision | Native entries out of 1,568 | Files with native entries | Newly native tests / benchmarks, counted by entry |
+|---|---:|---:|---:|
+| v5.4 | 683 | 172 | baseline |
+| v5.5 | 685 | 173 | 2 / 0 |
+| v5.6 | 740 | 177 | 10 / 45 |
+| Prototype | 740 | 177 | 0 / 0 |
+
+I matched **file and emitted symbol** across [285 inputs](../../review/sample), then checked the [57 gains](../../review/v56/selection.tsv) against the actual IR. No entries regressed. Both v5.5 gains contain casts. None of the 740 native bodies contains `obj_cls_id`, `ptr_eq` or `ptr_ne`. A passing sample therefore says little about class switches or identity comparison. A direct call in the dump cannot by itself identify a source `super`.
+
+**Fields justify the work.** Of the 55 v5.6 gains, 41 use fields, including 37 reads, 15 writes and 11 with both. Five contain Math calls, two of those also access fields, and one contains a hash membership test. These are counts of bodies using operations. Several changes can enable the same body.
+
+**Retirement still needs a plan.** Between v5.4 and v5.6, `src/` grew by 1,487 insertions and 23 deletions. The six new queries for switches, attributes, identity, nil behavior, Math calls and Math constants have only LIR consumers. [Layer 1](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/call_plan.c#L29999) is the right home for these decisions. The measure of success is deleting the corresponding decision in legacy or demonstrating why a particular caller still needs a different answer.
+
+## Share the decision at the point where Ruby semantics are known
+
+| Owner | Contract | What remains local |
+|---|---|---|
+| Layer 1 lookup | Resolve the written selector at the call's load point, including visibility, aliases, undefinitions, nil behavior and the starting owner for `super`. Distinguish a method, a generated field operation and a missing or unresolved target. | Decline the entire method when a required case is unrepresentable. |
+| Layer 1 storage and ABI | Supply the exact holder and `Repr`, defining and receiving classes, optional storage, frozen and assignment-mark obligations, and each target's settled signature. | C spelling, temporary placement, SSA values and branch layout. |
+| Call evaluation | Capture the receiver once. Safe navigation skips arguments on nil. Otherwise evaluate arguments left to right, then check the receiver and adapt values for the chosen target. An assignment returns its original RHS. | A backend can reuse a local only with proof that it stays bound. |
+| LIR | Express a restricted class switch as ordinary edges, casts, direct calls and field operations. Freeze the facts needed for an independent verifier. | Rooting, frame layout and inlining depend exclusively on verified IR and effects. |
+
+### High • Mixed setters need a field target in the switch
+
+[Three classes](../../review/v56/probes/writer-wins.rb) define `Old#x=`, `New < Old` with `attr_writer :x`, then `Next < New` with another explicit setter. The call `put(b, 4)` returns 4 in **all** builds. Inspecting the object reveals the failure. Both unmodified builds store **14** on `New`. LIR declines `put` and the [legacy uniform switch](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/codegen_fold.c#L14241) groups classes 0 and 1 under `Old#x=`. [A two-class version](../../review/v56/probes/writer-pair.rb) uses a boxed receiver and stores 15 instead of 5.
+
+The existing [lookup contract](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/call_plan.h#L432) explains why. Querying the plain name `x=` can find the inherited method. Asking for `x` with `CT_WRITER` returns `ML_ATTR` with owner `New`. The [v5.6 switch planner](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/call_plan.c#L30039) admits only `ML_METHOD`. Repeating the ancestry walk in a new helper would preserve two implementations of the precedence rule.
+
+In the prototype the [writer lookup](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/call_plan.c#L30021) uses `CT_WRITER` for precedence and `CT_ATTR` for availability at the call site. The [switch](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/call_plan.c#L30075) maps classes to distinct targets. Ordinary methods share one target per implementation. A store carries its exact holder layout, including the full `Repr`. The [legacy uniform emitter](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/codegen_fold.c#L14241) and [LIR lowering](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/lir_lower.c#L1864) consume this mapping. The [boxed planner](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/call_plan.c#L29999) now includes generated writers for assignments whose RHS is held separately. Both cases store the right value. The three-class caller selects LIR, the boxed caller still uses legacy.
+
+**Limit.** Legacy can use the mixed plan when the argument temporary fits the field, including lifting a scalar into an optional slot. Incompatible conversions, per-arm argument lists and unresolved targets still have the old fallback. A fallback can still make the original mistake. Move conversions into explicit argument adaptations before expanding this set. Keep the existing special cases for visibility, method versions and native objects until each has a replacement. Add the field as a first-class inference target too. [Plan checking](../../review/v56/plans.txt) still reports an unrecorded `Next#x=` arm in the direct `New.new` control. That switch includes a descendant which this allocation cannot produce.
+
+### High • Capture the receiver before the first argument
+
+[This probe](../../review/v56/probes/dispatch.rb) runs `a.value((log << "arg"; a = b; "go"))`. Ruby and v5.6 LIR call the original receiver and return `"docgo"`. Legacy emits `lv_a = lv_b` before reading `lv_a->cls_id` and returns `"namego!?"`. The setter variant also writes the wrong object. [The prototype](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/codegen_call_recv.c#L13790) reuses the existing proof that a local stays bound and otherwise saves and roots it. It also removes a second setter-value wrapper on instance switches. Saving the receiver after that wrapper ran was too late.
+
+Keep [v5.5's order](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/lir_lower.c#L1878) and the separate original RHS. The updated lowering snapshots one callee or field descriptor per target, takes common hints from those descriptors and converts the evaluated arguments inside the chosen block. The descriptor indices survive nested calls growing the tables. One remaining cost is a class-indexed scratch map per switch. Measure compilation on wide hierarchies before deciding whether to pool it.
+
+### Keep `super` as lookup followed by a direct call
+
+[Forwarded, explicit and aliased calls](../../review/v56/probes/supers.rb) matched Ruby, including a reassigned parameter forwarded across two levels. [A block-bearing case](../../review/v56/probes/super-block.rb) correctly stayed on legacy. Preserve [the existing resolution](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/lir_lower.c#L1990), especially the lexical owner, the forwarded **current** parameter slots and the arity check for `Object#initialize`.
+
+The next deletion is duplicated signature inspection in direct, switch, constructor and `super` lowering. Have Layer 1 expose the settled parameter representations alongside `ScopeAbi`. Bind a source for each argument, either an explicit expression or a current parameter slot. Use the same target adapter for all plain calls. Keep defaults, rest, keywords, block forwarding and module hooks with the general binder until representable. No new `SUPER` instruction is needed.
+
+### High • Make effects and casts verifiable
+
+[Fault injection](../../review/v56/contracts.c) runs the structural check, simplifier, full verifier, GC analysis and frame verifier. These are malformed graphs constructed in C. I did not observe the Ruby lowerer produce them.
+
+| Graph | [v5.6](../../review/v56/contracts.before) | [Prototype](../../review/v56/contracts.after) |
+|---|---|---|
+| `sqrt(-1)` inside a valid protected region, zero-initialized call metadata, String used only in the handler | Accepted, String unrooted | Accepted, String rooted |
+| `sin(-1)` in that same graph | No root | No root |
+| Cast to an unrelated class, immediately read a field | Accepted | Rejected |
+| Optional field with a nil bit but scalar destination | Accepted | Rejected |
+
+The [effect query](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/lir.c#L409) trusts a second bit supplied by lowering while the [verifier](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/lir.c#L1298) infers arity from enum order. Both facts belong to the operation. [One list](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/builtin_math.inc) supplies all 26 ordinary Math signatures, effects and C helpers to planning, verification, GC and both emitters. It removes the fallback to `sqrt` for an unknown operation. The old specialized argument handling for complex square roots and two-argument logarithms stays. Inference still has broader result rules, including special cases for boxed and complex arguments.
+
+[Cast verification](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/lir.c#L1459) uses frozen parent links. A widening cast needs ancestry. A narrowing cast needs a switch reading the same SSA receiver, and every incoming case must establish the destination class. A default edge is insufficient. The self-tests swap the receiver, add an incompatible base-class key and route the default into the arm. Keep this conservative rule until CFG transformations need a more general proof. Field verification now checks the receiver type, nil bit and representation for consistency. The actual layout still comes from trusted Layer 1 snapshots.
+
+### Medium • Preserve the purpose of conversion
+
+[Five native methods](../../review/v56/probes/nil-index.rb) cover `String#[]`, `slice`, `getbyte`, a nil length and a length with side effects. Ruby raises `TypeError` with `no implicit conversion from nil to integer`. [Generic unwrapping](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/lir_emit.c#L520) instead reports `nil can't be coerced into Integer`. Legacy gets the message right and skips the last length effect.
+
+[The native experiment](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/lir_lower.c#L769) uses a checked integer-index conversion and the existing `sp_oint_arg`. [Legacy](https://github.com/FrancescoK/spinel/blob/7e0b850818072cd9f3f446bf6305af01979d62a4/src/codegen_call_recv.c#L9502) reuses its ordered operand handling even when the receiver is known non-nil. Both now preserve the last effect. Before adding another conversion, put the argument role on the Layer 1 primitive or parameter contract. Keep arithmetic, index conversion and nil-receiver failure distinct.
+
+[Numeric conversions](../../review/v56/probes/floats.rb), [domain errors](../../review/v56/probes/math.rb), [hash membership](../../review/v56/probes/keys.rb) and [overridden equality](../../review/v56/probes/eq.rb) matched Ruby on the exercised shapes. The equality callers declined, as did some hash key representations. The [promoted integer control](../../review/v56/probes/wide.rb) stayed on legacy for the reader and writer. Keep the negative selection tests. The fallback results establish semantics only for those inputs.
+
+## What I would land
+
+1. **Take the verifier and Math changes in small commits.** Enforce the field and cast invariants. Derive Math effects from one immutable descriptor. Keep the missing-unwind experiment below as a separate blocker for exception regions. Correct Math metadata cannot repair a missing exceptional edge.
+2. **Land the receiver and writer changes with the executable regressions.** Keep the successful default and LIR runs as independent requirements. Use actual calls, including the two-class boxed shape. Add the remaining storage adaptations, route the uniform fallback through the same plan, then delete its per-class lookup. Keep only the genuinely general binder on the older route.
+3. **Finish the default Range fix before widening coverage.** The [new iterator plan](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/call_plan.c#L29943) declines an overridden `each` but the [executed probe](../../review/evidence/v56-probes.txt) still prints `[2, 3]` and `[]` where Ruby prints `[43]` and `[42]`. The [golden test](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/test/lir_prototype.rb#L1341) skips this call in its usual invocation. Require the actual output.
+4. **Gate the default switch on retirement and measured cost.** For each family, require both a positive native and a negative fallback test, GC stress, and an identified old decision that disappears. Compare compilation time, generated code size, GC roots and execution time before enabling the backend by default.
+
+This is a prototype. The [Math](../../review/v56/math.patch) and [initial writer](../../review/v56/writer.patch) extractions together remove 44 lines net. The full experiment, with dispatch, verifier checks and built-in self-tests, changes 15 files under `src/` by **+639 / −447**. The seven legacy codegen files account for **+103 / −91**. This improves ownership and catches real errors, but it does not yet shrink legacy overall. I would require the uniform fallback deletion in step 2 before calling that migration complete.
+
+## Reproducing v5.5 and v5.6
+
+On arm64 macOS with Ruby 4.0.10 the golden test matched byte for byte. [All 128 selected tests](../../review/v56/sample.txt) passed with effect checking in normal and GC stress/verify runs. Benchmarks were translated only. [105 related tests](../../review/v56/related.tsv) passed in both backends in both modes. Two also occur in the selected sample. [Sixteen differential probes](../../review/v56/probes.before) had four default and four opt-in mismatches across five files before the changes. [All passed afterward](../../review/v56/probes.after), including the alias and frozen-object controls. These comparisons use status and stdout, including rescued exception text. The full repository suite and performance gates remain open.
+
+[Generated C comparisons](../../review/v56/changes.txt) found no default changes from v5.4 to v5.6 after normalizing checkout roots. The two initial extractions produced identical C in both modes across all 301 files. With the [index](../../review/v56/index.patch) and [field](../../review/v56/field.patch) experiments added, only the two targeted index probes changed, both under `--lir`. The complete prototype changes six default and one opt-in translation in the 285-file sample. No sample selection changed. The three changed default tests also passed directly in both modes. Some benchmark builds now root additional receiver temporaries, including the point and normal in `bm_ao_render.rb`. Tighten that with a proof of operand stability before claiming a performance win.
+
+Start in a disposable clone of the fork with `origin/lir-v5-review` available. The [compiler commits](https://github.com/FrancescoK/spinel/compare/79f935c06bb89fc7983a18c10d414dcfad0558b5...7e0b850818072cd9f3f446bf6305af01979d62a4) include four regression fixtures with Ruby-derived output. The review branch stores the evidence separately to preserve this document's URL.
+
+```sh
+git switch --detach 7e0b850818072cd9f3f446bf6305af01979d62a4
+git restore --source=origin/lir-v5-review --worktree -- review
+make -j5 bin/spinel lib/libspinel_rt.a lib/libspinel_rt_mt.a \
+  packages/json/sp_json.o packages/strscan/sp_strscan.o packages/stringio/sp_stringio.o
+ruby test/lir_prototype.rb | diff -u test/lir_prototype.rb.expected -
+LANE=--check-lir-effects ruby review/sample.rb | sort | diff -u review/v56/sample.txt -
+python3 review/v56/related.py | diff -u review/v56/related.tsv -
+ruby review/check.rb $(ls review/v56/probes/*.rb | grep -v wide) \
+  | sed 's/[[:space:]]*$//' | diff -u review/v56/probes.after -
+cc -O2 -ffunction-sections -fdata-sections -Wl,-dead_strip -Isrc -Ibuild/csrc \
+  -Ivendor/prism/include review/v56/contracts.c src/lir.c src/types.c -o build/contracts
+build/contracts | diff -u review/v56/contracts.after -
+```
+
+Run [coverage.py](../../review/v56/coverage.py) with the v5.4, v5.5 and v5.6 compiler paths in order. Run [compare.py](../../review/v56/compare.py) with v5.4, v5.6, the initial extractions, the four patches together and the final compiler. Build the intermediate binaries on v5.6, applying `math.patch` and `writer.patch` before `index.patch` and `field.patch`. Keep compiler copies beside their own `bin/spinel` so each can find its runtime. Run `wide.rb` separately with `--int-overflow=promote`.
+
+---
+
+## Historical review at v5.3 and the iterator draft
 
 **Keep Path A and land the verified core behind the flag. Split the exception and iterator work out of that landing.** Whole-method selection, typed SSA values, block arguments, explicit storage and a separately testable frame planner are good foundations. The next investment should be shared decisions about Ruby semantics. The updated block migration fixes a parameter-binding regression. In the reviewed draft, both native and legacy Range traversal bypass a user-defined method. A separate exception experiment shows that two individually plausible descriptions of control flow can disagree about whether a String needs a GC root.
 
 This review covers [v5.3](https://github.com/FrancescoK/spinel/commit/f3f2fa68a490415bdb853ec432279862bfcaa627) and the [v5.4 draft](../../review/snapshots/v54-draft.patch), including the updated `redo` logic and golden tests. The draft identifiers `653438f484`, `86c5511cfb` and `d89ce2bd29` refer to local snapshots. The [reproduction instructions](#reproducing-the-review) explain how to reconstruct them from the fork. The first two snapshots have identical compiler sources.
-
-## Follow-up on v5.6
-
-I rechecked the highest-priority findings at [`79f935c06b`](https://github.com/FrancescoK/spinel/commit/79f935c06bb89fc7983a18c10d414dcfad0558b5). This was a targeted check. The architectural review below is pinned to v5.3 and the v5.4 draft.
-
-1. **Fix exception verification first.** [The harness](../../review/contracts.c) still loses the root when the unwind edge is missing. The [hardening experiment](../../review/contracts.patch) applies to v5.6 and reproduces the same [rejections](../../review/evidence/contracts.after). Start with a failing negative test in the compiler and derive liveness from verified region membership.
-2. **Finish the Range migration on the default path.** [The new plan](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/src/call_plan.c#L29943) checks for an overridden `each`. LIR now correctly declines the two affected methods. The [golden test](https://github.com/FrancescoK/spinel/blob/79f935c06bb89fc7983a18c10d414dcfad0558b5/test/lir_prototype.rb#L1341) skips executing that call unless given over 999 arguments. In the [executed probe](../../review/evidence/v56-probes.txt), both builds still produce `[2, 3]` and `[]` where Ruby returns `[43]` and `[42]`. Require the actual output and share the traversal decision with legacy before adding more iterator families.
-3. **Measure retirement alongside coverage.** The golden test passes. On the [same 285 files](../../review/sample), v5.6 selects **740 / 1,568** entries (47.2%) across 177 files. [All 128 selected tests](../../review/evidence/v56.tsv) passed in normal and GC stress/verify runs with effect checking enabled. Benchmarks were translated only. [All 683 entries from the draft stay native, with 57 gains](../../review/evidence/v56-delta.tsv). From v5.3 to v5.6, `src/` changed by 2,395 insertions and 47 deletions. The next family should identify a legacy decision it can remove.
 
 | Decision at the draft revision | Evidence |
 |---|---|

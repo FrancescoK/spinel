@@ -1,0 +1,23 @@
+benchmark/bm_ao_render.rb default full prototype
+benchmark/bm_ao_render.rb LIR full prototype
+benchmark/bm_jekyll_lite.rb default full prototype
+benchmark/bm_micro_lisp.rb default full prototype
+test/safe_nav_attr_writer_nil_recv.rb default full prototype
+test/safe_nav_typed_receiver.rb default full prototype
+test/safe_nav_void_method.rb default full prototype
+review/v56/probes/alias.rb default full prototype
+review/v56/probes/alias.rb LIR full prototype
+review/v56/probes/dispatch.rb default full prototype
+review/v56/probes/nil-index.rb default full prototype
+review/v56/probes/nil-index.rb LIR core
+review/v56/probes/nil-index.rb LIR full prototype
+review/v56/probes/string.rb LIR core
+review/v56/probes/string.rb LIR full prototype
+review/v56/probes/writer-pair.rb default full prototype
+review/v56/probes/writer-pair.rb LIR full prototype
+review/v56/probes/writer-wins.rb default full prototype
+review/v56/probes/writer-wins.rb LIR full prototype
+review/v56/probes/writer.rb default full prototype
+review/v56/probes/writer.rb LIR full prototype
+285 sample files and 16 probes
+{'default full prototype': 12, 'LIR full prototype': 7, 'LIR core': 2}

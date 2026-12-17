@@ -1,0 +1,64 @@
+alias.rb Ruby "[7, 7, [7, 2]]\n[7, 7, [1, 7]]\n"
+  default PASS / PASS
+  initialize=lir both=lir change=reason=user-dispatch x==lir x=lir
+  LIR PASS / PASS
+dispatch.rb Ruby "[\"docgo\", \"name\"]\n[\"namego!?\", \"doc\"]\n[\"copygo!?\", \"name\"]\n[\"start\", \"arg\", \"arg\", \"arg\"]\n\"x\"\n\"xS\"\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\"]\n\"docgo\"\n\"copygo!?\"\n:value\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\", \"used\", \"used\", \"used\"]\n"
+  default FAIL "[\"namego!?\", \"name\"]\n[\"docgo\", \"doc\"]\n[\"namego!?\", \"name\"]\n[\"start\", \"arg\", \"arg\", \"arg\"]\n\"x\"\n\"name\"\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\"]\n\"xgo\"\n\"copygo!?\"\n:value\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\", \"used\", \"used\", \"used\"]\n"  / FAIL "[\"namego!?\", \"name\"]\n[\"docgo\", \"doc\"]\n[\"namego!?\", \"name\"]\n[\"start\", \"arg\", \"arg\", \"arg\"]\n\"x\"\n\"name\"\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\"]\n\"xgo\"\n\"copygo!?\"\n:value\n[\"start\", \"arg\", \"arg\", \"arg\", \"write\", \"used\", \"used\", \"used\"]\n"
+  initialize=lir value=lir adjust==lir label=lir value=lir adjust==lir route=lir set_it=lir tail=lir
+  LIR PASS / PASS
+eq.rb Ruby "true\nfalse\nfalse\ntrue\ntrue\n"
+  default PASS / PASS
+  initialize=lir ===lir different=reason=builtin-row same=reason=user-dispatch
+  LIR PASS / PASS
+floats.rb Ruby "3\n0\n9.223372036854776e+18\n\"NaN\"\n\"Infinity\"\n"
+  default PASS / PASS
+  to_int=lir to_float=lir
+  LIR PASS / PASS
+frozen.rb Ruby "true\ntrue\ntrue\ntrue\n"
+  default PASS / PASS
+  initialize=lir write=lir on_frozen=reason=begin-exc
+  LIR PASS / PASS
+hash.rb Ruby "[true, true, true, true]\n[false, false, false, false]\ntrue\nfalse\ntrue\nfalse\n"
+  default PASS / PASS
+  find=reason=slot-read strkey=reason=builtin-row numeric=reason=hash-key
+  LIR PASS / PASS
+keys.rb Ruby "[true, true, true, true]\n[false, false, false, false]\n[false, false]\n[true, true]\ntrue\nfalse\ntrue\ntrue\n"
+  default PASS / PASS
+  int_key=lir text_key=lir symbol_key=reason=slot-read dynamic=lir
+  LIR PASS / PASS
+math.rb Ruby "-2.0\n2.0\n3.0\n[0.6435011087932844, 5.0, -0.9899924966004454]\n0.792481250360578\n5.0\n\"kept!\"\n"
+  default PASS / PASS
+  root=lir logbase=lir trig=lir order=lir both=lir dom=lir
+  LIR PASS / PASS
+nil-index.rb Ruby "\"b\"\n\"bc\"\n98\n\"a\"\n\"bc\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n[\"start\", \"length\", \"length\"]\n"
+  default FAIL "\"b\"\n\"bc\"\n98\n\"a\"\n\"bc\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n[\"start\", \"length\"]\n"  / FAIL "\"b\"\n\"bc\"\n98\n\"a\"\n\"bc\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n\"no implicit conversion from nil to integer\"\n[\"start\", \"length\"]\n"
+  from_brackets=lir from_slice=lir from_byte=lir from_length=lir later=lir
+  LIR FAIL "\"b\"\n\"bc\"\n98\n\"a\"\n\"bc\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n[\"start\", \"length\", \"length\"]\n"  / FAIL "\"b\"\n\"bc\"\n98\n\"a\"\n\"bc\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n\"nil can't be coerced into Integer\"\n[\"start\", \"length\", \"length\"]\n"
+reflect.rb Ruby "[:@x]\ntrue\n1\n2\n2\n[:@x]\ntrue\n[:@y]\nfalse\nnil\n2\n2\n[:@y, :@x]\ntrue\n"
+  default PASS / PASS
+  initialize=lir initialize=lir put=reason=builtin-row get=reason=builtin-row before=reason=nil-builtin
+  LIR PASS / PASS
+string.rb Ruby "[\"é\", \"é\", 169]\n[nil, nil, nil]\n[nil, \"\", 169]\n[true, true]\n:te\n\"b\"\n\"no implicit conversion from nil to integer\"\n"
+  default PASS / PASS
+  get=lir checks=lir optional=lir
+  LIR FAIL "[\"é\", \"é\", 169]\n[nil, nil, nil]\n[nil, \"\", 169]\n[true, true]\n:te\n\"b\"\n\"nil can't be coerced into Integer\"\n"  / FAIL "[\"é\", \"é\", 169]\n[nil, nil, nil]\n[nil, \"\", 169]\n[true, true]\n:te\n\"b\"\n\"nil can't be coerced into Integer\"\n"
+super-block.rb Ruby "10\n0\n"
+  default PASS / PASS
+  f#pf=reason=entry-yield f#pf=reason=entry-yield
+  LIR PASS / PASS
+supers.rb Ruby "[\"a:2\", 3]\n[\"b!:6\", 6]\n[\"z!:7\", 7]\n\"d!:10\"\n"
+  default PASS / PASS
+  go=lir add=lir go=lir add=lir go=lir perform=lir __inc=lir
+  LIR PASS / PASS
+writer-pair.rb Ruby "2\n5\n12\n5\n"
+  default FAIL "2\n5\n12\n15\n"  / FAIL "2\n5\n12\n15\n"
+  x==lir value=lir write=reason=user-dispatch
+  LIR FAIL "2\n5\n12\n15\n"  / FAIL "2\n5\n12\n15\n"
+writer-wins.rb Ruby "3\n3\n4\n5\n13\n4\n25\n"
+  default FAIL "3\n3\n4\n5\n13\n14\n25\n"  / FAIL "3\n3\n4\n5\n13\n14\n25\n"
+  x==lir value=lir x==lir put=reason=user-dispatch direct=reason=user-dispatch
+  LIR FAIL "3\n3\n4\n5\n13\n14\n25\n"  / FAIL "3\n3\n4\n5\n13\n14\n25\n"
+writer.rb Ruby "7\n[7, 2]\n8\n[1, 8]\n"
+  default PASS / PASS
+  initialize=lir both=lir assign=reason=user-dispatch x==lir
+  LIR PASS / PASS

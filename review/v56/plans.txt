@@ -1,0 +1,37 @@
+dispatch default
+plan-check: ucall-resolver: codegen 13 agree 0 differ 0 respecialized 0 none; inference 13 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 66 value: codegen switch, inference Document#value (inst)
+plan-check: ucall-virtual: node 88 adjust=: codegen switch, inference Document#adjust= (inst)
+plan-check: ucall-virtual: node 105 value: codegen switch, inference Document#value (inst)
+dispatch --lir
+plan-check: ucall-resolver: codegen 13 agree 0 differ 0 respecialized 0 none; inference 13 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 66 value: codegen switch, inference Document#value (inst)
+plan-check: ucall-virtual: node 88 adjust=: codegen switch, inference Document#adjust= (inst)
+plan-check: ucall-virtual: node 105 value: codegen switch, inference Document#value (inst)
+writer-wins default
+plan-check: ucall-resolver: codegen 9 agree 0 differ 0 respecialized 0 none; inference 9 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 44 x=: codegen switch, inference Old#x= (inst)
+writer-wins --lir
+plan-check: ucall-resolver: codegen 10 agree 0 differ 0 respecialized 0 none; inference 9 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 44 x=: codegen switch, inference Old#x= (inst)
+plan-check: ucall-unrecorded: node 55 x=: codegen Next#x= (switch)
+writer-pair default
+plan-check: ucall-resolver: codegen 5 agree 0 differ 0 respecialized 0 none; inference 5 agree 0 differ 0 none
+plan-check: poly-arms: 1 switches, 3 arms, 0 conflicts, 0 missing, 0 extra, 1 trials kept, 0 dropped
+writer-pair --lir
+plan-check: ucall-resolver: codegen 5 agree 0 differ 0 respecialized 0 none; inference 5 agree 0 differ 0 none
+plan-check: poly-arms: 1 switches, 3 arms, 0 conflicts, 0 missing, 0 extra, 1 trials kept, 0 dropped
+supers default
+plan-check: ucall-resolver: codegen 10 agree 0 differ 0 respecialized 0 none; inference 10 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 75 go: codegen switch, inference A#go (inst)
+plan-check: ucall-virtual: node 80 add: codegen switch, inference A#add (inst)
+supers --lir
+plan-check: ucall-resolver: codegen 10 agree 0 differ 0 respecialized 0 none; inference 10 agree 0 differ 0 none
+plan-check: poly-arms: 0 switches, 0 arms, 0 conflicts, 0 missing, 0 extra, 0 trials kept, 0 dropped
+plan-check: ucall-virtual: node 75 go: codegen switch, inference A#go (inst)
+plan-check: ucall-virtual: node 80 add: codegen switch, inference A#add (inst)

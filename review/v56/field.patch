@@ -1,0 +1,21 @@
+diff --git a/src/lir.c b/src/lir.c
+index 38dcb2c3f0..a597d359a6 100644
+--- a/src/lir.c
++++ b/src/lir.c
+@@ -1438,6 +1438,16 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
+ const char *lir_verify(const LirFunc *fn) {
+   if (!fn || fn->nblocks <= 0) return "empty function";
+   if (fn->blocks[0].nparams != 0) return "entry block has parameters";
++  for (int i = 0; i < fn->nfields; i++) {
++    const LirFieldDesc *fd = &fn->fields[i];
++    if (fd->ivar_idx < 0 || !ty_is_object(fd->obj_ty) ||
++        fd->recv_cid < 0 || ty_object_class(fd->obj_ty) != fd->recv_cid)
++      return "invalid field identity";
++    if (fd->is_opt != (fd->repr.kind == RK_OPT) ||
++        (fd->is_opt ? fd->ivar_nilbit_idx < 0 : fd->ivar_nilbit_idx != -1) ||
++        (fd->is_opt && fd->repr.as_ty != TY_INT && fd->repr.as_ty != TY_FLOAT))
++      return "inconsistent field nil bit and representation";
++  }
+   int nb = fn->nblocks;
+   int *def_bb  = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
+   int *def_pos = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;

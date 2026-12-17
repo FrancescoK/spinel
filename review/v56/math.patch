@@ -1,0 +1,342 @@
+diff --git a/Makefile b/Makefile
+index 1e67026e67..fe1feffa5d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -370,7 +370,7 @@ build/rbs/%.o: $(RBS_DIR)/src/%.c
+ # `spinel` is the single binary: it emits C and then drives cc to link it.
+ # (SPINEL itself is defined above, just before the `all` target.)
+
+-SPINEL_HDRS = src/cext_bridge.h src/builtin_ops.h src/implicit_calls.h src/codegen_call_arms.h src/builtin_names.h lib/sp_builtin_classes.h lib/sp_errno_names.h lib/sp_kernel_private.h src/call_plan.h src/value_pos.h src/value_origin.h src/implied_calls.h src/node_kinds.inc src/well_known_syms.inc src/codegen_poly.h src/repr.h src/holder.h src/node_table.h src/codegen.h src/codegen_internal.h src/types.h src/compiler.h src/analyze.h src/analyze_internal.h src/ffi_spec.h src/csplit.h src/ct_value.h src/ct_eval.h src/sp_strtab.h src/sp_strlist.h $(PLATFORM_HDRS)
++SPINEL_HDRS = src/cext_bridge.h src/builtin_ops.h src/builtin_math.inc src/implicit_calls.h src/codegen_call_arms.h src/builtin_names.h lib/sp_builtin_classes.h lib/sp_errno_names.h lib/sp_kernel_private.h src/call_plan.h src/value_pos.h src/value_origin.h src/implied_calls.h src/node_kinds.inc src/well_known_syms.inc src/codegen_poly.h src/repr.h src/holder.h src/node_table.h src/codegen.h src/codegen_internal.h src/types.h src/compiler.h src/analyze.h src/analyze_internal.h src/ffi_spec.h src/csplit.h src/ct_value.h src/ct_eval.h src/sp_strtab.h src/sp_strlist.h $(PLATFORM_HDRS)
+ # These tables are included by a single translation unit in each build.
+ SPINEL_OBJ_DIRS := build/csrc build/csrc-work build/csrc-trace build/csrc-san
+ $(addsuffix /builtin_names.o,$(SPINEL_OBJ_DIRS)): src/builtin_arity.inc src/builtin_method_tables.inc src/core_class_methods.inc src/core_singleton_methods.inc src/package_facts.inc
+diff --git a/src/builtin_math.inc b/src/builtin_math.inc
+new file mode 100644
+index 0000000000..ec65efd406
+--- /dev/null
++++ b/src/builtin_math.inc
+@@ -0,0 +1,27 @@
++/* Float-returning Math primitives. Expand with BOP_MATH(id, selector, arity, helper, may_raise). */
++BOP_MATH(SQRT, "sqrt", 1, "sp_math_sqrt", 1)
++BOP_MATH(SIN, "sin", 1, "sin", 0)
++BOP_MATH(COS, "cos", 1, "cos", 0)
++BOP_MATH(TAN, "tan", 1, "tan", 0)
++BOP_MATH(ASIN, "asin", 1, "sp_math_asin", 1)
++BOP_MATH(ACOS, "acos", 1, "sp_math_acos", 1)
++BOP_MATH(ATAN, "atan", 1, "atan", 0)
++BOP_MATH(SINH, "sinh", 1, "sinh", 0)
++BOP_MATH(COSH, "cosh", 1, "cosh", 0)
++BOP_MATH(TANH, "tanh", 1, "tanh", 0)
++BOP_MATH(ASINH, "asinh", 1, "asinh", 0)
++BOP_MATH(ACOSH, "acosh", 1, "sp_math_acosh", 1)
++BOP_MATH(ATANH, "atanh", 1, "sp_math_atanh", 1)
++BOP_MATH(EXP, "exp", 1, "exp", 0)
++BOP_MATH(CBRT, "cbrt", 1, "sp_math_cbrt", 0)
++BOP_MATH(EXPM1, "expm1", 1, "expm1", 0)
++BOP_MATH(LOG1P, "log1p", 1, "sp_math_log1p", 1)
++BOP_MATH(ERF, "erf", 1, "erf", 0)
++BOP_MATH(ERFC, "erfc", 1, "erfc", 0)
++BOP_MATH(GAMMA, "gamma", 1, "sp_math_gamma", 1)
++BOP_MATH(LOG, "log", 1, "sp_math_log", 1)
++BOP_MATH(LOG2, "log2", 1, "sp_math_log2", 1)
++BOP_MATH(LOG10, "log10", 1, "sp_math_log10", 1)
++BOP_MATH(ATAN2, "atan2", 2, "atan2", 0)
++BOP_MATH(HYPOT, "hypot", 2, "hypot", 0)
++BOP_MATH(LOG_BASE, "log", 2, "sp_math_log_base", 1)
+diff --git a/src/builtin_ops.h b/src/builtin_ops.h
+index d6e0ba715b..1061ebcc03 100644
+--- a/src/builtin_ops.h
++++ b/src/builtin_ops.h
+@@ -296,15 +296,27 @@ typedef enum {
+ /* Layer 1 Math module primitive IDs for plain float-returning Math.* calls. */
+ typedef enum {
+   BMATH_NONE = 0,
+-  BMATH_SQRT, BMATH_SIN, BMATH_COS, BMATH_TAN,
+-  BMATH_ASIN, BMATH_ACOS, BMATH_ATAN,
+-  BMATH_SINH, BMATH_COSH, BMATH_TANH,
+-  BMATH_ASINH, BMATH_ACOSH, BMATH_ATANH,
+-  BMATH_EXP, BMATH_CBRT, BMATH_EXPM1, BMATH_LOG1P,
+-  BMATH_ERF, BMATH_ERFC, BMATH_GAMMA,
+-  BMATH_LOG, BMATH_LOG2, BMATH_LOG10,
+-  BMATH_ATAN2, BMATH_HYPOT, BMATH_LOG_BASE
++#define BOP_MATH(id, name, argc, fn, raises) BMATH_##id,
++#include "builtin_math.inc"
++#undef BOP_MATH
++  BMATH_COUNT
+ } BopMathOp;
++
++typedef struct {
++  const char *name, *fn;
++  unsigned char argc, may_raise;
++} BopMathDesc;
++
++/* Also available to the verifier, which links without the compiler. */
++static inline const BopMathDesc *bop_math_desc(BopMathOp op) {
++  static const BopMathDesc rows[BMATH_COUNT] = {
++#define BOP_MATH(id, name, argc, fn, raises) [BMATH_##id] = {name, fn, argc, raises},
++#include "builtin_math.inc"
++#undef BOP_MATH
++  };
++  return op > BMATH_NONE && op < BMATH_COUNT ? &rows[op] : NULL;
++}
++
+ enum {
+   BOP_EFF_NO_GC        = 1u, /* proved allocation- and GC-free (verified by bop_check_contracts) */
+   BOP_EFF_PROTECT_RECV = 2u, /* caller must root receiver across call */
+diff --git a/src/call_plan.c b/src/call_plan.c
+index 5bbf7ef102..4e77597e51 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -30289,39 +30289,10 @@ int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out) {
+   if (!name) return 0;
+   int mci = comp_core_class(c, CORE_MATH);
+   if (mci >= 0 && cplan_undefined(c, mci, 1, name)) return 0;
+-  static const struct { const char *name; unsigned char argc; BopMathOp op; unsigned char may_raise; } tbl[] = {
+-    { "sqrt",   1, BMATH_SQRT,     1 },
+-    { "sin",    1, BMATH_SIN,      0 },
+-    { "cos",    1, BMATH_COS,      0 },
+-    { "tan",    1, BMATH_TAN,      0 },
+-    { "asin",   1, BMATH_ASIN,     1 },
+-    { "acos",   1, BMATH_ACOS,     1 },
+-    { "atan",   1, BMATH_ATAN,     0 },
+-    { "sinh",   1, BMATH_SINH,     0 },
+-    { "cosh",   1, BMATH_COSH,     0 },
+-    { "tanh",   1, BMATH_TANH,     0 },
+-    { "asinh",  1, BMATH_ASINH,    0 },
+-    { "acosh",  1, BMATH_ACOSH,    1 },
+-    { "atanh",  1, BMATH_ATANH,    1 },
+-    { "exp",    1, BMATH_EXP,      0 },
+-    { "cbrt",   1, BMATH_CBRT,     0 },
+-    { "expm1",  1, BMATH_EXPM1,    0 },
+-    { "log1p",  1, BMATH_LOG1P,    1 },
+-    { "erf",    1, BMATH_ERF,      0 },
+-    { "erfc",   1, BMATH_ERFC,     0 },
+-    { "gamma",  1, BMATH_GAMMA,    1 },
+-    { "log",    1, BMATH_LOG,      1 },
+-    { "log2",   1, BMATH_LOG2,     1 },
+-    { "log10",  1, BMATH_LOG10,    1 },
+-    { "atan2",  2, BMATH_ATAN2,    0 },
+-    { "hypot",  2, BMATH_HYPOT,    0 },
+-    { "log",    2, BMATH_LOG_BASE, 1 },
+-  };
+-  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+-    if ((int)tbl[i].argc == argc && sp_streq(name, tbl[i].name)) {
+-      out->op = tbl[i].op;
+-      out->argc = tbl[i].argc;
+-      out->may_raise = tbl[i].may_raise;
++  for (int i = BMATH_NONE + 1; i < BMATH_COUNT; i++) {
++    const BopMathDesc *row = bop_math_desc((BopMathOp)i);
++    if (row->argc == argc && sp_streq(name, row->name)) {
++      out->op = (BopMathOp)i;
+       return 1;
+     }
+   }
+diff --git a/src/call_plan.h b/src/call_plan.h
+index 79f9b2f716..ff5719b065 100644
+--- a/src/call_plan.h
++++ b/src/call_plan.h
+@@ -3719,8 +3719,6 @@ int cplan_nil_builtin_altered(Compiler *c, int id, const char *name);
+ /* Layer 1 Math module float-returning call plan (`Math.sqrt`, `Math.sin`, etc.). */
+ typedef struct {
+   BopMathOp op;
+-  unsigned char argc;
+-  unsigned char may_raise;
+ } CplanMathCall;
+
+ int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out);
+diff --git a/src/codegen_call_module.c b/src/codegen_call_module.c
+index 5d58af699d..7019c44eb8 100644
+--- a/src/codegen_call_module.c
++++ b/src/codegen_call_module.c
+@@ -1953,23 +1953,13 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
+   if (rcore == CORE_MATH) {
+     enum { MOP_SQRT = MOD_OP_BASE, MOP_FREXP, MOP_LOG2, MOP_LDEXP };
+     static const ModArm k_math_arms[] = {
+-      /* Domain-restricted functions route through sp_math_* wrappers that
+-         raise Math::DomainError on out-of-domain input (CRuby parity); the
+-         rest call libc directly (all reals are in domain). */
+-      {"sin", MOD_MATH1, 1, 1, "sin", 0}, {"cos", MOD_MATH1, 1, 1, "cos", 0},
+-      {"tan", MOD_MATH1, 1, 1, "tan", 0}, {"asin", MOD_MATH1, 1, 1, "sp_math_asin", 0},
+-      {"acos", MOD_MATH1, 1, 1, "sp_math_acos", 0}, {"atan", MOD_MATH1, 1, 1, "atan", 0},
+-      {"sinh", MOD_MATH1, 1, 1, "sinh", 0}, {"cosh", MOD_MATH1, 1, 1, "cosh", 0},
+-      {"tanh", MOD_MATH1, 1, 1, "tanh", 0}, {"asinh", MOD_MATH1, 1, 1, "asinh", 0},
+-      {"acosh", MOD_MATH1, 1, 1, "sp_math_acosh", 0}, {"atanh", MOD_MATH1, 1, 1, "sp_math_atanh", 0},
+-      {"exp", MOD_MATH1, 1, 1, "exp", 0}, {"cbrt", MOD_MATH1, 1, 1, "sp_math_cbrt", 0},
+-      {"expm1", MOD_MATH1, 1, 1, "expm1", 0}, {"log1p", MOD_MATH1, 1, 1, "sp_math_log1p", 0},
+-      {"erf", MOD_MATH1, 1, 1, "erf", 0}, {"erfc", MOD_MATH1, 1, 1, "erfc", 0},
+-      {"gamma", MOD_MATH1, 1, 1, "sp_math_gamma", 0}, {"lgamma", MOD_MATH1, 1, 1, "sp_math_lgamma", 0},
+-      {"log", MOD_MATH1, 1, 1, "sp_math_log", 0}, {"log2", MOD_MATH1, 1, 1, "sp_math_log2", 0},
+-      {"log10", MOD_MATH1, 1, 1, "sp_math_log10", 0}, {"atan2", MOD_MATH2, 2, 2, "atan2", 0},
+-      {"hypot", MOD_MATH2, 2, 2, "hypot", 0}, {"sqrt", MOP_SQRT, 1, 1, "sp_math_sqrt", 0},
+-      {"frexp", MOP_FREXP, 1, 1, NULL, 0}, {"log", MOP_LOG2, 2, 2, NULL, 0},
++#define BOP_MATH(id, name, argc, fn, raises) \
++      {name, BMATH_##id == BMATH_SQRT ? MOP_SQRT : BMATH_##id == BMATH_LOG_BASE ? MOP_LOG2 : \
++             argc == 1 ? MOD_MATH1 : MOD_MATH2, argc, argc, fn, 0},
++#include "builtin_math.inc"
++#undef BOP_MATH
++      {"lgamma", MOD_MATH1, 1, 1, "sp_math_lgamma", 0},
++      {"frexp", MOP_FREXP, 1, 1, NULL, 0},
+       {"ldexp", MOP_LDEXP, 2, 2, NULL, 0},
+     };
+     const ModArm *arm = MOD_ARM_FIND(k_math_arms, name, argc);
+@@ -2011,7 +2001,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
+         emit_indent(g_pre, g_indent);
+         buf_printf(g_pre, "double _t%d = %s;\n", t1, a1.p ? a1.p : "0"); free(a1.p);
+         /* computed as CRuby computes it (sp_math_log_base) */
+-        buf_printf(b, "sp_math_log_base(_t%d, _t%d)", t0, t1);
++        buf_printf(b, "%s(_t%d, _t%d)", arm->fn, t0, t1);
+         return 1;
+       }
+       case MOP_LDEXP:
+diff --git a/src/lir.c b/src/lir.c
+index 1831258056..a0b0d406a2 100644
+--- a/src/lir.c
++++ b/src/lir.c
+@@ -404,10 +404,12 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
+       if (row->eff_flags & BOP_EFF_PROTECT_ARG0) ef.protect_mask |= LIR_PROT_B;
+       return ef;
+     }
+-    case LIR_CALL_MATH:
++    case LIR_CALL_MATH: {
++      const BopMathDesc *row = bop_math_desc(in->u.math.op);
+       ef.may_gc = 0;
+-      ef.may_raise = in->u.math.may_raise ? 1 : 0;
++      ef.may_raise = !row || row->may_raise;
+       return ef;
++    }
+     case LIR_CALL_DIRECT:
+       ef.may_gc = 1;
+       ef.may_raise = 1;
+@@ -1301,10 +1303,9 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
+       if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_FLOAT ||
+           av->repr.kind != RK_SCALAR || av->repr.as_ty != TY_FLOAT)
+         return "call_math requires float operands and dst";
+-      int arity = 0;
+-      if (in->u.math.op >= BMATH_SQRT && in->u.math.op <= BMATH_LOG10) arity = 1;
+-      else if (in->u.math.op >= BMATH_ATAN2 && in->u.math.op <= BMATH_LOG_BASE) arity = 2;
+-      if (arity == 0) return "unknown call_math op";
++      const BopMathDesc *row = bop_math_desc(in->u.math.op);
++      if (!row) return "unknown call_math op";
++      int arity = row->argc;
+       if (arity == 1 && in->b != -1) return "call_math unexpected second operand";
+       if (arity == 2 && (!bv || bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_FLOAT))
+         return "call_math missing/non-float second operand";
+@@ -2933,7 +2934,7 @@ int lir_verify_self_test(void) {
+     LirInst *fs = lir_emit(fn, b0, LIR_OBJ_FIELD_SET, -1, 0); fs->a = vs; fs->b = vx; fs->u.field.field_id = fid;
+     LirInst *pe = lir_emit(fn, b0, LIR_PTR_EQ, veq, 0); pe->a = vs; pe->b = vs; pe->u.i = 0;
+     lir_emit(fn, b0, LIR_INT_TO_FLOAT, vf, 0)->a = vx;
+-    LirInst *mc = lir_emit(fn, b0, LIR_CALL_MATH, vr, 0); mc->a = vf; mc->u.math.op = BMATH_SQRT; mc->u.math.may_raise = 1;
++    LirInst *mc = lir_emit(fn, b0, LIR_CALL_MATH, vr, 0); mc->a = vf; mc->u.math.op = BMATH_SQRT;
+     fn->blocks[b0].term.kind = LIR_TERM_RET;
+     fn->blocks[b0].term.ret_val = vr;
+     if (lir_verify(fn) != NULL) {
+diff --git a/src/lir.h b/src/lir.h
+index eca50df593..80075489b6 100644
+--- a/src/lir.h
++++ b/src/lir.h
+@@ -165,7 +165,7 @@ typedef enum {
+   /* calls & safepoints */
+   LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
+   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
+-  LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op, u.math.may_raise) */
++  LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op) */
+   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
+   LIR_OBJ_CLS_ID,   /* dst: TY_INT = ((sp_<Cls>*)a)->cls_id (nil-checked with u.nil_msg if !a.non_null) */
+   LIR_OBJ_CAST,     /* dst: TY_OBJ(target) = (sp_<Target>*)a (pure pointer cast, preserves non_null) */
+@@ -225,7 +225,7 @@ typedef struct {
+     } bop;                                                            /* CALL_OP */
+     int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
+     struct { int field_id; const char *nil_msg; } field; /* OBJ_FIELD_GET, OBJ_FIELD_SET */
+-    struct { BopMathOp op; unsigned char may_raise; } math; /* CALL_MATH */
++    struct { BopMathOp op; } math; /* CALL_MATH */
+     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
+     int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
+   } u;
+diff --git a/src/lir_emit.c b/src/lir_emit.c
+index e243db620b..b6f455e385 100644
+--- a/src/lir_emit.c
++++ b/src/lir_emit.c
+@@ -257,38 +257,6 @@ static const char *lir_arr_cname(TyKind at) {
+   return array_kind(at);
+ }
+
+-static const char *lir_math_c_fn(BopMathOp op) {
+-  switch (op) {
+-    case BMATH_SQRT:     return "sp_math_sqrt";
+-    case BMATH_SIN:      return "sin";
+-    case BMATH_COS:      return "cos";
+-    case BMATH_TAN:      return "tan";
+-    case BMATH_ASIN:     return "sp_math_asin";
+-    case BMATH_ACOS:     return "sp_math_acos";
+-    case BMATH_ATAN:     return "atan";
+-    case BMATH_SINH:     return "sinh";
+-    case BMATH_COSH:     return "cosh";
+-    case BMATH_TANH:     return "tanh";
+-    case BMATH_ASINH:    return "asinh";
+-    case BMATH_ACOSH:    return "sp_math_acosh";
+-    case BMATH_ATANH:    return "sp_math_atanh";
+-    case BMATH_EXP:      return "exp";
+-    case BMATH_CBRT:     return "sp_math_cbrt";
+-    case BMATH_EXPM1:    return "expm1";
+-    case BMATH_LOG1P:    return "sp_math_log1p";
+-    case BMATH_ERF:      return "erf";
+-    case BMATH_ERFC:     return "erfc";
+-    case BMATH_GAMMA:    return "sp_math_gamma";
+-    case BMATH_LOG:      return "sp_math_log";
+-    case BMATH_LOG2:     return "sp_math_log2";
+-    case BMATH_LOG10:    return "sp_math_log10";
+-    case BMATH_ATAN2:    return "atan2";
+-    case BMATH_HYPOT:    return "hypot";
+-    case BMATH_LOG_BASE: return "sp_math_log_base";
+-    default:             return "sp_math_sqrt";
+-  }
+-}
+-
+ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
+                              const char *rd, const char *ra, const char *rb, const char *rc, Buf *b) {
+   const LirFunc *fn = ec->fn;
+@@ -667,9 +635,9 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
+       break;
+     case LIR_CALL_MATH:
+       if (in->b >= 0)
+-        buf_printf(b, "%s = %s(%s, %s);\n", rd, lir_math_c_fn(in->u.math.op), ra, rb);
++        buf_printf(b, "%s = %s(%s, %s);\n", rd, bop_math_desc(in->u.math.op)->fn, ra, rb);
+       else
+-        buf_printf(b, "%s = %s(%s);\n", rd, lir_math_c_fn(in->u.math.op), ra);
++        buf_printf(b, "%s = %s(%s);\n", rd, bop_math_desc(in->u.math.op)->fn, ra);
+       break;
+     case LIR_CALL_DIRECT: {
+       const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
+@@ -1167,8 +1135,8 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
+           break;
+         }
+         case LIR_CALL_MATH:
+-          if (in->b >= 0) buf_printf(b, "call_math %s(v%d, v%d)", lir_math_c_fn(in->u.math.op), in->a, in->b);
+-          else buf_printf(b, "call_math %s(v%d)", lir_math_c_fn(in->u.math.op), in->a);
++          if (in->b >= 0) buf_printf(b, "call_math %s(v%d, v%d)", bop_math_desc(in->u.math.op)->fn, in->a, in->b);
++          else buf_printf(b, "call_math %s(v%d)", bop_math_desc(in->u.math.op)->fn, in->a);
+           break;
+         case LIR_OBJ_NEW: {
+           const char *cn = (in->u.ctor_id >= 0 && in->u.ctor_id < fn->nctors &&
+diff --git a/src/lir_lower.c b/src/lir_lower.c
+index 6fc9566257..bbcb732b06 100644
+--- a/src/lir_lower.c
++++ b/src/lir_lower.c
+@@ -2240,7 +2240,7 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
+       a0 = lower_coerce(b, a0, flt_r, av[0]);
+       if (b->failed) return -1;
+       int a1 = -1;
+-      if (mc.argc == 2) {
++      if (ac == 2) {
+         a1 = lower_val_hint(b, av[1], flt_r);
+         if (b->failed || lir_terminated(b)) return -1;
+         Repr a1r = b->fn->vals[a1].repr;
+@@ -2254,7 +2254,6 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
+       in->a = a0;
+       in->b = a1;
+       in->u.math.op = mc.op;
+-      in->u.math.may_raise = mc.may_raise;
+       return d;
+     }
+   }
