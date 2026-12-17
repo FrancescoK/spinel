@@ -3629,4 +3629,41 @@ CplanClassHook cplan_exc_text_hook(Compiler *c, int i, int want_message);
 int cplan_struct_default_cmethod(Compiler *c, int cid, const char *name);
 int cplan_class_answers_universal(Compiler *c, int k, const char *name);
 
+/* Layer 1 inline builtin iterator plan (D5): resolves builtin block-driving
+   iterators (`Integer#times`/`upto`/`downto`, `Array#each`/`each_with_index`/
+   `map`/`select`/`reject`/`any?`/`all?`/`none?`, and inline `Range` forms)
+   with full override, visibility, and arity checks so Layer 2 never matches
+   method names or class names directly. */
+typedef enum {
+  IP_NONE = 0,
+  IP_TIMES,          /* Integer#times { |i| ... } -> recv */
+  IP_UPTO,           /* Integer#upto(hi) { |i| ... } -> recv */
+  IP_DOWNTO,         /* Integer#downto(hi) { |i| ... } -> recv */
+  IP_RANGE_EACH,     /* (lo..hi).each { |i| ... } -> recv (stmt only) */
+  IP_RANGE_MAP,      /* (lo..hi).map / collect { |i| ... } -> Array */
+  IP_RANGE_SELECT,   /* (lo..hi).select / filter { |i| ... } -> Array */
+  IP_RANGE_REJECT,   /* (lo..hi).reject { |i| ... } -> Array */
+  IP_RANGE_ANY,      /* (lo..hi).any? { |i| ... } -> bool */
+  IP_RANGE_ALL,      /* (lo..hi).all? { |i| ... } -> bool */
+  IP_RANGE_NONE,     /* (lo..hi).none? { |i| ... } -> bool */
+  IP_ARRAY_EACH,     /* Array#each { |x| ... } -> recv */
+  IP_ARRAY_EWI,      /* Array#each_with_index { |x, i| ... } -> recv */
+  IP_ARRAY_MAP,      /* Array#map / collect { |x| ... } -> Array */
+  IP_ARRAY_SELECT,   /* Array#select / filter { |x| ... } -> Array */
+  IP_ARRAY_REJECT,   /* Array#reject { |x| ... } -> Array */
+  IP_ARRAY_ANY,      /* Array#any? { |x| ... } -> bool */
+  IP_ARRAY_ALL,      /* Array#all? { |x| ... } -> bool */
+  IP_ARRAY_NONE,     /* Array#none? { |x| ... } -> bool */
+} IterPlanKind;
+
+typedef struct {
+  IterPlanKind kind;
+  const char *written_name;  /* written selector for nil-receiver diagnostics */
+  TyKind ret_arr_ty;         /* result array type for map/select/reject (TY_UNKNOWN if discarded/poly) */
+  int range_node;            /* NK_RangeNode id for IP_RANGE_*, else -1 */
+  int range_excl;            /* 1 for `...`, 0 for `..` */
+} IterPlan;
+
+int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);
+
 #endif

@@ -1156,4 +1156,194 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   end
   puts "v53_puts_ov_declined=#{v53_puts_declined}"
   puts IO.popen([v53pbin], &:read)
+
+  v54_fixture = <<~'RUBY'
+    # 1. Integer#times: 0/neg/pos, break, break val, next, redo, block-local reset, shadowing
+    def v54_times_basic(n)
+      sum = 0
+      r = n.times do |i|
+        sum += i
+      end
+      [r, sum]
+    end
+    def v54_times_ctrl(n)
+      x = 99
+      out = []
+      r = n.times do |x|
+        next if x == 1
+        y = 0 if y.nil?
+        y += 1
+        out << [x, y]
+        if x == 2 && y == 1
+          x = 20
+          redo
+        end
+        break :stopped if x == 3
+      end
+      [r, x, out]
+    end
+
+    # 2. Integer#upto / downto (incl INT64_MAX/MIN overflow safety and break val)
+    def v54_upto_downto(a, b)
+      u = []
+      ru = a.upto(b) { |i| u << i }
+      d = []
+      rd = b.downto(a) { |i| break :brk if i == a + 1; d << i }
+      [ru, u, rd, d]
+    end
+    def v54_int_bounds
+      hi = 9223372036854775807
+      lo = -9223372036854775808
+      c1 = 0
+      hi.upto(hi) { |i| c1 += 1 if i == hi }
+      c2 = 0
+      lo.downto(lo) { |i| c2 += 1 if i == lo }
+      [c1, c2]
+    end
+
+    # 3. Inline Range iterators (.. and ..., each/map/select/reject)
+    def v54_range_iters(a, b)
+      s = 0
+      (a..b).each { |i| s += i }
+      e = 0
+      (a...b).each { |i| e += i }
+      m = (a..b).map { |i| i.to_s }
+      sel = (a...b).select { |i| i % 2 == 0 }
+      rej = (a..b).reject { |i| i % 2 == 0 }
+      [s, e, m, sel, rej]
+    end
+
+    # 4. Array#each (live push mutation, redo keeping reassigned param & block-local)
+    def v54_arr_each_mut(a)
+      out = []
+      r = a.each do |x|
+        out << x
+        a << 99 if x == 2 && a.length < 4
+      end
+      [r.length, out]
+    end
+    def v54_arr_each_redo(a)
+      out = []
+      a.each do |x|
+        y = 0 if y.nil?
+        y += 1
+        out << [x, y]
+        if y == 1
+          x = x * 10
+          redo
+        end
+      end
+      out
+    end
+
+    # 5. Array#map (next, next val, break val, empty block, Int->Str via BP_TO_S, safe-nav)
+    def v54_arr_map(a)
+      m1 = a.map do |x|
+        next if x == 0
+        next 100 if x == 2
+        x * 3
+      end
+      m2 = a.map { |x| x.to_s }
+      m3 = a.map { |x| break :early if x == 2; x }
+      m4 = a.map { }
+      [m1, m2, m3, m4]
+    end
+    def v54_safe_map(flag)
+      a = [10, 20] if flag
+      a&.map { |x| x + 1 }
+    end
+
+    # 6. Array#select / reject (param reassignment does not alter kept elem, nil holes, widened poly_array)
+    def v54_arr_select_reject(a)
+      sel = a.select do |x|
+        keep = !x.nil? && x > 1
+        x = 999
+        keep
+      end
+      rej = a.reject { |x| x.nil? || x == 2 }
+      [sel, rej]
+    end
+    def v54_widen_select_to_s(a, f, s)
+      r1 = a.select { |x| x > 1 }
+      r1 << "s"
+      r2 = (1..3).select { |i| i > 1 }
+      r2 << "r"
+      t = s.to_s
+      t << "!"
+      [r1, r2, f.to_s, s]
+    end
+
+    # 7. Nil receiver written selector
+    def v54_nil_map(flag)
+      a = [1] if flag
+      a.map { |x| x }
+    end
+    def v54_nil_times(n) = n.times { |i| i }
+
+    p [:v54_times, v54_times_basic(0), v54_times_basic(-3), v54_times_basic(4)]
+    p [:v54_times_ctrl, v54_times_ctrl(5)]
+    p [:v54_upto, v54_upto_downto(2, 4), v54_upto_downto(5, 3)]
+    p [:v54_bounds, v54_int_bounds]
+    p [:v54_range, v54_range_iters(1, 4)]
+    p [:v54_each_mut, v54_arr_each_mut([1, 2, 3])]
+    p [:v54_each_redo, v54_arr_each_redo([1, 2])]
+    p [:v54_map, v54_arr_map([0, 1, 2, 3])]
+    p [:v54_safe_map, v54_safe_map(true), v54_safe_map(false)]
+    ah = [1, 2]
+    ah[3] = 4
+    p [:v54_sel_rej, v54_arr_select_reject(ah)]
+    p [:v54_widen_to_s, v54_widen_select_to_s([1, 2, 3], 2.5, +"abc")]
+    nm1 = nil
+    begin; v54_nil_map(false); rescue NoMethodError => e; nm1 = e.message.include?("map"); end
+    nm2 = nil
+    begin; v54_nil_times(true ? nil : 1); rescue NoMethodError => e; nm2 = e.message.include?("times"); end
+    p [:v54_nil_sel, nm1, nm2]
+  RUBY
+  v54src = File.join(dir, "v54_slice.rb")
+  v54bin = File.join(dir, "v54_slice")
+  File.write(v54src, v54_fixture)
+  v54trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54src, "-o", v54bin, err: [:child, :out]], &:read)
+  v54_all_lir = %w[v54_times_basic v54_times_ctrl v54_upto_downto v54_int_bounds
+                   v54_range_iters v54_arr_each_mut v54_arr_each_redo v54_arr_map
+                   v54_safe_map v54_arr_select_reject v54_widen_select_to_s v54_nil_map v54_nil_times].all? do |m|
+    v54trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v54_all_lir=#{v54_all_lir}"
+  v54out = IO.popen([v54bin], &:read)
+  v54gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v54bin], &:read)
+  puts "v54_gc2_match=#{v54out == v54gc2}"
+  puts v54out
+
+  v54_reopen_fixture = <<~'RUBY'
+    class Integer
+      def times
+        :reopened_times
+      end
+    end
+    class Array
+      def map
+        :reopened_map
+      end
+    end
+    class Range
+      def each
+        yield 99
+        self
+      end
+    end
+    def v54_reopen_call(n, a)
+      [n.times { |i| i }, a.map { |x| x }]
+    end
+    def v54_reopen_range_map
+      (1..3).map { |x| x * 2 }
+    end
+    p [:v54_reopen, v54_reopen_call(3, [1, 2])]
+    p v54_reopen_range_map if ARGV.length > 999
+  RUBY
+  v54rsrc = File.join(dir, "v54_reopen.rb")
+  v54rbin = File.join(dir, "v54_reopen")
+  File.write(v54rsrc, v54_reopen_fixture)
+  v54rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54rsrc, "-o", v54rbin, err: [:child, :out]], &:read)
+  puts "v54_reopen_declined=#{v54rtrace.lines.any? { |l| l.include?("method v54_reopen_call ") && l.include?("backend=legacy") } && v54rtrace.lines.any? { |l| l.include?("method v54_reopen_range_map ") && l.include?("backend=legacy") }}"
+  puts IO.popen([v54rbin], &:read)
 end

@@ -18,10 +18,13 @@
 #define LIR_MAX_C_NAME_LEN 240
 
 typedef struct {
-  int header_bb;
-  int exit_bb;
-  int want_val;
-  Repr res_r;
+  int header_bb;      /* `next` target (step_bb for iterators, hdr_bb for while/until) */
+  int redo_bb;        /* `redo` target (body_bb) */
+  int exit_bb;        /* `break` target */
+  int want_val;       /* 1 if break carries an exit_bb value */
+  Repr res_r;         /* exit_bb block param Repr */
+  int next_want_val;  /* 0: discard, 1: coerce to next_r (map), 2: truthy -> bool (filter/pred) */
+  Repr next_r;        /* step_bb block param Repr when next_want_val != 0 */
   int exc_depth;
   int rescue_depth;
   int ensure_active;
@@ -46,6 +49,7 @@ typedef struct {
   int failed;
   const char *reason;
   char detail[96];
+  Repr iter_hint;
   LirLoop loops[LIR_MAX_LOOP_DEPTH];
   int loop_depth;
 } LirBuild;
@@ -512,6 +516,44 @@ static int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
   if (mark_p && mark_p != mk) free((void *)mark_p);
   *slot_repr = r;
   return sid;
+}
+
+static int lir_snapshot_local_by_name(LirBuild *b, const char *name, Repr *slot_repr) {
+  if (!name || !b->scope) return -1;
+  LocalVar *lv = scope_local(b->scope, name);
+  if (!lv || lv->is_cell || lv->type == TY_UNKNOWN || ty_is_nil_or_void(lv->type))
+    return -1;
+  Repr raw = repr_of_slot(b->c, lv);
+  if (raw.big || (raw.as_ty == TY_STRING && !raw.handle)) return -1;
+  Repr r = lir_val_repr(raw);
+  if (!lir_supported_repr(b->c, r)) return -1;
+  int idx = (int)(lv - b->scope->locals);
+  if (idx < 0 || idx >= b->scope->nlocals) return -1;
+  char cbuf[256];
+  snprintf(cbuf, sizeof cbuf, "lv_%s", rename_local(lv->name));
+  LirSlotDesc desc;
+  memset(&desc, 0, sizeof desc);
+  desc.kind = HK_LOCAL;
+  desc.cid = -1;
+  desc.idx = idx;
+  desc.ivar_nilbit_idx = -1;
+  desc.ty = r.as_ty;
+  desc.is_opt = (unsigned char)(r.kind == RK_OPT);
+  desc.repr = r;
+  desc.c_name = cbuf;
+  desc.debug_name = lv->name;
+  int sid = lir_add_slot(b->fn, &desc);
+  if (slot_repr) *slot_repr = r;
+  return sid;
+}
+
+static void lir_emit_loop_poll(LirBuild *b, int pnode) {
+  unsigned char pf = 0;
+  if (g_uses_threads) pf |= LIR_POLL_THREADS;
+  if (g_uses_finalizers) pf |= LIR_POLL_FINALIZERS;
+  if (sig_polls() && !poll_in_pure(b->c, pnode)) pf |= LIR_POLL_SIGNALS;
+  LirInst *poll = lir_emit(b->fn, b->cur_bb, LIR_LOOP_POLL, -1, pnode);
+  poll->u.poll_flags = pf;
 }
 
 static int lir_snapshot_callee(LirBuild *b, int mi, int self_cls_id) {
@@ -1036,7 +1078,15 @@ static int lower_empty_container_hint(LirBuild *b, int id, Repr hint) {
 static int lower_val_hint(LirBuild *b, int id, Repr hint) {
   int v = lower_empty_container_hint(b, id, hint);
   if (v >= 0) return v;
-  return lower_val(b, id);
+  Repr saved_hint = b->iter_hint;
+  if (nt_kind(b->nt, id) == NK_CallNode && nt_ref(b->nt, id, "block") >= 0 &&
+      hint.kind == RK_PTR && hint.as_ty == TY_POLY_ARRAY)
+    b->iter_hint = hint;
+  else
+    memset(&b->iter_hint, 0, sizeof b->iter_hint);
+  v = lower_val(b, id);
+  b->iter_hint = saved_hint;
+  return v;
 }
 
 static int lower_plain_call_args(LirBuild *b, Scope *cal, const int *av, int ac,
@@ -1131,9 +1181,591 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
   return -1;
 }
 
+static int lir_iter_unwrap_range(const NodeTable *nt, int id) {
+  while (id >= 0) {
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_RangeNode) return id;
+    if (k == NK_ParenthesesNode) {
+      int body = nt_ref(nt, id, "body");
+      if (body < 0) return -1;
+      if (nt_kind(nt, body) == NK_StatementsNode) {
+        int n = 0;
+        const int *st = nt_arr(nt, body, "body", &n);
+        if (n != 1) return -1;
+        id = st[0];
+      }
+      else id = body;
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+static int lir_iter_block_params(LirBuild *b, int blk, int max_params,
+                                 const char *pnames[2], int *nreq_out) {
+  pnames[0] = pnames[1] = NULL;
+  *nreq_out = 0;
+  int bp = nt_ref(b->nt, blk, "parameters");
+  if (bp < 0) return 1;
+  if (nt_kind(b->nt, bp) != NK_BlockParametersNode) return 0;
+  int pn = nt_ref(b->nt, bp, "parameters");
+  if (pn < 0) return 1;
+  if (nt_ref(b->nt, pn, "rest") >= 0 ||
+      nt_ref(b->nt, pn, "keyword_rest") >= 0 ||
+      nt_ref(b->nt, pn, "block") >= 0)
+    return 0;
+  int no = 0, np = 0, nkw = 0;
+  nt_arr(b->nt, pn, "optionals", &no);
+  nt_arr(b->nt, pn, "posts", &np);
+  nt_arr(b->nt, pn, "keywords", &nkw);
+  if (no > 0 || np > 0 || nkw > 0) return 0;
+  int nreq = 0;
+  const int *reqs = nt_arr(b->nt, pn, "requireds", &nreq);
+  if (nreq > max_params) return 0;
+  for (int i = 0; i < nreq; i++) {
+    if (nt_kind(b->nt, reqs[i]) != NK_RequiredParameterNode) return 0;
+    pnames[i] = nt_str(b->nt, reqs[i], "name");
+    if (!pnames[i]) return 0;
+  }
+  *nreq_out = nreq;
+  return 1;
+}
+
+static int lower_block_locals_reset(LirBuild *b, int blk) {
+  int nloc = 0;
+  const char *const *locs = nt_scope_locals(b->nt, blk, &nloc);
+  int params = nt_ref(b->nt, blk, "parameters");
+  for (int i = 0; i < nloc; i++) {
+    const char *nm = locs[i];
+    if (!nm || subtree_has_param_named_pub(b->c, params, nm)) continue;
+    LocalVar *lv = scope_local(b->scope, nm);
+    if (!lv || lv->type == TY_UNKNOWN || ty_is_nil_or_void(lv->type)) continue;
+    if (lv->is_cell) return lir_fail(b, "iter-cell-local");
+    Repr sr;
+    int sid = lir_snapshot_local_by_name(b, nm, &sr);
+    if (sid < 0) return lir_fail(b, "iter-local-repr");
+    int z = -1;
+    if (sr.kind == RK_SCALAR && sr.as_ty == TY_INT) {
+      z = lir_new_val_ty(b, TY_INT);
+      LirInst *c0 = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, z, blk);
+      c0->u.i = 0;
+    }
+    else if (sr.kind == RK_SCALAR && sr.as_ty == TY_FLOAT) {
+      z = lir_new_val_ty(b, TY_FLOAT);
+      LirInst *c0 = lir_emit(b->fn, b->cur_bb, LIR_CONST_FLOAT, z, blk);
+      c0->u.f = 0.0;
+    }
+    else if (sr.kind == RK_SCALAR && sr.as_ty == TY_BOOL) {
+      z = lir_new_val_ty(b, TY_BOOL);
+      LirInst *c0 = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, z, blk);
+      c0->u.i = 0;
+    }
+    else {
+      z = lower_const_nil_as(b, sr, blk);
+    }
+    if (b->failed) return -1;
+    LirInst *st = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, blk);
+    st->u.slot_id = sid;
+    st->a = z;
+  }
+  return 0;
+}
+
+static int lower_iter_bind_param(LirBuild *b, const char *pname, int val, int blk) {
+  if (!pname || val < 0) return 0;
+  LocalVar *lv = scope_local(b->scope, pname);
+  if (!lv || lv->type == TY_UNKNOWN || ty_is_nil_or_void(lv->type)) return 0;
+  if (lv->is_cell) return lir_fail(b, "iter-cell-param");
+  Repr sr;
+  int sid = lir_snapshot_local_by_name(b, pname, &sr);
+  if (sid < 0) return lir_fail(b, "iter-param-repr");
+  int cv = lower_coerce(b, val, sr, blk);
+  if (b->failed) return -1;
+  LirInst *st = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, blk);
+  st->u.slot_id = sid;
+  st->a = cv;
+  return 0;
+}
+
+/* Lower an inline builtin iterator planned by Layer 1 cplan_iter() into a
+   4-block SSA CFG (hdr_bb -> load_bb -> body_bb(redo) -> step_bb(next) -> hdr_bb,
+   plus norm_bb -> exit_bb) using zero new LIR opcodes. */
+static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
+                           const int *av, int ac, int want_val, int recv_non_nil) {
+  if (b->loop_depth >= LIR_MAX_LOOP_DEPTH) return lir_fail(b, "loop-depth");
+  TyKind recv_ty = (range_node >= 0) ? TY_RANGE
+                   : (rv >= 0 ? b->fn->vals[rv].repr.as_ty : TY_UNKNOWN);
+  IterPlan ip;
+  if (!cplan_iter(b->c, id, recv_ty, range_node, &ip)) {
+    char dbuf[80];
+    const char *nm = nt_str(b->nt, id, "name");
+    snprintf(dbuf, sizeof dbuf, "%s#%s/%d",
+             recv_ty != TY_UNKNOWN ? ty_name(recv_ty) : "?", nm ? nm : "?", ac);
+    return lir_fail_d(b, "call-block", dbuf);
+  }
+  if (ip.kind == IP_RANGE_EACH && want_val)
+    return lir_fail(b, "iter-range-val");
+
+  int blk = nt_ref(b->nt, id, "block");
+  int body_n = nt_ref(b->nt, blk, "body");
+  int max_p = (ip.kind == IP_ARRAY_EWI) ? 2 : 1;
+  const char *pnames[2];
+  int nreq = 0;
+  if (!lir_iter_block_params(b, blk, max_p, pnames, &nreq))
+    return lir_fail(b, "iter-blk-params");
+
+  int is_range = (ip.kind >= IP_RANGE_EACH && ip.kind <= IP_RANGE_NONE);
+  int is_array = (ip.kind >= IP_ARRAY_EACH && ip.kind <= IP_ARRAY_NONE);
+  int is_map = (ip.kind == IP_ARRAY_MAP || ip.kind == IP_RANGE_MAP);
+  int is_select = (ip.kind == IP_ARRAY_SELECT || ip.kind == IP_RANGE_SELECT);
+  int is_reject = (ip.kind == IP_ARRAY_REJECT || ip.kind == IP_RANGE_REJECT);
+  int is_filter = (is_select || is_reject);
+  int is_any = (ip.kind == IP_ARRAY_ANY || ip.kind == IP_RANGE_ANY);
+  int is_all = (ip.kind == IP_ARRAY_ALL || ip.kind == IP_RANGE_ALL);
+  int is_none = (ip.kind == IP_ARRAY_NONE || ip.kind == IP_RANGE_NONE);
+  int is_pred = (is_any || is_all || is_none);
+
+  /* Evaluate bounds / args and handle nil receiver BEFORE allocating any output. */
+  int lo_v = -1, hi_v = -1, arr_v = -1;
+  const BuiltinOp *size_row = NULL;
+  if (is_range) {
+    int rlo = nt_ref(b->nt, ip.range_node, "left");
+    int rhi = nt_ref(b->nt, ip.range_node, "right");
+    lo_v = lower_val(b, rlo);
+    if (b->failed || lir_terminated(b)) return -1;
+    hi_v = lower_val(b, rhi);
+    if (b->failed || lir_terminated(b)) return -1;
+    if (b->fn->vals[lo_v].repr.kind != RK_SCALAR || b->fn->vals[lo_v].repr.as_ty != TY_INT ||
+        b->fn->vals[hi_v].repr.kind != RK_SCALAR || b->fn->vals[hi_v].repr.as_ty != TY_INT)
+      return lir_fail(b, "iter-range-bound");
+  }
+  else if (ip.kind == IP_TIMES || ip.kind == IP_UPTO || ip.kind == IP_DOWNTO) {
+    if (rv < 0) return lir_fail(b, "iter-no-recv");
+    if (ip.kind == IP_UPTO || ip.kind == IP_DOWNTO) {
+      hi_v = lower_val(b, av[0]);
+      if (b->failed || lir_terminated(b)) return -1;
+      if (b->fn->vals[hi_v].repr.kind != RK_SCALAR || b->fn->vals[hi_v].repr.as_ty != TY_INT)
+        return lir_fail(b, "iter-limit-type");
+    }
+    int nil_handled = 0;
+    int nil_res = lower_nil_dispatch_guard(b, id, rv, ip.written_name, av, ac, want_val, recv_non_nil, 0, &nil_handled);
+    if (b->failed || nil_handled) return nil_res;
+    if (b->fn->vals[rv].repr.kind == RK_OPT) {
+      rv = lower_opt_unwrap_recv(b, rv, ip.written_name, id);
+      if (b->failed) return -1;
+    }
+    if (b->fn->vals[rv].repr.kind != RK_SCALAR || b->fn->vals[rv].repr.as_ty != TY_INT)
+      return lir_fail(b, "iter-int-recv");
+    lo_v = rv;
+  }
+  else if (is_array) {
+    if (rv < 0 || b->fn->vals[rv].repr.kind != RK_PTR) return lir_fail(b, "iter-arr-recv");
+    int nil_handled = 0;
+    int nil_res = lower_nil_dispatch_guard(b, id, rv, ip.written_name, av, ac, want_val, recv_non_nil, 0, &nil_handled);
+    if (b->failed || nil_handled) return nil_res;
+    size_row = bop_find(BOP_ANY_ARRAY, "size", 0, 0);
+    if (!size_row || size_row->prim != BP_ARR_LEN) return lir_fail(b, "iter-arr-size");
+    arr_v = rv;
+    /* Check nil receiver before allocating output array on map/select/reject. */
+    if ((is_map || is_filter) && !b->fn->vals[arr_v].non_null) {
+      emit_lir_call_op(b, id, size_row, ip.written_name, arr_v, -1, repr_storage(b->c, TY_INT), 0);
+      if (b->failed) return -1;
+    }
+  }
+
+  /* Determine output array type and element Repr for map/select/reject. */
+  Repr hint_r = b->iter_hint;
+  memset(&b->iter_hint, 0, sizeof b->iter_hint);
+  int out_v = -1;
+  TyKind out_ty = TY_UNKNOWN;
+  int use_hint_arr = 0;
+  Repr elem_out_r;
+  memset(&elem_out_r, 0, sizeof elem_out_r);
+  if (want_val && (is_map || is_filter)) {
+    Repr call_r = repr_of(b->c, id);
+    if (hint_r.kind == RK_PTR && hint_r.as_ty == TY_POLY_ARRAY &&
+        call_r.kind == RK_PTR && ty_is_array(call_r.as_ty) &&
+        call_r.as_ty != TY_POLY_ARRAY &&
+        (body_n < 0 || !nt_subtree_has_kind(b->nt, body_n, NK_BreakNode))) {
+      out_ty = TY_POLY_ARRAY;
+      use_hint_arr = 1;
+    }
+    else if (ty_is_array(ip.ret_arr_ty) && lir_supported_repr(b->c, repr_storage(b->c, ip.ret_arr_ty))) {
+      out_ty = ip.ret_arr_ty;
+    }
+    else if (call_r.kind == RK_BOXED) {
+      out_ty = is_filter ? (is_array ? recv_ty : TY_INT_ARRAY) : TY_POLY_ARRAY;
+    }
+    else {
+      return lir_fail(b, "iter-ret-arr");
+    }
+    if (is_map) {
+      TyKind oet = ty_array_elem(out_ty);
+      if (oet == TY_INT || oet == TY_FLOAT) {
+        int need_opt = (body_n < 0) || nt_subtree_has_kind(b->nt, body_n, NK_NextNode);
+        if (!need_opt) {
+          int tail_n = body_n;
+          if (nt_kind(b->nt, body_n) == NK_StatementsNode) {
+            int bn = 0;
+            const int *bs = nt_arr(b->nt, body_n, "body", &bn);
+            tail_n = (bn > 0) ? bs[bn - 1] : -1;
+          }
+          if (tail_n < 0) need_opt = 1;
+          else {
+            Repr br = repr_of(b->c, tail_n);
+            if (br.kind == RK_OPT || br.kind == RK_BOXED || br.may_nil || br.as_ty == TY_NIL)
+              need_opt = 1;
+          }
+        }
+        elem_out_r = need_opt ? lir_opt_repr(b->c, oet) : repr_storage(b->c, oet);
+      }
+      else {
+        elem_out_r = lir_val_repr(repr_storage(b->c, oet));
+      }
+      if (!lir_supported_repr(b->c, elem_out_r)) return lir_fail(b, "iter-map-elem");
+    }
+    out_v = lir_new_val_ty(b, out_ty);
+    b->fn->vals[out_v].non_null = 1;
+    LirInst *al = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_ALLOC, out_v, id);
+    al->u.alloc.ty = out_ty;
+    al->u.alloc.cap = 0;
+  }
+
+  /* Allocate blocks and exit merge parameter. */
+  int hdr_bb  = lir_add_block(b);
+  int load_bb = lir_add_block(b);
+  int body_bb = lir_add_block(b);
+  int step_bb = lir_add_block(b);
+  int norm_bb = lir_add_block(b);
+  int exit_bb = lir_add_block(b);
+
+  Repr res_r;
+  int exit_v;
+  if (use_hint_arr) {
+    res_r = lir_val_repr(repr_storage(b->c, out_ty));
+    exit_v = lir_block_add_param(b->fn, exit_bb, res_r);
+  }
+  else {
+    exit_v = lir_merge_param(b, id, want_val, exit_bb, &res_r);
+  }
+  if (b->failed) return -1;
+
+  int i_param = lir_block_add_param(b->fn, hdr_bb, repr_storage(b->c, TY_INT));
+
+  /* Entry -> hdr_bb / norm_bb */
+  if (ip.kind == IP_TIMES || is_array) {
+    int zero = lir_new_val_ty(b, TY_INT);
+    LirInst *cz = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, zero, id);
+    cz->u.i = 0;
+    lir_set_jmp1(b, hdr_bb, zero, id);
+  }
+  else {
+    /* upto, downto, and Range#*: check initial bound ONCE so INT64_MAX/MIN never overflows. */
+    int cond0 = lir_new_val_ty(b, TY_BOOL);
+    LirInst *cm = lir_emit(b->fn, b->cur_bb, LIR_BINOP, cond0, id);
+    cm->u.binop = (ip.kind == IP_DOWNTO) ? LBIN_GE
+                  : (is_range && ip.range_excl) ? LBIN_LT : LBIN_LE;
+    cm->a = lo_v;
+    cm->b = hi_v;
+    int start_bb = lir_add_block(b);
+    lir_set_branch(b, cond0, start_bb, norm_bb, id);
+    b->cur_bb = start_bb;
+    lir_set_jmp1(b, hdr_bb, lo_v, id);
+  }
+
+  /* hdr_bb: loop condition check -> load_bb / norm_bb */
+  b->cur_bb = hdr_bb;
+  if (ip.kind == IP_TIMES) {
+    int cond = lir_new_val_ty(b, TY_BOOL);
+    LirInst *cm = lir_emit(b->fn, b->cur_bb, LIR_BINOP, cond, id);
+    cm->u.binop = LBIN_LT;
+    cm->a = i_param;
+    cm->b = lo_v;
+    lir_set_branch(b, cond, load_bb, norm_bb, id);
+  }
+  else if (is_array) {
+    int len_v = emit_lir_call_op(b, id, size_row, ip.written_name, arr_v, -1, repr_storage(b->c, TY_INT), 0);
+    if (b->failed) return -1;
+    int cond = lir_new_val_ty(b, TY_BOOL);
+    LirInst *cm = lir_emit(b->fn, b->cur_bb, LIR_BINOP, cond, id);
+    cm->u.binop = LBIN_LT;
+    cm->a = i_param;
+    cm->b = len_v;
+    lir_set_branch(b, cond, load_bb, norm_bb, id);
+  }
+  else {
+    /* upto/downto/range already checked entry bound and checks end bound in step_bb. */
+    lir_set_jmp(b, load_bb, NULL, 0, id);
+  }
+
+  /* load_bb: read element (for Array), reset block-locals, bind block params, jump body_bb.
+     `redo` jumps to body_bb so it preserves modified params & block-locals (Ruby 4.0.10). */
+  b->cur_bb = load_bb;
+  int elem_push = -1;
+  int elem_p0 = -1;
+  if (is_array) {
+    TyKind et = ty_array_elem(recv_ty);
+    int is_opt_arr = (recv_ty == TY_INT_ARRAY || recv_ty == TY_FLOAT_ARRAY);
+    int p0_wants_opt = 0;
+    if (pnames[0]) {
+      LocalVar *plv = scope_local(b->scope, pnames[0]);
+      if (plv && plv->type != TY_UNKNOWN && !ty_is_nil_or_void(plv->type)) {
+        Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
+        if (pr.kind == RK_OPT || pr.kind == RK_BOXED) p0_wants_opt = 1;
+      }
+    }
+    if (is_opt_arr && (p0_wants_opt || (is_filter && out_v >= 0))) {
+      Repr orr = lir_opt_repr(b->c, et);
+      elem_push = lir_new_val(b->fn, orr);
+      LirInst *ag = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_GET, elem_push, id);
+      ag->a = arr_v; ag->b = i_param;
+      ag->u.get.opt = 1; ag->u.get.nil_msg = ip.written_name;
+    }
+    if (pnames[0] || (is_filter && out_v >= 0 && elem_push < 0)) {
+      if (is_opt_arr && p0_wants_opt) {
+        elem_p0 = elem_push;
+      }
+      else {
+        Repr er = lir_val_repr(repr_storage(b->c, et));
+        if (et == TY_STRING || ty_is_object(et) || ty_is_array(et)) er.may_nil = 1;
+        elem_p0 = lir_new_val(b->fn, er);
+        LirInst *ag = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_GET, elem_p0, id);
+        ag->a = arr_v; ag->b = i_param;
+        ag->u.get.opt = 0; ag->u.get.nil_msg = ip.written_name;
+        if (elem_push < 0) elem_push = elem_p0;
+      }
+    }
+  }
+  else {
+    elem_p0 = i_param;
+    elem_push = i_param;
+  }
+
+  if (lower_block_locals_reset(b, blk) < 0) return -1;
+  if (pnames[0] && lower_iter_bind_param(b, pnames[0], elem_p0, blk) < 0) return -1;
+  if (ip.kind == IP_ARRAY_EWI && pnames[1] && lower_iter_bind_param(b, pnames[1], i_param, blk) < 0) return -1;
+
+  /* Emit desugar_reassigned_block_params setup statements (`bp_rebind`) BEFORE
+     body_bb (the `redo` target), so `redo` keeps reassigned parameter values. */
+  int rebind_n = 0;
+  int body_stmts_n = 0;
+  const int *body_stmts = NULL;
+  if (body_n >= 0 && nt_kind(b->nt, body_n) == NK_StatementsNode) {
+    body_stmts = nt_arr(b->nt, body_n, "body", &body_stmts_n);
+    rebind_n = block_param_rebind_len(b->nt, body_n);
+    for (int ri = 0; ri < rebind_n; ri++) {
+      lower_expr(b, body_stmts[ri], 0);
+      if (b->failed || lir_terminated(b)) return -1;
+    }
+  }
+  lir_set_jmp(b, body_bb, NULL, 0, id);
+
+  /* step_bb parameter & loop registration */
+  int next_want = 0;
+  Repr next_r;
+  memset(&next_r, 0, sizeof next_r);
+  int step_v = -1;
+  if (is_map && out_v >= 0) {
+    next_want = 1;
+    next_r = elem_out_r;
+    step_v = lir_block_add_param(b->fn, step_bb, next_r);
+  }
+  else if ((is_filter && out_v >= 0) || is_pred) {
+    next_want = 2;
+    next_r = repr_storage(b->c, TY_BOOL);
+    step_v = lir_block_add_param(b->fn, step_bb, next_r);
+  }
+
+  b->loops[b->loop_depth++] = (LirLoop){
+    .header_bb = step_bb,
+    .redo_bb = body_bb,
+    .exit_bb = exit_bb,
+    .want_val = want_val,
+    .res_r = res_r,
+    .next_want_val = next_want,
+    .next_r = next_r,
+    .exc_depth = b->exc_depth,
+    .rescue_depth = b->rescue_depth,
+    .ensure_active = b->ensure_active
+  };
+
+  /* body_bb: poll, lower remaining block body (after bp_rebind), fallthrough -> step_bb */
+  b->cur_bb = body_bb;
+  lir_emit_loop_poll(b, body_n >= 0 ? body_n : id);
+  int bval = -1;
+  if (rebind_n > 0) {
+    int want_b = (next_want != 0);
+    if (rebind_n >= body_stmts_n) {
+      if (want_b) bval = lower_const_nil_as(b, repr_storage(b->c, TY_POLY), body_n);
+    }
+    else {
+      for (int si = rebind_n; si < body_stmts_n; si++) {
+        if (b->failed || lir_terminated(b)) break;
+        if (want_b && si == body_stmts_n - 1) {
+          int hv = (next_want == 1) ? lower_empty_container_hint(b, body_stmts[si], next_r) : -1;
+          bval = (hv >= 0) ? hv : lower_expr(b, body_stmts[si], 1);
+        }
+        else {
+          bval = lower_expr(b, body_stmts[si], 0);
+        }
+      }
+    }
+  }
+  else if (next_want == 1) {
+    bval = lower_stmts_hint(b, body_n, 1, next_r);
+  }
+  else if (next_want == 2) {
+    bval = lower_stmts(b, body_n, 1);
+  }
+  else {
+    lower_stmts(b, body_n, 0);
+  }
+  b->loop_depth--;
+  if (b->failed) return -1;
+
+  if (!lir_terminated(b)) {
+    if (next_want == 1) {
+      int cv = bval >= 0 ? lower_coerce(b, bval, next_r, id) : lower_const_nil_as(b, next_r, id);
+      if (b->failed) return -1;
+      lir_set_jmp1(b, step_bb, cv, id);
+    }
+    else if (next_want == 2) {
+      int tv = bval >= 0 ? lower_truthy(b, bval, id) : -1;
+      if (tv < 0) {
+        tv = lir_new_val_ty(b, TY_BOOL);
+        LirInst *cf = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, tv, id);
+        cf->u.i = 0;
+      }
+      if (b->failed) return -1;
+      lir_set_jmp1(b, step_bb, tv, id);
+    }
+    else {
+      lir_set_jmp(b, step_bb, NULL, 0, id);
+    }
+  }
+
+  /* step_bb: consume block result (map push / filter push / predicate short-circuit)
+     then advance counter -> hdr_bb (or norm_bb on upto/downto/range end). */
+  b->cur_bb = step_bb;
+  int inc_bb = step_bb;
+  if (is_map && out_v >= 0) {
+    lir_array_push(b, id, out_v, step_v, NULL);
+    if (b->failed) return -1;
+  }
+  else if (is_filter && out_v >= 0) {
+    int push_bb = lir_add_block(b);
+    inc_bb = lir_add_block(b);
+    if (is_select) lir_set_branch(b, step_v, push_bb, inc_bb, id);
+    else lir_set_branch(b, step_v, inc_bb, push_bb, id);
+    b->cur_bb = push_bb;
+    int push_v = elem_push;
+    TyKind oet = ty_array_elem(out_ty);
+    Repr per = b->fn->vals[elem_push].repr;
+    if (!((out_ty == TY_INT_ARRAY || out_ty == TY_FLOAT_ARRAY) &&
+          per.kind == RK_OPT && per.as_ty == oet)) {
+      push_v = lower_coerce(b, elem_push, repr_storage(b->c, oet), id);
+      if (b->failed) return -1;
+    }
+    ArrayPushPlan app = repr_array_push(out_ty, b->fn->vals[push_v].repr);
+    if (app.input == AP_CHECK || app.input == AP_UNRESOLVED ||
+        (ty_is_ptr_array(out_ty) && app.input != AP_HOLD))
+      return lir_fail(b, "iter-filter-push");
+    lir_array_push(b, id, out_v, push_v, NULL);
+    if (b->failed) return -1;
+    lir_set_jmp(b, inc_bb, NULL, 0, id);
+    b->cur_bb = inc_bb;
+  }
+  else if (is_pred) {
+    int sc_bb = lir_add_block(b);
+    inc_bb = lir_add_block(b);
+    if (is_all) lir_set_branch(b, step_v, inc_bb, sc_bb, id);
+    else lir_set_branch(b, step_v, sc_bb, inc_bb, id);
+    b->cur_bb = sc_bb;
+    int sc_val = -1;
+    if (want_val) {
+      sc_val = lir_new_val_ty(b, TY_BOOL);
+      LirInst *cb = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, sc_val, id);
+      cb->u.i = is_any ? 1 : 0;
+    }
+    lir_jmp_merge(b, exit_bb, sc_val, want_val, res_r, id);
+    if (b->failed) return -1;
+    b->cur_bb = inc_bb;
+  }
+
+  /* Counter increment & backedge to hdr_bb */
+  if (ip.kind == IP_TIMES || is_array) {
+    int one = lir_new_val_ty(b, TY_INT);
+    LirInst *c1 = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, one, id);
+    c1->u.i = 1;
+    int i_next = lir_new_val_ty(b, TY_INT);
+    LirInst *ad = lir_emit(b->fn, b->cur_bb, LIR_BINOP, i_next, id);
+    ad->u.binop = LBIN_ADD;
+    ad->a = i_param; ad->b = one;
+    lir_set_jmp1(b, hdr_bb, i_next, id);
+  }
+  else if (is_range && ip.range_excl) {
+    /* Entry checked lo < hi, so i < hi <= INT64_MAX; i + 1 cannot overflow. */
+    int one = lir_new_val_ty(b, TY_INT);
+    LirInst *c1 = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, one, id);
+    c1->u.i = 1;
+    int i_next = lir_new_val_ty(b, TY_INT);
+    LirInst *ad = lir_emit(b->fn, b->cur_bb, LIR_BINOP, i_next, id);
+    ad->u.binop = LBIN_ADD;
+    ad->a = i_param; ad->b = one;
+    int more = lir_new_val_ty(b, TY_BOOL);
+    LirInst *cm = lir_emit(b->fn, b->cur_bb, LIR_BINOP, more, id);
+    cm->u.binop = LBIN_LT;
+    cm->a = i_next; cm->b = hi_v;
+    int back_bb = lir_add_block(b);
+    lir_set_branch(b, more, back_bb, norm_bb, id);
+    b->cur_bb = back_bb;
+    lir_set_jmp1(b, hdr_bb, i_next, id);
+  }
+  else {
+    /* Inclusive upto/downto/range: stop BEFORE adding/subtracting when i == hi
+       so INT64_MAX.upto(INT64_MAX) and INT64_MIN.downto(INT64_MIN) never overflow. */
+    int done = lir_new_val_ty(b, TY_BOOL);
+    LirInst *cm = lir_emit(b->fn, b->cur_bb, LIR_BINOP, done, id);
+    cm->u.binop = LBIN_EQ;
+    cm->a = i_param; cm->b = hi_v;
+    int adv_bb = lir_add_block(b);
+    lir_set_branch(b, done, norm_bb, adv_bb, id);
+    b->cur_bb = adv_bb;
+    int one = lir_new_val_ty(b, TY_INT);
+    LirInst *c1 = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, one, id);
+    c1->u.i = 1;
+    int i_next = lir_new_val_ty(b, TY_INT);
+    LirInst *ad = lir_emit(b->fn, b->cur_bb, LIR_BINOP, i_next, id);
+    ad->u.binop = (ip.kind == IP_DOWNTO) ? LBIN_SUB : LBIN_ADD;
+    ad->a = i_param; ad->b = one;
+    lir_set_jmp1(b, hdr_bb, i_next, id);
+  }
+
+  /* norm_bb: normal completion return value -> exit_bb */
+  b->cur_bb = norm_bb;
+  int norm_val = -1;
+  if (want_val) {
+    if (is_map || is_filter) norm_val = out_v;
+    else if (is_pred) {
+      norm_val = lir_new_val_ty(b, TY_BOOL);
+      LirInst *cb = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, norm_val, id);
+      cb->u.i = is_any ? 0 : 1;
+    }
+    else if (is_array) norm_val = arr_v;
+    else norm_val = lo_v;
+  }
+  lir_jmp_merge(b, exit_bb, norm_val, want_val, res_r, id);
+  if (b->failed) return -1;
+
+  b->cur_bb = exit_bb;
+  return exit_v;
+}
+
 static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
                            const int *av, int ac, int want_val, int recv_non_nil) {
-  if (nt_ref(b->nt, id, "block") >= 0) return lir_fail(b, "call-block");
+  if (nt_ref(b->nt, id, "block") >= 0)
+    return lower_iter_call(b, id, rv, -1, av, ac, want_val, recv_non_nil);
   if (nt_str(b->nt, id, "vis_enforce") || nt_str(b->nt, id, "send_blind") ||
       nt_int(b->nt, id, "dyn_arm", 0) || dedit_site_pending(b->c, id) ||
       cplan_refuse(b->c, id).dispatch == CP_REFUSE)
@@ -1422,6 +2054,19 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     case BP_STR_LEN:
       if (ac != 0 || rr.kind != RK_PTR) return lir_fail(b, "str-len-shape");
       return emit_lir_call_op(b, id, row, written_nm, rv, -1, repr_storage(b->c, TY_INT), 0);
+    case BP_TO_S: {
+      if (ac != 0) return lir_fail(b, "to-s-arity");
+      if (rr.kind == RK_PTR && rr.as_ty == TY_STRING && !lir_val_may_be_nil(b->fn, rv, recv_non_nil))
+        return rv;
+      if (rr.kind == RK_SCALAR && (rr.as_ty == TY_INT || rr.as_ty == TY_FLOAT)) {
+        int d = lir_new_val_ty(b, TY_STRING);
+        b->fn->vals[d].non_null = 1;
+        LirInst *ts = lir_emit(b->fn, b->cur_bb, LIR_TO_S, d, id);
+        ts->a = rv;
+        return d;
+      }
+      return lir_fail(b, "to-s-shape");
+    }
     case BP_STR_APPEND: {
       if (ac != 1 || rr.as_ty != TY_STRING || rr.kind != RK_PTR) return lir_fail(b, "str-append-shape");
       int rhs = lower_val(b, av[0]);
@@ -2387,19 +3032,23 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
 
       /* Register loop lexical owner BEFORE lowering predicate so `break` and
          `next` inside the loop condition bind to THIS loop (Review 2 §1). */
-      b->loops[b->loop_depth++] = (LirLoop){ hdr_bb, exit_bb, want_val, res_r,
-                                             b->exc_depth, b->rescue_depth, b->ensure_active };
+      Repr no_next;
+      memset(&no_next, 0, sizeof no_next);
+      b->loops[b->loop_depth++] = (LirLoop){
+        .header_bb = hdr_bb,
+        .redo_bb = body_bb,
+        .exit_bb = exit_bb,
+        .want_val = want_val,
+        .res_r = res_r,
+        .next_want_val = 0,
+        .next_r = no_next,
+        .exc_depth = b->exc_depth,
+        .rescue_depth = b->rescue_depth,
+        .ensure_active = b->ensure_active
+      };
 
       b->cur_bb = hdr_bb;
-      {
-        int pnode = body_n >= 0 ? body_n : id;
-        unsigned char pf = 0;
-        if (g_uses_threads) pf |= LIR_POLL_THREADS;
-        if (g_uses_finalizers) pf |= LIR_POLL_FINALIZERS;
-        if (sig_polls() && !poll_in_pure(b->c, pnode)) pf |= LIR_POLL_SIGNALS;
-        LirInst *poll = lir_emit(b->fn, b->cur_bb, LIR_LOOP_POLL, -1, pnode);
-        poll->u.poll_flags = pf;
-      }
+      lir_emit_loop_poll(b, body_n >= 0 ? body_n : id);
       int pv = lower_expr(b, pred_n, 1);
       if (b->failed) { b->loop_depth--; return -1; }
       if (!lir_terminated(b)) {
@@ -2421,6 +3070,8 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       }
 
       b->cur_bb = body_bb;
+      if (body_n >= 0 && nt_subtree_has_kind(b->nt, body_n, NK_RedoNode))
+        lir_emit_loop_poll(b, body_n);
       lower_stmts(b, body_n, 0);
       b->loop_depth--;
       if (b->failed) return -1;
@@ -2442,7 +3093,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       int bv = -1;
       if (ac == 1) {
         if (nt_kind(b->nt, av[0]) == NK_SplatNode) return lir_fail(b, "break-splat");
-        bv = lower_expr(b, av[0], lp->want_val);
+        bv = lp->want_val ? lower_val_hint(b, av[0], lp->res_r) : lower_expr(b, av[0], 0);
         if (b->failed || lir_terminated(b)) return -1;
       }
       if (lp->want_val) {
@@ -2456,12 +3107,56 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       return -1;
     }
     case NK_NextNode: {
-      if (b->loop_depth <= 0 || nt_ref(b->nt, id, "arguments") >= 0) return lir_fail(b, "next-outer");
+      if (b->loop_depth <= 0) return lir_fail(b, "next-outer");
       const LirLoop *lp = &b->loops[b->loop_depth - 1];
       if (b->ensure_active != lp->ensure_active || b->exc_depth != lp->exc_depth ||
           b->rescue_depth != lp->rescue_depth)
         return lir_fail(b, "jump-across-exc");
-      lir_set_jmp(b, lp->header_bb, NULL, 0, id);
+      int args_n = nt_ref(b->nt, id, "arguments");
+      int ac = 0;
+      const int *av = args_n >= 0 ? nt_arr(b->nt, args_n, "arguments", &ac) : NULL;
+      if (ac > 1) return lir_fail(b, "next-arity");
+      int nv = -1;
+      if (ac == 1) {
+        if (nt_kind(b->nt, av[0]) == NK_SplatNode) return lir_fail(b, "next-splat");
+        if (lp->next_want_val == 1)
+          nv = lower_val_hint(b, av[0], lp->next_r);
+        else if (lp->next_want_val == 2)
+          nv = lower_val(b, av[0]);
+        else
+          lower_expr(b, av[0], 0);
+        if (b->failed || lir_terminated(b)) return -1;
+      }
+      if (lp->next_want_val == 1) {
+        int ev = nv >= 0 ? lower_coerce(b, nv, lp->next_r, id) : lower_const_nil_as(b, lp->next_r, id);
+        if (b->failed) return -1;
+        lir_set_jmp1(b, lp->header_bb, ev, id);
+      }
+      else if (lp->next_want_val == 2) {
+        int tv = -1;
+        if (nv >= 0) {
+          tv = lower_truthy(b, nv, id);
+        }
+        else {
+          tv = lir_new_val_ty(b, TY_BOOL);
+          LirInst *cf = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, tv, id);
+          cf->u.i = 0;
+        }
+        if (b->failed) return -1;
+        lir_set_jmp1(b, lp->header_bb, tv, id);
+      }
+      else {
+        lir_set_jmp(b, lp->header_bb, NULL, 0, id);
+      }
+      return -1;
+    }
+    case NK_RedoNode: {
+      if (b->loop_depth <= 0) return lir_fail(b, "redo-outer");
+      const LirLoop *lp = &b->loops[b->loop_depth - 1];
+      if (b->ensure_active != lp->ensure_active || b->exc_depth != lp->exc_depth ||
+          b->rescue_depth != lp->rescue_depth)
+        return lir_fail(b, "jump-across-exc");
+      lir_set_jmp(b, lp->redo_bb, NULL, 0, id);
       return -1;
     }
     case NK_ReturnNode: {
@@ -2506,6 +3201,8 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       return -1;
     }
     case NK_CallNode: {
+      Repr call_iter_hint = b->iter_hint;
+      memset(&b->iter_hint, 0, sizeof b->iter_hint);
       const char *nm = nt_str(b->nt, id, "name");
       int recv_n = nt_ref(b->nt, id, "receiver");
       int args_n = nt_ref(b->nt, id, "arguments");
@@ -2541,6 +3238,14 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
           if (ccm.dispatch == CP_DIRECT && ccm.mi >= 0 && ccm.mi < b->c->nscopes &&
               b->c->scopes[ccm.mi].is_cmethod)
             return lower_call_core(b, id, -1, nm, av, ac, want_val, 0);
+        }
+      }
+
+      if (recv_n >= 0 && !safe_nav && nt_ref(b->nt, id, "block") >= 0) {
+        int rnode = lir_iter_unwrap_range(b->nt, recv_n);
+        if (rnode >= 0) {
+          b->iter_hint = call_iter_hint;
+          return lower_iter_call(b, id, -1, rnode, av, ac, want_val, 1);
         }
       }
 
@@ -2581,6 +3286,7 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
         rv = lower_val(b, recv_n);
         if (b->failed || lir_terminated(b)) return -1;
       }
+      b->iter_hint = call_iter_hint;
       return lower_call_core(b, id, rv, nm, av, ac, want_val, 0);
     }
     default:

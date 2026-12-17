@@ -184,3 +184,19 @@ line1
 [:v53_p_ret, [11, [11, "z"]]]
 v53_puts_ov_declined=true
 [:v53_puts_sub, [:sub_puts, 99]]
+v54_all_lir=true
+v54_gc2_match=true
+[:v54_times, [0, 0], [-3, 0], [4, 6]]
+[:v54_times_ctrl, [:stopped, 99, [[0, 1], [2, 1], [20, 2], [3, 1]]]]
+[:v54_upto, [2, [2, 3, 4], :brk, [4]], [5, [], 3, []]]
+[:v54_bounds, [1, 1]]
+[:v54_range, [10, 6, ["1", "2", "3", "4"], [2], [1, 3]]]
+[:v54_each_mut, [4, [1, 2, 3, 99]]]
+[:v54_each_redo, [[1, 1], [10, 2], [2, 1], [20, 2]]]
+[:v54_map, [[nil, 3, 100, 9], ["0", "1", "2", "3"], :early, [nil, nil, nil, nil]]]
+[:v54_safe_map, [11, 21], nil]
+[:v54_sel_rej, [[2, 4], [1, 4]]]
+[:v54_widen_to_s, [[2, 3, "s"], [2, 3, "r"], "2.5", "abc!"]]
+[:v54_nil_sel, true, true]
+v54_reopen_declined=true
+[:v54_reopen, [:reopened_times, :reopened_map]]
