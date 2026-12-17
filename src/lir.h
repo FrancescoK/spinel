@@ -221,7 +221,7 @@ typedef struct {
     unsigned char skip_frozen; /* HASH_SET (1 => fresh LIR_HASH_ALLOC literal init) */
     unsigned char str_append_allow_nil; /* STR_APPEND (0 => String#<< TypeError, 1 => interp nil->"", 2 => interp first-enc nil->"") */
     const char *nil_msg;  /* OPT_UNWRAP / ARRAY_PUSH selector name */
-    struct { int callee_id; const char *name; } call;                 /* CALL_DIRECT */
+    struct { int callee_id; const char *name; unsigned char arm; } call;                 /* CALL_DIRECT */
     struct {
       const BuiltinOp *row;  /* Layer 1 BuiltinOp row (prim, eff_flags, arg, name) */
       const char *nil_msg;   /* written selector for nil receiver diagnostics */
@@ -328,7 +328,6 @@ int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc);
 int lir_add_callee(LirFunc *fn, const LirCalleeDesc *desc);
 int lir_add_ctor(LirFunc *fn, const LirCtorDesc *desc);
 void lir_record_parent(LirFunc *fn, int child, int parent);
-int lir_subtype(const LirFunc *fn, int child, int ancestor);
 int lir_add_field(LirFunc *fn, const LirFieldDesc *desc);
 const char *lir_intern_owned_str(LirFunc *fn, const char *s, size_t len);
 int lir_new_block(LirFunc *fn);

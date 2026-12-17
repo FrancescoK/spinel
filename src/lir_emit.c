@@ -644,6 +644,10 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       break;
     case LIR_CALL_DIRECT: {
       const LirCalleeDesc *cd = &fn->callees[in->u.call.callee_id];
+      /* Report only committed calls, never a speculative lowering or a dump. */
+      int owner = ty_is_object(cd->self_ty) ? ty_object_class(cd->self_ty) : -1;
+      if (g_plan_check) ucall_emitted(in->node);
+      nd_callee(c, in->node, cd->mi, owner, in->u.call.arm);
       if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_PTR && !av->non_null)
         buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ",
                    ra, in->u.call.name ? in->u.call.name : "call");

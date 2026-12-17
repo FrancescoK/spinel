@@ -30016,17 +30016,20 @@ int cplan_poly_writer_arms(Compiler *c, int id, const char *name, int argc, int 
   return 0;
 }
 
-int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
-  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
-  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
-  *defc = awins ? wml.def_class : -1;
-  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
-    for (int k = arc; k >= 0; k = c->classes[k].parent) {
-      if (k == ml.def_class) { awins = 0; break; }
-      if (k == *defc) { awins = 1; break; }
-    }
-  }
-  return awins;
+/* CT_WRITER applies ct_member's method/accessor precedence. CT_ATTR also
+   checks that the accessor was defined at this point in the program. */
+static int writer_target(Compiler *c, int id, int cid, const char *base, MethodLookup *ml) {
+  int mi = call_target(c, id, cid, base, CT_WRITER, ml);
+  if (ml->kind == ML_ATTR && !call_attr_target(c, id, cid, base, CT_ATTR | CT_WRITER, NULL))
+    ml->kind = ML_NONE;
+  return mi;
+}
+
+int cplan_attr_writer_field(Compiler *c, int id, int cid, const char *base, int *defc) {
+  MethodLookup ml = { .def_class = -1 };
+  int mi = writer_target(c, id, cid, base, &ml);
+  *defc = ml.def_class;
+  return mi < 0 && ml.kind == ML_ATTR;
 }
 
 /* Resolved writer at one class, common to a direct access and a switch arm. */
@@ -30116,15 +30119,13 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
     if (vis != SP_VIS_PUBLIC && !(allow_private && vis == SP_VIS_PRIVATE)) goto decline;
 
     MethodLookup ml = { .def_class = -1 };
-    int mi = call_target(c, id, k, base ? base : name, base ? CT_WRITER : 0, &ml);
+    int mi = base ? writer_target(c, id, k, base, &ml) : call_target(c, id, k, name, 0, &ml);
     int dc = ml.def_class;
     if (ml.unsure || dc < 0 || dc >= c->nclasses ||
         !comp_class_is_plain_heap_obj(c, dc) || class_is_builtin_reopen(c, dc)) goto decline;
     CplanInstTarget *t = &out->targets[out->ntargets];
     if (base && ml.kind == ML_ATTR) {
-      /* CT_WRITER picks the winner. CT_ATTR also checks its load point. */
       if (mi >= 0 || cplan_undefined(c, k, 0, name) ||
-          !call_attr_target(c, id, k, base, CT_ATTR | CT_WRITER, NULL) ||
           !cplan_writer_layout(c, k, dc, base, &t->field)) goto decline;
       t->kind = CIT_STORE;
       t->owner = k;
@@ -30178,7 +30179,7 @@ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
     char *b = setter_base_of(name, base_buf, sizeof base_buf);
     if (!b) return 0;
     int defc;
-    if (!cplan_attr_writer_field(c, id, cid, b, name, &defc)) {
+    if (!cplan_attr_writer_field(c, id, cid, b, &defc)) {
       if (b != base_buf) free(b);
       return 0;
     }

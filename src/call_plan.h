@@ -3710,7 +3710,7 @@ int cplan_poly_writer_arms(Compiler *c, int id, const char *name, int argc, int 
 
 /* For one receiver class, does the generated writer win over an explicit
    setter? On success *defc is its owner, or -1 for the receiver class. */
-int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc);
+int cplan_attr_writer_field(Compiler *c, int id, int cid, const char *base, int *defc);
 
 int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
                       int is_write, int allow_private, CplanAttrAccess *out);

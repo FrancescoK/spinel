@@ -109,7 +109,7 @@ void lir_record_parent(LirFunc *fn, int child, int parent) {
   fn->parents[fn->nparents++] = (LirParent){ child, parent };
 }
 
-int lir_subtype(const LirFunc *fn, int child, int ancestor) {
+static int lir_subtype(const LirFunc *fn, int child, int ancestor) {
   for (int depth = 0; depth <= fn->nparents; depth++) {
     if (child == ancestor) return 1;
     int i = 0;
@@ -2978,6 +2978,53 @@ int lir_verify_self_test(void) {
     fn->vals[v_c].repr.may_nil = 0;
     if (!lir_verify(fn)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#20c accepted dropping may_nil in obj_cast)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #20d: narrow only on a matching receiver and a complete set of case edges. */
+  {
+    ScopeAbi abi = { .ret = lir_test_repr(TY_INT, RK_SCALAR, 0, 0),
+                     .takes_self = 1, .self_kind = SA_SELF_PTR };
+    LirFunc *fn = lir_func_new(NULL, abi, 0);
+    lir_record_parent(fn, 1, 0);
+    lir_record_parent(fn, 2, 1);
+    int entry = lir_new_block(fn), arm = lir_new_block(fn), other = lir_new_block(fn);
+    Repr base = lir_test_repr(ty_object(0), RK_PTR, 0, 1);
+    int a = lir_new_val(fn, base), b = lir_new_val(fn, base);
+    int tag = lir_new_val(fn, abi.ret);
+    int cast = lir_new_val(fn, lir_test_repr(ty_object(1), RK_PTR, 0, 1));
+    lir_emit(fn, entry, LIR_LOAD_SELF, a, 0);
+    lir_emit(fn, entry, LIR_LOAD_SELF, b, 0);
+    LirInst *cls = lir_emit(fn, entry, LIR_OBJ_CLS_ID, tag, 0);
+    cls->a = a;
+    cls->u.nil_msg = "value";
+    LirTerm *sw = &fn->blocks[entry].term;
+    sw->kind = LIR_TERM_SWITCH;
+    sw->cond = tag;
+    lir_edge_set(&sw->edge, other, NULL, 0);
+    sw->ncases = 2;
+    sw->cases = sp_xcalloc(2, sizeof(*sw->cases));
+    for (int i = 0; i < 2; i++) {
+      sw->cases[i].key = i + 1;
+      lir_edge_set(&sw->cases[i].edge, arm, NULL, 0);
+    }
+    LirInst *ca = lir_emit(fn, arm, LIR_OBJ_CAST, cast, 0);
+    ca->a = a;
+    fn->blocks[arm].term.kind = fn->blocks[other].term.kind = LIR_TERM_RET;
+    fn->blocks[arm].term.ret_val = fn->blocks[other].term.ret_val = tag;
+    int bad = lir_verify(fn) != NULL;
+    ca->a = b;
+    bad |= !lir_verify(fn);
+    ca->a = a;
+    sw->cases[1].key = 0;
+    bad |= !lir_verify(fn);
+    sw->cases[1].key = 2;
+    sw->edge.target = arm;
+    sw->cases[1].edge.target = other;
+    bad |= !lir_verify(fn);
+    if (bad) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#20d class guard, receiver or case set)\n");
       fails++;
     }
     lir_func_free(fn);

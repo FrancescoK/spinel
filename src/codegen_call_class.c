@@ -2507,7 +2507,7 @@ static int boxed_writer_defs(Compiler *c, int call, const char *wn, const char *
   for (int k = 0; k < c->nclasses; k++) {
     int m = call_target(c, call, k, wn, CT_OWN, NULL), dc;
     if (m >= 0) { found++; *mi = m; *cls = k; }
-    else if (cplan_attr_writer_field(c, call, k, base, wn, &dc) && (dc < 0 || dc == k)) { found++; *mi = -1; *cls = k; }
+    else if (cplan_attr_writer_field(c, call, k, base, &dc) && (dc < 0 || dc == k)) { found++; *mi = -1; *cls = k; }
   }
   return found;
 }
@@ -2541,7 +2541,7 @@ int attr_assign_slot(Compiler *c, int id, HolderRef *out) {
   }
   if (!ty_is_object(rt)) return 0;
   int defc;
-  if (!cplan_attr_writer_field(c, id, ty_object_class(rt), base, name, &defc)) return 0;
+  if (!cplan_attr_writer_field(c, id, ty_object_class(rt), base, &defc)) return 0;
   snprintf(ivn, sizeof ivn, "@%s", base);
   return holder_ivar_named(c, defc < 0 ? ty_object_class(rt) : defc, ivn, IVS_INST | IVS_CLASS, out);
 }
@@ -3538,7 +3538,7 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       if (base) {
         int _arc = ty_object_class(_art), _adefc = -1;
         /* An explicit writer or subclass dispatch takes priority over a field store. */
-        int _awins = cplan_attr_writer_field(c, id, _arc, base, name, &_adefc);
+        int _awins = cplan_attr_writer_field(c, id, _arc, base, &_adefc);
         if (_awins && cplan_subclass_dispatch(c, id, _arc, name)) _awins = 0;
         int owner = _adefc < 0 ? _arc : _adefc;
         HolderRef _ah;

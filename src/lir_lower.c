@@ -1233,6 +1233,7 @@ static int lower_nil_dispatch_guard(LirBuild *b, int id, int rv, const char *nm,
         LirInst *nc = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, nd, id);
         nc->u.call.callee_id = lir_snapshot_callee(b, nl.mi, -1);
         nc->u.call.name = nm;
+        nc->u.call.arm = 1;
         lir_jmp_merge(b, merge_bb, nd, want_val, res_r, id);
         if (b->failed) return -1;
 
@@ -1978,6 +1979,7 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
       LirInst *call = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
       call->u.call.callee_id = desc;
       call->u.call.name = written_nm;
+      call->u.call.arm = 1;
       call->a = self;
       if (ac > 0) lir_inst_set_args(call, args, ac);
     }
