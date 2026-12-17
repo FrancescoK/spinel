@@ -641,6 +641,17 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, Buf *b) {
       buf_puts(b, ");\n");
       break;
     }
+    case LIR_OBJ_CLS_ID: {
+      const char *nm = in->u.nil_msg ? in->u.nil_msg : "call";
+      if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
+      buf_printf(b, "%s = %s->cls_id;\n", rd, ra);
+      break;
+    }
+    case LIR_OBJ_CAST: {
+      int tcid = ty_object_class(dv->repr.as_ty);
+      buf_printf(b, "%s = (sp_%s *)%s;\n", rd, c->classes[tcid].c_name, ra);
+      break;
+    }
     case LIR_EXC_POP:
       buf_puts(b, "sp_exc_top--;\n");
       break;
@@ -1041,6 +1052,12 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           buf_puts(b, ")");
           break;
         }
+        case LIR_OBJ_CLS_ID:
+          buf_printf(b, "obj_cls_id v%d", in->a);
+          break;
+        case LIR_OBJ_CAST:
+          buf_printf(b, "obj_cast(%s) v%d", ty_name(fn->vals[in->dst].repr.as_ty), in->a);
+          break;
         case LIR_LOOP_POLL:        buf_printf(b, "loop_poll(0x%x)", (unsigned)in->u.poll_flags); break;
         case LIR_EXC_POP:          buf_puts(b, "exc_pop"); break;
         case LIR_EXC_LAND:         buf_puts(b, "exc_land"); break;

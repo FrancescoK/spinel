@@ -149,6 +149,8 @@ typedef enum {
   LIR_CALL_DIRECT,  /* direct user method call via fn->callees[u.call.callee_id] */
   LIR_CALL_OP,      /* Layer 1 BuiltinOp row (u.bop.row, zero second table) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
+  LIR_OBJ_CLS_ID,   /* dst: TY_INT = ((sp_<Cls>*)a)->cls_id (nil-checked with u.nil_msg if !a.non_null) */
+  LIR_OBJ_CAST,     /* dst: TY_OBJ(target) = (sp_<Target>*)a (pure pointer cast, preserves non_null) */
   LIR_LOOP_POLL,    /* safepoint / finalizer / signal poll (u.poll_flags) */
   LIR_KERNEL_PUTS,  /* Kernel#puts one boxed value (or a=-1 for bare newline) */
   LIR_KERNEL_P,     /* Kernel#p one boxed value (u.i=1 flushes stdout after write) */

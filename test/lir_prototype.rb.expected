@@ -200,3 +200,20 @@ v54_gc2_match=true
 [:v54_nil_sel, true, true]
 v54_reopen_declined=true
 [:v54_reopen, [:reopened_times, :reopened_map]]
+v55_all_lir=true
+v55_gc2_match=true
+[:v55_poly, ["shape", 3, "shape:3", 6], ["circle", 27, "circle:27", 6], ["square", 9, "square:9", 6], ["disk", 27, "disk:27", 6]]
+[:v55_setter, [5, 100, 3, "circle"], [:rhs]]
+[:v55_per_arm, 5, 23, "3:2"]
+[:v55_nil_order, 12, true, [:evaled, :evaled]]
+[:v55_safe_nav, nil, 13, [:evaled]]
+[:v55_inh, 28]
+[:v55_super, [20, 20, 21, "user(mod:ruby)", "prep[base:ruby]"]]
+v55_nil_poly_lir=true
+v55_sg_declined=true
+v55_vis_declined=true
+v55_anon_rest_declined=true
+v55_guard_gc2_match=true
+[:v55_nil_poly0, "nil", "base", "sub"]
+[:v55_sg, :base, :sub, :singleton]
+[:v55_reg, :base, :nme, :ae]

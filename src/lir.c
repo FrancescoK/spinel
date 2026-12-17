@@ -376,6 +376,12 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_raise = 1;
       ef.protect_mask = LIR_PROT_ARGS;
       return ef;
+    case LIR_OBJ_CLS_ID:
+      if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
+        ef.may_raise = 1;
+      return ef;
+    case LIR_OBJ_CAST:
+      return ef;
     case LIR_LOOP_POLL:
       ef.may_gc = in->u.poll_flags != 0;
       ef.may_raise = in->u.poll_flags != 0;
@@ -1111,6 +1117,10 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       else if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_NIL) {
         if (in->a >= 0) return "call_direct nil-self should not pass pointer receiver";
       }
+      else if (cd->abi.takes_self && cd->abi.self_kind == SA_SELF_BOXED) {
+        if (!av || av->repr.kind != RK_BOXED)
+          return "call_direct boxed-self Repr mismatch";
+      }
       else if (cd->abi.takes_self) {
         return "call_direct unsupported self kind";
       }
@@ -1198,6 +1208,27 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       }
       return NULL;
     }
+    case LIR_OBJ_CLS_ID:
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "obj_cls_id arity error";
+      if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT)
+        return "obj_cls_id dst must be int";
+      if (av->repr.kind != RK_PTR || !ty_is_object(av->repr.as_ty))
+        return "obj_cls_id operand must be object pointer";
+      if (!av->non_null && (!in->u.nil_msg || !in->u.nil_msg[0]))
+        return "obj_cls_id nullable operand missing selector";
+      return NULL;
+    case LIR_OBJ_CAST:
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "obj_cast arity error";
+      if (dv->repr.kind != RK_PTR || !ty_is_object(dv->repr.as_ty) ||
+          av->repr.kind != RK_PTR || !ty_is_object(av->repr.as_ty))
+        return "obj_cast requires object pointer operands";
+      if (dv->non_null && !av->non_null)
+        return "obj_cast cannot fabricate non_null";
+      if (!av->non_null && av->repr.may_nil && !dv->repr.may_nil)
+        return "obj_cast cannot drop may_nil";
+      return NULL;
     case LIR_LOOP_POLL:
       if (in->dst >= 0 || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0)
         return "loop_poll arity error";
@@ -1885,6 +1916,7 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
           if (!fn->vals[in->a].non_null || !in->u.skip_frozen) ma = 1;
           break;
         case LIR_CALL_DIRECT:
+        case LIR_OBJ_CLS_ID:
           if (in->a >= 0 && !fn->vals[in->a].non_null) ma = 1;
           break;
         case LIR_CALL_OP: {
@@ -2663,6 +2695,43 @@ int lir_verify_self_test(void) {
     LirInst *st = lir_emit(fn, b0, LIR_STORE_SLOT, -1, 0); st->u.slot_id = csid; st->a = v_c;
     if (!lir_verify(fn)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#19b accepted store to HK_CONST)\n");
+      fails++;
+    }
+    lir_func_free(fn);
+  }
+  /* #20: LIR_OBJ_CLS_ID and LIR_OBJ_CAST (valid + non_null fabrication rejection). */
+  {
+    Repr t_int = lir_test_repr(TY_INT, RK_SCALAR, 0, 0);
+    Repr t_o0 = lir_test_repr(ty_object(0), RK_PTR, 0, 1);
+    Repr t_o1 = lir_test_repr(ty_object(1), RK_PTR, 0, 1);
+    ScopeAbi cabi;
+    memset(&cabi, 0, sizeof cabi);
+    cabi.ret = t_int;
+    cabi.takes_self = 1;
+    cabi.self_kind = SA_SELF_PTR;
+    LirFunc *fn = lir_func_new(NULL, cabi, 0);
+    int b0 = lir_new_block(fn);
+    int v_s = lir_new_val(fn, t_o0);
+    int v_c = lir_new_val(fn, t_o1);
+    int v_k = lir_new_val(fn, t_int);
+    lir_emit(fn, b0, LIR_LOAD_SELF, v_s, 0);
+    LirInst *ca = lir_emit(fn, b0, LIR_OBJ_CAST, v_c, 0); ca->a = v_s;
+    LirInst *ci = lir_emit(fn, b0, LIR_OBJ_CLS_ID, v_k, 0); ci->a = v_c; ci->u.nil_msg = "foo";
+    fn->blocks[b0].term.kind = LIR_TERM_RET;
+    fn->blocks[b0].term.ret_val = v_k;
+    if (lir_verify(fn) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#20a valid obj_cast/obj_cls_id)\n");
+      fails++;
+    }
+    fn->vals[v_c].non_null = 1;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#20b accepted non_null fabrication in obj_cast)\n");
+      fails++;
+    }
+    fn->vals[v_c].non_null = 0;
+    fn->vals[v_c].repr.may_nil = 0;
+    if (!lir_verify(fn)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#20c accepted dropping may_nil in obj_cast)\n");
       fails++;
     }
     lir_func_free(fn);

@@ -262,6 +262,22 @@ static int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
     int fv = lower_coerce(b, vid, repr_storage(b->c, TY_FLOAT), node);
     return lower_coerce(b, fv, want, node);
   }
+  if (have.kind == RK_PTR && want.kind == RK_PTR &&
+      ty_is_object(have.as_ty) && ty_is_object(want.as_ty)) {
+    int hcid = ty_object_class(have.as_ty);
+    int wcid = ty_object_class(want.as_ty);
+    if (is_descendant(b->c, hcid, wcid) &&
+        comp_class_is_plain_heap_obj(b->c, hcid) && !class_is_builtin_reopen(b->c, hcid) &&
+        comp_class_is_plain_heap_obj(b->c, wcid) && !class_is_builtin_reopen(b->c, wcid)) {
+      Repr dst_r = want;
+      if (!b->fn->vals[vid].non_null && have.may_nil) dst_r.may_nil = 1;
+      int d = lir_new_val(b->fn, dst_r);
+      b->fn->vals[d].non_null = b->fn->vals[vid].non_null;
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CAST, d, node);
+      in->a = vid;
+      return d;
+    }
+  }
   return lir_fail(b, "coerce");
 }
 
@@ -1032,7 +1048,7 @@ static int lir_scope_callable_plain(Compiler *c, int mi, int allow_nil_self, int
     if (allow_nil_self) {
       if (cabi.self_kind != SA_SELF_NIL) return 0;
     }
-    else if (cabi.self_kind != SA_SELF_PTR) {
+    else if (cabi.self_kind != SA_SELF_PTR && cabi.self_kind != SA_SELF_BOXED) {
       return 0;
     }
   }
@@ -1762,6 +1778,302 @@ static int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   return exit_v;
 }
 
+static int lower_obj_cast(LirBuild *b, int rv, int target_cid, int node) {
+  Repr tr = lir_val_repr(repr_storage(b->c, ty_object(target_cid)));
+  if (b->fn->vals[rv].repr.kind == RK_PTR && b->fn->vals[rv].repr.as_ty == tr.as_ty)
+    return rv;
+  tr.may_nil = b->fn->vals[rv].non_null ? 0 : 1;
+  int d = lir_new_val(b->fn, tr);
+  b->fn->vals[d].non_null = b->fn->vals[rv].non_null;
+  LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CAST, d, node);
+  in->a = rv;
+  return d;
+}
+
+static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *written_nm,
+                                  const char *nm, const int *av, int ac,
+                                  int want_val, int recv_non_nil) {
+  int recv_n = nt_ref(b->nt, id, "receiver");
+  int allow_private = (recv_n < 0 || nt_kind(b->nt, recv_n) == NK_SelfNode);
+  if (rv < 0) {
+    if (recv_n >= 0) return lir_fail(b, "user-dispatch");
+    rv = lir_lower_self(b, id);
+    if (b->failed) return -1;
+  }
+  Repr rr = b->fn->vals[rv].repr;
+  if (rr.kind != RK_PTR || !ty_is_object(rr.as_ty))
+    return lir_fail(b, "user-dispatch");
+  int cid = ty_object_class(rr.as_ty);
+
+  const char *call_nm = nt_str(b->nt, id, "name");
+  if (!call_nm) call_nm = nm;
+  CplanInstSwitch sw;
+  if (!cplan_inst_switch(b->c, id, cid, call_nm, allow_private, &sw))
+    return lir_fail(b, "user-dispatch");
+  int rvis = SP_VIS_PUBLIC;
+  if (cplan_root_closed(b->c, id, &rvis) >= 0) {
+    free(sw.arms);
+    return lir_fail(b, "root-closed");
+  }
+
+  /* Verify every target scope (default + all descendant arms) has a plain positional ABI
+     matching ac and a supported return Repr before emitting any IR. */
+  int n_all = sw.n + 1;
+  for (int i = 0; i < n_all; i++) {
+    int mi = (i == 0) ? sw.default_mi : sw.arms[i - 1].mi;
+    Scope *cal = &b->c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(b->c, mi);
+    if (!cabi.takes_self || cabi.self_kind != SA_SELF_PTR ||
+        !lir_scope_callable_plain(b->c, mi, 0, 0) || cal->nparams != ac) {
+      free(sw.arms);
+      return lir_fail(b, "switch-callee-abi");
+    }
+    if (!cabi.ret_void && !lir_supported_repr(b->c, lir_val_repr(cabi.ret))) {
+      free(sw.arms);
+      return lir_fail(b, "switch-callee-ret");
+    }
+    for (int k = 0; k < ac; k++) {
+      LocalVar *plv = cal->pnames[k] ? scope_local(cal, cal->pnames[k]) : NULL;
+      if (!plv || !lir_supported_repr(b->c, lir_val_repr(repr_of_slot(b->c, plv)))) {
+        free(sw.arms);
+        return lir_fail(b, "switch-param-repr");
+      }
+    }
+  }
+
+  /* If rv may be nil and NilClass answers or catches this selector, let the nil guard
+     split nil vs non-nil before the class-tag switch. */
+  if (lir_val_may_be_nil(b->fn, rv, recv_non_nil)) {
+    int nil_handled = 0;
+    int nil_res = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, 0, &nil_handled);
+    if (b->failed || nil_handled) { free(sw.arms); return nil_res; }
+  }
+
+  /* Evaluate arguments ONCE in source order before switching (exact Ruby 4.0.10 order,
+     including before sp_nil_recv when rv == NULL). Pass param Repr hint when all arms agree. */
+  int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
+  int *raw_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+  for (int k = 0; k < ac; k++) {
+    Scope *dcal = &b->c->scopes[sw.default_mi];
+    LocalVar *dplv = dcal->pnames[k] ? scope_local(dcal, dcal->pnames[k]) : NULL;
+    Repr hint_r = dplv ? lir_val_repr(repr_of_slot(b->c, dplv)) : repr_storage(b->c, TY_POLY);
+    int all_same = (dplv != NULL);
+    for (int i = 0; all_same && i < sw.n; i++) {
+      Scope *acal = &b->c->scopes[sw.arms[i].mi];
+      LocalVar *aplv = acal->pnames[k] ? scope_local(acal, acal->pnames[k]) : NULL;
+      if (!aplv) { all_same = 0; break; }
+      Repr ar = lir_val_repr(repr_of_slot(b->c, aplv));
+      if (ar.kind != hint_r.kind || ar.as_ty != hint_r.as_ty) all_same = 0;
+    }
+    int v = all_same ? lower_val_hint(b, av[k], hint_r) : lower_val(b, av[k]);
+    if (b->failed || lir_terminated(b)) { free(raw_args); free(sw.arms); return -1; }
+    raw_args[k] = v;
+  }
+
+  /* Read runtime class tag (raises sp_nil_recv(written_nm) if rv == NULL). */
+  int cid_v = lir_new_val_ty(b, TY_INT);
+  LirInst *ci = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CLS_ID, cid_v, id);
+  ci->a = rv;
+  ci->u.nil_msg = written_nm;
+
+  /* Deduplicate distinct target methods so sibling subclasses sharing an override share one arm block. */
+  int *uniq_mi = sp_xmalloc(sizeof(int) * (size_t)(sw.n + 1));
+  int *uniq_bb = sp_xmalloc(sizeof(int) * (size_t)(sw.n + 1));
+  int n_uniq = 0;
+  int def_bb = lir_add_block(b);
+  uniq_mi[n_uniq] = sw.default_mi;
+  uniq_bb[n_uniq++] = def_bb;
+
+  LirSwitchCase *cases = sw.n > 0 ? sp_xcalloc((size_t)sw.n, sizeof(LirSwitchCase)) : NULL;
+  for (int i = 0; i < sw.n; i++) {
+    int target_bb = -1;
+    for (int u = 0; u < n_uniq; u++) {
+      if (uniq_mi[u] == sw.arms[i].mi) { target_bb = uniq_bb[u]; break; }
+    }
+    if (target_bb < 0) {
+      target_bb = lir_add_block(b);
+      uniq_mi[n_uniq] = sw.arms[i].mi;
+      uniq_bb[n_uniq++] = target_bb;
+    }
+    cases[i].key = sw.arms[i].cls;
+    lir_edge_set(&cases[i].edge, target_bb, NULL, 0);
+  }
+
+  int merge_bb = lir_add_block(b);
+  int merge_want = (!is_setter && want_val);
+  Repr res_r;
+  int merge_v = lir_merge_param(b, id, merge_want, merge_bb, &res_r);
+  if (b->failed) {
+    for (int i = 0; i < sw.n; i++) free(cases[i].edge.args);
+    free(cases); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
+    return -1;
+  }
+
+  /* Emit LIR_TERM_SWITCH terminator on current block (or plain JMP when all descendants inherit). */
+  if (sw.n == 0) {
+    free(cases);
+    lir_set_jmp(b, def_bb, NULL, 0, id);
+  }
+  else {
+    LirTerm *st = &b->fn->blocks[b->cur_bb].term;
+    st->kind = LIR_TERM_SWITCH;
+    st->cond = cid_v;
+    st->node = id;
+    lir_edge_set(&st->edge, def_bb, NULL, 0);
+    st->cases = cases;
+    st->ncases = sw.n;
+  }
+
+  /* Emit each unique arm block: cast self, coerce evaluated args, CALL_DIRECT, jump merge_bb. */
+  int *arm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+  for (int u = 0; u < n_uniq; u++) {
+    int mi = uniq_mi[u];
+    Scope *cal = &b->c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(b->c, mi);
+    b->cur_bb = uniq_bb[u];
+    int arm_rv = lower_obj_cast(b, rv, cal->class_id, id);
+    for (int k = 0; k < ac; k++) {
+      LocalVar *plv = scope_local(cal, cal->pnames[k]);
+      Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
+      arm_args[k] = lower_coerce(b, raw_args[k], pr, id);
+      if (b->failed) {
+        free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
+        return -1;
+      }
+    }
+    Repr cret = cabi.ret_void ? repr_storage(b->c, TY_POLY) : lir_val_repr(cabi.ret);
+    int d = merge_want ? lir_new_val(b->fn, cret) : -1;
+    LirInst *call_in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
+    call_in->u.call.callee_id = lir_snapshot_callee(b, mi, -1);
+    call_in->u.call.name = written_nm;
+    call_in->a = arm_rv;
+    if (ac > 0) lir_inst_set_args(call_in, arm_args, ac);
+    lir_jmp_merge(b, merge_bb, d, merge_want, res_r, id);
+    if (b->failed) {
+      free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
+      return -1;
+    }
+  }
+
+  int setter_ret = (is_setter && want_val) ? raw_args[0] : -1;
+  free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
+  b->cur_bb = merge_bb;
+  return is_setter ? setter_ret : merge_v;
+}
+
+static int lower_super(LirBuild *b, int id, int want_val) {
+  if (nt_ref(b->nt, id, "block") >= 0) return lir_fail(b, "super-block");
+  if (dedit_site_pending(b->c, id) || cplan_refuse(b->c, id).dispatch == CP_REFUSE)
+    return lir_fail(b, "super-refuse");
+  if (!b->scope || b->scope->class_id < 0 || b->scope->is_cmethod)
+    return lir_fail(b, "super-scope");
+
+  NodeKind k = nt_kind(b->nt, id);
+  int is_fwd = (k == NK_ForwardingSuperNode);
+  int args_n = is_fwd ? -1 : nt_ref(b->nt, id, "arguments");
+  int ac = 0;
+  const int *av = args_n >= 0 ? nt_arr(b->nt, args_n, "arguments", &ac) : NULL;
+  for (int i = 0; i < ac; i++) {
+    NodeKind ak = nt_kind(b->nt, av[i]);
+    if (ak == NK_SplatNode || ak == NK_KeywordHashNode ||
+        ak == NK_BlockArgumentNode || ak == NK_ForwardingArgumentsNode)
+      return lir_fail(b, "super-arg-shape");
+  }
+
+  CallPlan cp = cplan_user(b->c, id);
+  if (cp.bsuper == BSUP_OBJ_INIT) {
+    if (is_fwd) {
+      if (!b->fn->abi.plain_positional || b->scope->nparams != 0)
+        return lir_fail(b, "super-init-arity");
+    }
+    else if (ac != 0) {
+      return lir_fail(b, "super-init-arity");
+    }
+    return want_val ? lower_const_nil_as(b, repr_storage(b->c, TY_NIL), id) : -1;
+  }
+  if (cp.dispatch != CP_DIRECT || cp.mi < 0 || cp.mi >= b->c->nscopes ||
+      cp.bsuper != BSUP_NONE || cp.bpath != BSP_NONE ||
+      cp.delegate || cp.delegate_undef || cp.method_call || cp.answers_receiver ||
+      cp.vis_cell || cp.closed != 0 || cp.absent != CP_ABSENT_NONE || cp.by_name)
+    return lir_fail(b, "super-plan");
+
+  Scope *cal = &b->c->scopes[cp.mi];
+  ScopeAbi cabi = repr_scope_abi(b->c, cp.mi);
+  if (cal->is_cmethod || !lir_scope_callable_plain(b->c, cp.mi, 0, 0))
+    return lir_fail(b, "super-callee-abi");
+
+  int self_v = -1;
+  if (cabi.takes_self) {
+    self_v = lir_lower_self(b, id);
+    if (b->failed) return -1;
+    if (cabi.self_kind == SA_SELF_PTR) {
+      Repr sr = b->fn->vals[self_v].repr;
+      if (sr.kind != RK_PTR || !ty_is_object(sr.as_ty))
+        return lir_fail(b, "super-self");
+      int scid = ty_object_class(sr.as_ty);
+      if (scid != cal->class_id) {
+        if (cal->class_id < 0 || !is_descendant(b->c, scid, cal->class_id) ||
+            !comp_class_is_plain_heap_obj(b->c, scid) || class_is_builtin_reopen(b->c, scid) ||
+            !comp_class_is_plain_heap_obj(b->c, cal->class_id) || class_is_builtin_reopen(b->c, cal->class_id))
+          return lir_fail(b, "super-self-cast");
+        self_v = lower_obj_cast(b, self_v, cal->class_id, id);
+      }
+    }
+    else if (cabi.self_kind == SA_SELF_BOXED) {
+      if (!b->fn->vals[self_v].non_null) return lir_fail(b, "super-self-nil");
+      self_v = lower_coerce(b, self_v, repr_storage(b->c, TY_POLY), id);
+      if (b->failed) return -1;
+    }
+    else {
+      return lir_fail(b, "super-self-kind");
+    }
+  }
+
+  int *arg_vals = NULL;
+  int nargs = 0;
+  if (is_fwd) {
+    if (!b->fn->abi.plain_positional || b->scope->nparams != cal->nparams)
+      return lir_fail(b, "super-fwd-arity");
+    nargs = b->scope->nparams;
+    if (nargs > 0) {
+      arg_vals = sp_xmalloc(sizeof(int) * (size_t)nargs);
+      for (int i = 0; i < nargs; i++) {
+        LocalVar *plv = cal->pnames[i] ? scope_local(cal, cal->pnames[i]) : NULL;
+        if (!plv) { free(arg_vals); return lir_fail(b, "super-param-slot"); }
+        Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
+        if (!lir_supported_repr(b->c, pr)) { free(arg_vals); return lir_fail(b, "super-param-repr"); }
+        Repr lsr;
+        int sid = lir_snapshot_local_by_name(b, b->scope->pnames[i], &lsr);
+        if (sid < 0) { free(arg_vals); return lir_fail(b, "super-fwd-slot"); }
+        int lv = lir_new_val(b->fn, lsr);
+        LirInst *ld = lir_emit(b->fn, b->cur_bb, LIR_LOAD_SLOT, lv, id);
+        ld->u.slot_id = sid;
+        arg_vals[i] = lower_coerce(b, lv, pr, id);
+        if (b->failed) { free(arg_vals); return -1; }
+      }
+    }
+  }
+  else {
+    if (ac != cal->nparams) return lir_fail(b, "super-arity");
+    nargs = ac;
+    if (!lower_plain_call_args(b, cal, av, ac, 0, NULL, &arg_vals)) return -1;
+  }
+
+  Repr cret = cabi.ret_void ? repr_storage(b->c, TY_POLY) : lir_val_repr(cabi.ret);
+  if (!cabi.ret_void && !lir_supported_repr(b->c, cret)) {
+    free(arg_vals);
+    return lir_fail(b, "super-ret");
+  }
+  int d = want_val ? lir_new_val(b->fn, cret) : -1;
+  LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
+  in->u.call.callee_id = lir_snapshot_callee(b, cp.mi, -1);
+  in->u.call.name = cal->name;
+  in->a = cabi.takes_self ? self_v : -1;
+  if (nargs > 0) lir_inst_set_args(in, arg_vals, nargs);
+  free(arg_vals);
+  return d;
+}
+
 static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
                            const int *av, int ac, int want_val, int recv_non_nil) {
   if (nt_ref(b->nt, id, "block") >= 0)
@@ -1826,12 +2138,21 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         rv = lir_lower_self(b, id);
         if (b->failed) return -1;
       }
-      if (b->fn->vals[rv].repr.as_ty != ty_object(cal->class_id) ||
-          b->fn->vals[rv].repr.kind != RK_PTR)
+      if (cabi.self_kind != SA_SELF_PTR || b->fn->vals[rv].repr.kind != RK_PTR ||
+          !ty_is_object(b->fn->vals[rv].repr.as_ty))
         return lir_fail(b, "self-type");
+      int rcid = ty_object_class(b->fn->vals[rv].repr.as_ty);
+      if (rcid != cal->class_id) {
+        if (cal->class_id < 0 || !is_descendant(b->c, rcid, cal->class_id) ||
+            !comp_class_is_plain_heap_obj(b->c, rcid) || class_is_builtin_reopen(b->c, rcid) ||
+            !comp_class_is_plain_heap_obj(b->c, cal->class_id) || class_is_builtin_reopen(b->c, cal->class_id))
+          return lir_fail(b, "self-type");
+      }
       int nil_handled = 0;
       int nil_res = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, 0, &nil_handled);
       if (b->failed || nil_handled) return nil_res;
+      if (rcid != cal->class_id)
+        rv = lower_obj_cast(b, rv, cal->class_id, id);
     }
 
     int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
@@ -1854,6 +2175,8 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     if (is_setter) return want_val ? orig_rhs : -1;
     return d;
   }
+  if (cp.dispatch == CP_SWITCH || cp.dispatch == CP_PER_ARM)
+    return lower_call_inst_switch(b, id, rv, written_nm, nm, av, ac, want_val, recv_non_nil);
   if (cp.dispatch != CP_NONE) return lir_fail(b, "user-dispatch");
 
   /* 2. Cls.new(args...) via Layer 1 CtorPlan.direct_new. */
@@ -3200,6 +3523,9 @@ static int lower_expr(LirBuild *b, int id, int want_val) {
       lir_set_ret(b, rv, id);
       return -1;
     }
+    case NK_SuperNode:
+    case NK_ForwardingSuperNode:
+      return lower_super(b, id, want_val);
     case NK_CallNode: {
       Repr call_iter_hint = b->iter_hint;
       memset(&b->iter_hint, 0, sizeof b->iter_hint);

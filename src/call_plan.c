@@ -29995,3 +29995,80 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
   out->ret_arr_ty = (rr.kind == RK_PTR && ty_is_array(rr.as_ty)) ? rr.as_ty : TY_UNKNOWN;
   return 1;
 }
+
+int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
+                      int allow_private, CplanInstSwitch *out) {
+  if (!out) return 0;
+  memset(out, 0, sizeof *out);
+  out->default_mi = -1;
+  out->default_def_cls = -1;
+  if (!c || id < 0 || cid < 0 || cid >= c->nclasses || !name) return 0;
+  if (!comp_class_is_plain_heap_obj(c, cid) || class_is_builtin_reopen(c, cid) ||
+      !repr_dyn_cls(c, ty_object(cid)) || cplan_rt_family(c, cid))
+    return 0;
+
+  CallPlan cp = cplan_user(c, id);
+  if ((cp.dispatch != CP_SWITCH && cp.dispatch != CP_PER_ARM) ||
+      cp.via != UC_INST || !cp.chain || cp.owner_ci != cid)
+    return 0;
+  if (cp.mi < 0 || cp.mi >= c->nscopes) return 0;
+  if (cp.delegate || cp.delegate_undef || cp.method_call || cp.answers_receiver ||
+      cp.vis_cell || cp.closed != 0 || cp.absent != CP_ABSENT_NONE || cp.by_name)
+    return 0;
+  int def_cls = c->scopes[cp.mi].class_id;
+  if (def_cls < 0 || def_cls >= c->nclasses ||
+      !comp_class_is_plain_heap_obj(c, def_cls) || class_is_builtin_reopen(c, def_cls) ||
+      c->scopes[cp.mi].entry != ENTRY_NONE ||
+      c->scopes[cp.mi].mixin_guarded || c->scopes[cp.mi].mixin_conditional ||
+      !scope_has_callable_symbol(c, cp.mi))
+    return 0;
+  if (!allow_private && cplan_guarded_call_visibility(c, id, cid, name))
+    return 0;
+
+  int cap = 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (!is_descendant(c, k, cid)) continue;
+    if (c->classes[k].unreferenced || (k != cid && c->classes[k].no_instance) ||
+        comp_class_is_module(c, &c->classes[k]))
+      continue;
+    if (c->classes[k].is_singleton_of ||
+        !comp_class_is_plain_heap_obj(c, k) || class_is_builtin_reopen(c, k) ||
+        cplan_rt_family(c, k)) {
+      free(out->arms); out->arms = NULL; out->n = 0;
+      return 0;
+    }
+    MethodLookup ml = { .def_class = -1 };
+    int kmi = call_target(c, id, k, name, 0, &ml);
+    if (kmi < 0 || kmi >= c->nscopes || ml.unsure || ml.kind != ML_METHOD ||
+        ml.def_class < 0 || ml.def_class >= c->nclasses ||
+        c->scopes[kmi].class_id != ml.def_class) {
+      free(out->arms); out->arms = NULL; out->n = 0;
+      return 0;
+    }
+    if (!allow_private && cplan_guarded_call_visibility(c, id, k, name)) {
+      free(out->arms); out->arms = NULL; out->n = 0;
+      return 0;
+    }
+    int vis = cplan_method_vis(c, id, k, name, 0, NULL);
+    if (vis != SP_VIS_PUBLIC && !(allow_private && vis == SP_VIS_PRIVATE)) {
+      free(out->arms); out->arms = NULL; out->n = 0;
+      return 0;
+    }
+    if (!comp_class_is_plain_heap_obj(c, ml.def_class) || class_is_builtin_reopen(c, ml.def_class) ||
+        c->scopes[kmi].entry != ENTRY_NONE ||
+        c->scopes[kmi].mixin_guarded || c->scopes[kmi].mixin_conditional ||
+        !scope_has_callable_symbol(c, kmi)) {
+      free(out->arms); out->arms = NULL; out->n = 0;
+      return 0;
+    }
+    if (kmi == cp.mi) continue; /* inherits base method -> default arm */
+    if (out->n >= cap) {
+      cap = cap ? cap * 2 : 8;
+      out->arms = sp_xrealloc(out->arms, sizeof(CplanInstSwitchArm) * (size_t)cap);
+    }
+    out->arms[out->n++] = (CplanInstSwitchArm){ .cls = k, .mi = kmi, .def_cls = ml.def_class };
+  }
+  out->default_mi = cp.mi;
+  out->default_def_cls = def_cls;
+  return 1;
+}

@@ -1346,4 +1346,242 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v54rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v54rsrc, "-o", v54rbin, err: [:child, :out]], &:read)
   puts "v54_reopen_declined=#{v54rtrace.lines.any? { |l| l.include?("method v54_reopen_call ") && l.include?("backend=legacy") } && v54rtrace.lines.any? { |l| l.include?("method v54_reopen_range_map ") && l.include?("backend=legacy") }}"
   puts IO.popen([v54rbin], &:read)
+
+  v55_fixture = <<~'RUBY'
+    # 1. Polymorphic CP_SWITCH / CP_PER_ARM dispatch, arm dedup, upcasts, setters, eval order
+    class V55Shape
+      def initialize(n)
+        super()
+        @n = n
+      end
+      def base_only(k) = @n * k
+      def tag = "shape"
+      def area = @n
+      def describe = tag + ":" + area.to_s
+      def scale=(v)
+        @n = v
+        :ignored_setter_ret
+      end
+      def combine(x) = @n + x
+      def area_with(x) = @n + x
+    end
+
+    class V55Circle < V55Shape
+      def tag = "circle"
+      def area = @n * @n * 3
+      def combine(x) = @n * 10 + x
+    end
+
+    class V55Square < V55Shape
+      def tag = "square"
+      def area = @n * @n
+      def scale=(v)
+        @n = v * 2
+        :ignored_sq_ret
+      end
+      def combine(x) = x.to_s + ":" + @n.to_s
+    end
+
+    class V55Disk < V55Circle
+      def tag = "disk"
+    end
+
+    def v55_make(k, n)
+      if k == 0
+        V55Shape.new(n)
+      elsif k == 1
+        V55Circle.new(n)
+      elsif k == 2
+        V55Square.new(n)
+      else
+        V55Disk.new(n)
+      end
+    end
+
+    def v55_poly_dispatch(k, n)
+      s = v55_make(k, n)
+      [s.tag, s.area, s.describe, s.base_only(2)]
+    end
+
+    def v55_setter_order(a, b, log)
+      s = a
+      ret = (s.scale = (log << :rhs; s = b; 5))
+      [ret, a.area, b.area, s.tag]
+    end
+
+    def v55_per_arm(s, x)
+      s.combine(x)
+    end
+
+    def v55_nil_order(flag, log)
+      s = flag ? V55Circle.new(2) : nil
+      s.area_with((log << :evaled; 10))
+    end
+
+    def v55_safe_nav(flag, log)
+      s = flag ? V55Square.new(3) : nil
+      s&.area_with((log << :evaled; 10))
+    end
+
+    def v55_inherited_direct(n)
+      d = V55Disk.new(n)
+      d.base_only(4)
+    end
+
+    # 2. super / forwarding super (multi-level chain, BSUP_OBJ_INIT, mutated param, setter, include, prepend)
+    class V55Grand
+      def initialize(x)
+        super()
+        @x = x
+      end
+      def compute(a) = @x + a
+      def val=(v)
+        @x = v
+        :grand_set
+      end
+      def x = @x
+    end
+
+    class V55Parent < V55Grand
+      def initialize(x, y)
+        super(x)
+        @y = y
+      end
+      def compute(a)
+        a += 10
+        super + @y
+      end
+      def val=(v)
+        super(v + 1)
+      end
+    end
+
+    class V55Child < V55Parent
+      def initialize(x, y)
+        super
+      end
+      def compute(a)
+        super(a * 2) + 1
+      end
+    end
+
+    module V55Mod
+      def greet(who) = "mod:" + who
+    end
+
+    class V55ModUser
+      include V55Mod
+      def greet(who) = "user(" + super + ")"
+    end
+
+    module V55Prep
+      def greet(who) = "prep[" + super + "]"
+    end
+
+    class V55PrepUser
+      prepend V55Prep
+      def greet(who) = "base:" + who
+    end
+
+    def v55_super_chain(x, y, a)
+      c = V55Child.new(x, y)
+      r1 = c.compute(a)
+      r2 = (c.val = 20)
+      [r1, r2, c.x, V55ModUser.new.greet("ruby"), V55PrepUser.new.greet("ruby")]
+    end
+
+    p [:v55_poly, v55_poly_dispatch(0, 3), v55_poly_dispatch(1, 3), v55_poly_dispatch(2, 3), v55_poly_dispatch(3, 3)]
+    log1 = []
+    p [:v55_setter, v55_setter_order(V55Square.new(1), V55Circle.new(1), log1), log1]
+    p [:v55_per_arm, v55_per_arm(V55Shape.new(2), 3), v55_per_arm(V55Circle.new(2), 3), v55_per_arm(V55Square.new(2), 3)]
+    log2 = []; nme = nil
+    begin; v55_nil_order(false, log2); rescue NoMethodError => e; nme = e.message.include?("area_with"); end
+    p [:v55_nil_order, v55_nil_order(true, log2), nme, log2]
+    log3 = []
+    p [:v55_safe_nav, v55_safe_nav(false, log3), v55_safe_nav(true, log3), log3]
+    p [:v55_inh, v55_inherited_direct(7)]
+    p [:v55_super, v55_super_chain(1, 2, 3)]
+  RUBY
+  v55src = File.join(dir, "v55_slice.rb")
+  v55bin = File.join(dir, "v55_slice")
+  File.write(v55src, v55_fixture)
+  v55trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v55src, "-o", v55bin, err: [:child, :out]], &:read)
+  v55_all_lir = %w[v55_make v55_poly_dispatch v55_setter_order v55_per_arm v55_nil_order
+                   v55_safe_nav v55_inherited_direct v55_super_chain describe].all? do |m|
+    v55trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && v55trace.lines.any? { |l| l.include?("entry=sp_V55Child_compute backend=lir") } &&
+         v55trace.lines.any? { |l| l.include?("entry=sp_V55Parent_compute backend=lir") } &&
+         v55trace.lines.any? { |l| l.include?("entry=sp_V55ModUser_greet backend=lir") } &&
+         v55trace.lines.any? { |l| l.include?("entry=sp_V55PrepUser___prep_0_greet backend=lir") }
+  puts "v55_all_lir=#{v55_all_lir}"
+  v55out = IO.popen([v55bin], &:read)
+  v55gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v55bin], &:read)
+  puts "v55_gc2_match=#{v55out == v55gc2}"
+  puts v55out
+
+  v55_guard_fixture = <<~'RUBY'
+    class NilClass
+      def v55_ping0 = "nil"
+    end
+    class V55PBase
+      def v55_ping0 = "base"
+    end
+    class V55PSub < V55PBase
+      def v55_ping0 = "sub"
+    end
+    def v55_nil_poly0(k)
+      o = k == 0 ? nil : (k == 1 ? V55PBase.new : V55PSub.new)
+      o.v55_ping0
+    end
+
+    class V55SBase
+      def v55_sping = :base
+    end
+    class V55SSub < V55SBase
+      def v55_sping = :sub
+    end
+    def v55_call_sg(o) = o.v55_sping
+
+    class V55VBase
+      def v55_vis = :base
+    end
+    class V55VSub < V55VBase
+      def v55_vis = :sub
+      private :v55_vis
+    end
+    def v55_call_vis(o) = o.v55_vis
+
+    class V55AnonRest
+      def initialize(*)
+        super
+      end
+    end
+
+    p [:v55_nil_poly0, v55_nil_poly0(0), v55_nil_poly0(1), v55_nil_poly0(2)]
+    sg = V55SBase.new
+    def sg.v55_sping = :singleton
+    p [:v55_sg, v55_call_sg(V55SBase.new), v55_call_sg(V55SSub.new), v55_call_sg(sg)]
+    v_err = nil
+    begin; v55_call_vis(V55VSub.new); rescue NoMethodError; v_err = :nme; end
+    if ARGV.length > 999
+      class V55VSub
+        public :v55_vis
+      end
+    end
+    a_err = nil
+    begin; V55AnonRest.new(1); rescue ArgumentError; a_err = :ae; end
+    p [:v55_reg, v55_call_vis(V55VBase.new), v_err, a_err]
+  RUBY
+  v55gsrc = File.join(dir, "v55_guard.rb")
+  v55gbin = File.join(dir, "v55_guard")
+  File.write(v55gsrc, v55_guard_fixture)
+  v55gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v55gsrc, "-o", v55gbin, err: [:child, :out]], &:read)
+  puts "v55_nil_poly_lir=#{v55gtrace.lines.any? { |l| l.include?("method v55_nil_poly0 ") && l.include?("backend=lir") }}"
+  puts "v55_sg_declined=#{v55gtrace.lines.any? { |l| l.include?("method v55_call_sg ") && l.include?("backend=legacy") }}"
+  puts "v55_vis_declined=#{v55gtrace.lines.any? { |l| l.include?("method v55_call_vis ") && l.include?("backend=legacy") }}"
+  puts "v55_anon_rest_declined=#{v55gtrace.lines.any? { |l| l.include?("entry=sp_V55AnonRest_initialize backend=legacy reason=super-init-arity") }}"
+  v55gout = IO.popen([v55gbin], &:read)
+  v55ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v55gbin], &:read)
+  puts "v55_guard_gc2_match=#{v55gout == v55ggc2}"
+  puts v55gout
 end

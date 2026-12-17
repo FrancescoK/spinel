@@ -3666,4 +3666,24 @@ typedef struct {
 
 int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);
 
+/* Layer 1 instance class-tag switch plan for plain heap object hierarchies
+   (CP_SWITCH / CP_PER_ARM with UC_INST): enumerates reachable concrete
+   descendants whose implementation differs from the base default_mi.
+   The caller frees out->arms. */
+typedef struct {
+  int cls;
+  int mi;
+  int def_cls;
+} CplanInstSwitchArm;
+
+typedef struct {
+  int default_mi;
+  int default_def_cls;
+  int n;
+  CplanInstSwitchArm *arms;
+} CplanInstSwitch;
+
+int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
+                      int allow_private, CplanInstSwitch *out);
+
 #endif
