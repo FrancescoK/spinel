@@ -9463,10 +9463,11 @@ static int str_hold_operands(Compiler *c, int id, int argc, const int *argv, Buf
     for (int j = 0; j < np; j++) {
       int v = part[j];
       const OpSlot *os = op_slot_of(c, id, v);
-      int range_rebound = k == NK_RangeNode && j == 0 && np > 1 && part[1] >= 0 && read_rebound_by(c, v, part[1]);
+      int rebound = k == NK_RangeNode && j == 0 && np > 1 && part[1] >= 0 && read_rebound_by(c, v, part[1]);
+      if (i == 0 && argc == 2 && v >= 0 && read_rebound_by(c, v, argv[1])) rebound = 1;
       /* (one the call's operand hold ran into a temp already reads it) */
       if (v < 0 || arg_ran_first(v, 0) ||
-          (!subtree_has_side_effect(c, v) && !(os && os->at == OPA_HOLD) && !range_rebound)) continue;
+          (!subtree_has_side_effect(c, v) && !(os && os->at == OPA_HOLD) && !rebound)) continue;
       got |= operand_may_allocate(c, v) ? 3 : 1;
       if (!b) continue;
       /* an Integer that can be nil (a Range's open end) is held with its
@@ -9497,12 +9498,17 @@ static int str_hold_operands(Compiler *c, int id, int argc, const int *argv, Buf
    sp_nil_recv_named, which raises under the name as written. With one, the
    receiver is held, then those arguments, as CRuby runs them ahead of the
    missing method; the receiver is tested after them, and the arm reads the
-   temps. 0 for a receiver that cannot be nil, which the arms take as it is. */
-static int str_arms_nil_held(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv,
+   temps. Index conversion can also require the operands to be held. */
+static int str_arms_ordered(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv,
                              int argc, const int *argv, TyKind a0, const char *r) {
-  if (!(is_slice_alias(name) || sp_streq(name, "unpack1")) || recv < 0 || recv_never_nil(c, recv)) return 0;
+  if (!(is_slice_alias(name) || sp_streq(name, "unpack1")) || recv < 0) return 0;
   int slice = is_slice_alias(name);
+  int check_recv = !recv_never_nil(c, recv);
+  /* A nullable start can raise on conversion, after the length expression runs. */
+  int check_start = slice && argc == 2 && repr_of(c, argv[0]).kind == RK_OPT;
+  if (!check_recv && !check_start) return 0;
   if (!str_hold_operands(c, id, argc, argv, NULL)) {
+    if (!check_recv) return 0;
     Buf rn; memset(&rn, 0, sizeof rn);
     buf_printf(&rn, "sp_nil_recv_named(%s, \"%s\")", r, name);
     int ok = slice ? str_arms_slice_encode(c, id, b, name, recv, argc, argv, rn.p, -1)
@@ -9518,7 +9524,7 @@ static int str_arms_nil_held(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   buf_printf(&eb, "({ const char *_t%d = %s; ", tr, r);
   if (got & 2) buf_printf(&eb, "SP_GC_ROOT_STR(_t%d); ", tr);
   if (ab.p) buf_puts(&eb, ab.p);
-  nil_recv_check(name, tr, &eb);
+  if (check_recv) nil_recv_check(name, tr, &eb);
   buf_puts(&eb, " ");
   char rt[24]; snprintf(rt, sizeof rt, "_t%d", tr);
   int ok = slice ? str_arms_slice_encode(c, id, &eb, name, recv, argc, argv, rt, -1)
@@ -10480,7 +10486,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       buf_puts(b, "sp_oint_of("); str_arms_case_search(c, b, nt, name, recv, argc, argv, r); buf_puts(b, ")");
     }
     else if (str_arms_case_search(c, b, nt, name, recv, argc, argv, r)) ;
-    else if (str_arms_nil_held(c, id, b, nt, name, recv, argc, argv, a0, r)) ;
+    else if (str_arms_ordered(c, id, b, nt, name, recv, argc, argv, a0, r)) ;
     else if (str_arms_slice_encode(c, id, b, name, recv, argc, argv, r,
                                    g_outer_b ? (g_hdl ? g_tmpid : -1) : rth)) ;
     else if (sp_streq(name, "delete") && argc == 0) { buf_printf(b, "(%s)", r); { *out = 1; return 1; } }
@@ -13782,14 +13788,14 @@ int emit_object_call(Compiler *c, int id, Buf *b) {
         free(selfv.p);
         return 1;
       }
-      /* receiver is a pointer; reuse it directly if it's a simple lvalue,
-         else stash in a temp (the virtual-dispatch switch references it
-         multiple times) */
-      Buf selfptr; memset(&selfptr, 0, sizeof selfptr);   /* heap text, as above */
-      const char *rty = nt_type(nt, recv);
+      /* A local that an argument can rebind no longer names the receiver
+         after argument evaluation. Capture and root it before the setter RHS too. */
+      Buf selfptr = {0};
       NodeKind rk = nt_kind(nt, recv);
-      if (rty && (rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode || rk == NK_SelfNode ||
-                  recv_bound_to_temp(recv)))
+      int no_operands = nt_ref(nt, id, "arguments") < 0 && nt_ref(nt, id, "block") < 0;
+      if (rk == NK_SelfNode || recv_bound_to_temp(recv) ||
+          (no_operands && (rk == NK_LocalVariableReadNode || rk == NK_InstanceVariableReadNode)) ||
+          read_unbound_by_call(c, recv, id))
         selfptr = expr_buf(c, recv);
       else {
         int t = ++g_tmp;

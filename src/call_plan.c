@@ -20551,9 +20551,9 @@ static void cpoly_user_arms_n(Compiler *c, int id, const char *name, int argc, c
   /* (as the dispatch reads the result: a call typed as no value answers boxed) */
   TyKind wret = repr_poly_result_slot(is_scalar_ret(ret) ? ret : TY_POLY);
   /* (the value's kind as the emitter's temp holds it: the gate answers alike on both sides) */
-  int attr_wr = poly_writer_attr_arms(c, id, name, argc, pos_argc, kwh, splat_a, wret,
+  int attr_wr = cplan_poly_writer_arms(c, id, name, argc, pos_argc, kwh, splat_a, wret,
                                       pos_argc == 1 ? poly_arg_temp_ty(c, name, pos_argc, argv[0]) : TY_POLY,
-                                      is_setter_val, wbase, sizeof wbase);
+                                      wbase, sizeof wbase);
   for (int ki = 0; ki < nks; ki++) {
     int k = ks[ki];
     if (attr_wr && boxed_writer_attr_wins(c, k, wbase)) continue;
@@ -29996,12 +29996,83 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
   return 1;
 }
 
+int cplan_poly_writer_arms(Compiler *c, int id, const char *name, int argc, int pos_argc, int kwh,
+                          int splat_a, TyKind ret, TyKind val_ty, char *wbase, size_t cap) {
+  int wr_kw = argc == 1 && pos_argc == 0 && kwh >= 0;
+  /* the result is the value: boxed, or the value's own scalar kind (a
+     computed send of one known name with an Integer, `public_send("#{n}=",
+     1)`, is typed by its one arm's def, not boxed), or an Integer or Float
+     that can be nil, held boxed in the temp (poly_arg_temp_ty) and read into
+     the call's oint result */
+  int ret_fits = ret == TY_POLY ||
+                 (pos_argc == 1 && ret != TY_UNKNOWN && is_scalar_ret(ret) &&
+                  (ret == val_ty || (val_ty == TY_POLY && oint_kind(ret) && repr_opt_producer(c, id))));
+  if (argc != 1 || !(pos_argc == 1 || wr_kw) || splat_a >= 0 || !(kwh < 0 || wr_kw) ||
+      (!call_is_setter_assign(c->nt, id) && !ret_fits) || nt_ref(c->nt, id, "block") >= 0 || !name_is_plain_setter(name) ||
+      !setter_base_name(name, wbase, cap))
+    return 0;
+  for (int k = 0; k < c->nclasses; k++)
+    if (comp_is_writer(&c->classes[k], wbase)) return 1;
+  return 0;
+}
+
+int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
+  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
+  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
+  *defc = awins ? wml.def_class : -1;
+  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
+    for (int k = arc; k >= 0; k = c->classes[k].parent) {
+      if (k == ml.def_class) { awins = 0; break; }
+      if (k == *defc) { awins = 1; break; }
+    }
+  }
+  return awins;
+}
+
+/* Resolved writer at one class, common to a direct access and a switch arm. */
+static int cplan_writer_layout(Compiler *c, int cid, int owner, const char *b, CplanAttrAccess *out) {
+  ClassInfo *ci = &c->classes[cid];
+  if (ci->is_data) return 0;
+  HolderRef h;
+  int ok = holder_ivar_attr(c, owner, b, &h) && h.idx >= 0 && h.name && !h.cls_slot;
+  if (ok && owner != cid) {
+    HolderRef hc;
+    if (!holder_ivar_attr(c, cid, b, &hc) || hc.idx < 0 ||
+        hc.r.kind != h.r.kind || hc.r.as_ty != h.r.as_ty || hc.r.handle != h.r.handle)
+      ok = 0;
+  }
+  if (!ok) return 0;
+  if (class_ivar_pinned(&c->classes[owner], h.name) || class_ivar_pinned(ci, h.name))
+    return 0;
+  int nb = (h.r.kind == RK_OPT);
+  if (nb && owner != cid) return 0;
+  int sk = ivar_set_kind(c, owner, h.name);
+  if (sk == 3 && ivar_order(c, owner) == IVAR_ORD_RANKS) return 0;
+  int fz = ci->freeze_observed ? 1 : 0;
+  for (int j = 0; !fz && j < c->nclasses; j++)
+    if (j != cid && is_descendant(c, j, cid) && c->classes[j].freeze_observed) fz = 1;
+  out->recv_cid = cid;
+  out->owner_cid = owner;
+  out->ivar_idx = h.idx;
+  out->ivar_name = h.name;
+  out->slot = h.r;
+  out->is_write = 1;
+  out->check_frozen = (unsigned char)fz;
+  out->needs_set_mark = (unsigned char)(sk == 3);
+  out->has_dyn_cls = (unsigned char)(repr_dyn_cls(c, ty_object(cid)) ? 1 : 0);
+  return 1;
+}
+
+void cplan_inst_switch_free(CplanInstSwitch *sw) {
+  free(sw->by_class);
+  free(sw->targets);
+  *sw = (CplanInstSwitch){0};
+}
+
 int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
                       int allow_private, CplanInstSwitch *out) {
   if (!out) return 0;
   memset(out, 0, sizeof *out);
-  out->default_mi = -1;
-  out->default_def_cls = -1;
   if (!c || id < 0 || cid < 0 || cid >= c->nclasses || !name) return 0;
   if (!comp_class_is_plain_heap_obj(c, cid) || class_is_builtin_reopen(c, cid) ||
       !repr_dyn_cls(c, ty_object(cid)) || cplan_rt_family(c, cid))
@@ -30025,65 +30096,65 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
   if (!allow_private && cplan_guarded_call_visibility(c, id, cid, name))
     return 0;
 
-  int cap = 0;
-  for (int k = 0; k < c->nclasses; k++) {
-    if (!is_descendant(c, k, cid)) continue;
-    if (c->classes[k].unreferenced || (k != cid && c->classes[k].no_instance) ||
-        comp_class_is_module(c, &c->classes[k]))
-      continue;
-    if (c->classes[k].is_singleton_of ||
-        !comp_class_is_plain_heap_obj(c, k) || class_is_builtin_reopen(c, k) ||
-        cplan_rt_family(c, k)) {
-      free(out->arms); out->arms = NULL; out->n = 0;
-      return 0;
-    }
-    MethodLookup ml = { .def_class = -1 };
-    int kmi = call_target(c, id, k, name, 0, &ml);
-    if (kmi < 0 || kmi >= c->nscopes || ml.unsure || ml.kind != ML_METHOD ||
-        ml.def_class < 0 || ml.def_class >= c->nclasses ||
-        c->scopes[kmi].class_id != ml.def_class) {
-      free(out->arms); out->arms = NULL; out->n = 0;
-      return 0;
-    }
-    if (!allow_private && cplan_guarded_call_visibility(c, id, k, name)) {
-      free(out->arms); out->arms = NULL; out->n = 0;
-      return 0;
-    }
+  out->assignment = call_is_setter_assign(c->nt, id);
+  char scratch[256];
+  char *base = out->assignment ? setter_base_of(name, scratch, sizeof scratch) : NULL;
+  int nd = 0;
+  const int *ds = comp_descendants(c, cid, &nd);
+  out->by_class = sp_xmalloc(sizeof(int) * (size_t)c->nclasses);
+  out->targets = sp_xcalloc((size_t)nd + 1, sizeof(*out->targets));
+  int *first = sp_xcalloc((size_t)c->nclasses, sizeof(int));
+  for (int k = 0; k < c->nclasses; k++) out->by_class[k] = -1;
+  for (int i = -1; i < nd; i++) {
+    int k = i < 0 ? cid : ds[i];
+    ClassInfo *ci = &c->classes[k];
+    if (k != cid && (ci->unreferenced || ci->no_instance || comp_class_is_module(c, ci))) continue;
+    if (ci->is_singleton_of || !comp_class_is_plain_heap_obj(c, k) ||
+        class_is_builtin_reopen(c, k) || cplan_rt_family(c, k) ||
+        (!allow_private && cplan_guarded_call_visibility(c, id, k, name))) goto decline;
     int vis = cplan_method_vis(c, id, k, name, 0, NULL);
-    if (vis != SP_VIS_PUBLIC && !(allow_private && vis == SP_VIS_PRIVATE)) {
-      free(out->arms); out->arms = NULL; out->n = 0;
-      return 0;
-    }
-    if (!comp_class_is_plain_heap_obj(c, ml.def_class) || class_is_builtin_reopen(c, ml.def_class) ||
-        c->scopes[kmi].entry != ENTRY_NONE ||
-        c->scopes[kmi].mixin_guarded || c->scopes[kmi].mixin_conditional ||
-        !scope_has_callable_symbol(c, kmi)) {
-      free(out->arms); out->arms = NULL; out->n = 0;
-      return 0;
-    }
-    if (kmi == cp.mi) continue; /* inherits base method -> default arm */
-    if (out->n >= cap) {
-      cap = cap ? cap * 2 : 8;
-      out->arms = sp_xrealloc(out->arms, sizeof(CplanInstSwitchArm) * (size_t)cap);
-    }
-    out->arms[out->n++] = (CplanInstSwitchArm){ .cls = k, .mi = kmi, .def_cls = ml.def_class };
-  }
-  out->default_mi = cp.mi;
-  out->default_def_cls = def_cls;
-  return 1;
-}
+    if (vis != SP_VIS_PUBLIC && !(allow_private && vis == SP_VIS_PRIVATE)) goto decline;
 
-int cplan_attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
-  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
-  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
-  *defc = awins ? wml.def_class : -1;
-  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
-    for (int k = arc; k >= 0; k = c->classes[k].parent) {
-      if (k == ml.def_class) { awins = 0; break; }
-      if (k == *defc) { awins = 1; break; }
+    MethodLookup ml = { .def_class = -1 };
+    int mi = call_target(c, id, k, base ? base : name, base ? CT_WRITER : 0, &ml);
+    int dc = ml.def_class;
+    if (ml.unsure || dc < 0 || dc >= c->nclasses ||
+        !comp_class_is_plain_heap_obj(c, dc) || class_is_builtin_reopen(c, dc)) goto decline;
+    CplanInstTarget *t = &out->targets[out->ntargets];
+    if (base && ml.kind == ML_ATTR) {
+      /* CT_WRITER picks the winner. CT_ATTR also checks its load point. */
+      if (mi >= 0 || cplan_undefined(c, k, 0, name) ||
+          !call_attr_target(c, id, k, base, CT_ATTR | CT_WRITER, NULL) ||
+          !cplan_writer_layout(c, k, dc, base, &t->field)) goto decline;
+      t->kind = CIT_STORE;
+      t->owner = k;
+    } else {
+      if (mi < 0 || mi >= c->nscopes || ml.kind != ML_METHOD ||
+          c->scopes[mi].class_id != dc || (k == cid && mi != cp.mi)) goto decline;
+      if (first[dc]) {
+        int u = first[dc] - 1;
+        if (out->targets[u].mi != mi) goto decline;
+        out->by_class[k] = u;
+        continue;
+      }
+      if (c->scopes[mi].entry != ENTRY_NONE || c->scopes[mi].mixin_guarded ||
+          c->scopes[mi].mixin_conditional || !scope_has_callable_symbol(c, mi)) goto decline;
+      t->kind = CIT_METHOD;
+      t->mi = mi;
+      t->owner = dc;
+      first[dc] = out->ntargets + 1;
     }
+    out->by_class[k] = out->ntargets++;
   }
-  return awins;
+  free(first);
+  if (base && base != scratch) free(base);
+  return 1;
+
+decline:
+  free(first);
+  if (base && base != scratch) free(base);
+  cplan_inst_switch_free(out);
+  return 0;
 }
 
 int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
@@ -30133,37 +30204,9 @@ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
         return 0;
       }
     }
-    HolderRef h;
-    int ok = holder_ivar_attr(c, owner, b, &h) && h.idx >= 0 && h.name && !h.cls_slot;
-    if (ok && owner != cid) {
-      HolderRef hc;
-      if (!holder_ivar_attr(c, cid, b, &hc) || hc.idx < 0 ||
-          hc.r.kind != h.r.kind || hc.r.as_ty != h.r.as_ty || hc.r.handle != h.r.handle)
-        ok = 0;
-    }
+    int ok = cplan_writer_layout(c, cid, owner, b, out);
     if (b != base_buf) free(b);
-    if (!ok) return 0;
-    if (class_ivar_pinned(&c->classes[owner], h.name) || class_ivar_pinned(ci, h.name))
-      return 0;
-    int nb = (h.r.kind == RK_OPT);
-    if (nb && owner != cid) return 0;
-    int sk = ivar_set_kind(c, owner, h.name);
-    if (sk == 3 && ivar_order(c, owner) == IVAR_ORD_RANKS) return 0;
-    int fz = ci->freeze_observed ? 1 : 0;
-    for (int j = 0; !fz && j < c->nclasses; j++)
-      if (j != cid && is_descendant(c, j, cid) && c->classes[j].freeze_observed) fz = 1;
-    out->recv_cid = cid;
-    out->owner_cid = owner;
-    out->ivar_idx = h.idx;
-    out->ivar_name = h.name;
-    out->slot_ty = h.r.as_ty;
-    out->slot_handle = h.r.handle;
-    out->is_write = 1;
-    out->has_nilbit = (unsigned char)nb;
-    out->check_frozen = (unsigned char)fz;
-    out->needs_set_mark = (unsigned char)(sk == 3);
-    out->has_dyn_cls = (unsigned char)(repr_dyn_cls(c, ty_object(cid)) ? 1 : 0);
-    return 1;
+    return ok;
   }
 
   /* Read path: plain attr_reader / Struct / Data member. */
@@ -30209,10 +30252,8 @@ int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
   out->owner_cid = owner;
   out->ivar_idx = h.idx;
   out->ivar_name = h.name;
-  out->slot_ty = h.r.as_ty;
-  out->slot_handle = h.r.handle;
+  out->slot = h.r;
   out->is_write = 0;
-  out->has_nilbit = (unsigned char)nb;
   return 1;
 }
 

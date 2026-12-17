@@ -1648,8 +1648,6 @@ int boxed_writer_attr_wins(Compiler *c, int k, const char *base);
    boxed_writer_attr_wins. ret is the call's result type, val_ty the
    value's: the result is the value, boxed or of the value's scalar kind. */
 TyKind poly_arg_temp_ty(Compiler *c, const char *name, int pos_argc, int v);
-int poly_writer_attr_arms(Compiler *c, int id, const char *name, int argc, int pos_argc, int kwh,
-                          int splat_a, TyKind ret, TyKind val_ty, int is_setter_val, char *wbase, size_t cap);
 /* empty_lit >= 0 names an empty `[]` / `{}` or bare Array.new / Hash.new
    (an_bare_empty_container): each attr arm whose field is a typed container
    builds it at the field's kind, stores it, and sets _t<src_tv> to it. */

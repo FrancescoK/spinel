@@ -12201,9 +12201,9 @@ int emit_poly_method_dispatch(Compiler *c, int id, Buf *b) {
          the builtin default's own dispatch answered into a value dropped */
       int wr_empty = is_setter_val && pos_argc == 1 && splat_a < 0 && atmp_ty[0] == TY_POLY &&
                      an_bare_empty_container(c, argv[0]);
-      int attr_wr = poly_writer_attr_arms(c, id, name, argc, pos_argc, kwh, splat_a, ret,
+      int attr_wr = cplan_poly_writer_arms(c, id, name, argc, pos_argc, kwh, splat_a, ret,
                                           pos_argc == 1 ? poly_arg_temp_ty(c, name, pos_argc, argv[0]) : TY_POLY,
-                                          is_setter_val && !wr_empty, wbase, sizeof wbase);
+                                          wbase, sizeof wbase);
       int wr_src = attr_wr ? (wr_kw ? ++g_tmp : atmp[0]) : -1;
       TyKind wr_ty = wr_kw ? TY_POLY : attr_wr ? atmp_ty[0] : TY_UNKNOWN;
       int wr_h = !wr_kw && attr_wr && atmp_h[0];

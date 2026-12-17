@@ -14238,23 +14238,56 @@ static const char *arm_default_self_deref(Compiler *c, int cid, const Scope *pm)
    *at: the classes the plan lets in on pass 0, the rest on pass 1, every
    class below cid with all; each calls its class's method on selfptr with
    the argument temps and answers _t<rtmp>. */
-static void disp_uniform_arms(Compiler *c, int cid, const char *name, const unsigned char *held, int pass, int all,
+static void disp_uniform_arms(Compiler *c, int cid, const char *name, const CplanInstSwitch *plan,
+                              const unsigned char *held, int pass, int all,
                               const char *selfptr, int rtmp, int np, const int *atmp, const TyKind *atmp_ty,
                               const char *atmp_h, const char *atmp_o, Repr slot,
                               ArmText **at, int *nat, int *cat) {
   for (int k = 0; k < c->nclasses; k++) {
-    if (!is_descendant(c, k, cid) || disp_no_self(c, k) || (held && !all && (pass ? held[k] : !held[k]))) continue;
-    MethodLookup ml = { .def_class = -1 };
-    int kmi = call_target(c, g_nd_call_id, k, name, 0, &ml);
-    if (kmi < 0) continue;
-    /* A `case` arm calling an override with no standalone definition (DCE-pruned
-       or yield-inlined) would reference an absent symbol and dangle at link; the
-       class can't be the receiver here anyway. Same guard as the poly-dispatch
-       loops in codegen_call.c (issue #1583). */
-    if (!scope_has_callable_symbol(c, kmi)) continue;
-    nd_callee(c, g_nd_call_id, kmi, ml.def_class, 1);
+    if (disp_no_self(c, k) || (held && !all && (pass ? held[k] : !held[k]))) continue;
+    int kmi, owner;
+    if (plan) {
+      int index = plan->by_class[k];
+      if (index < 0) continue;
+      const CplanInstTarget *t = &plan->targets[index];
+      if (t->kind == CIT_STORE) {
+        const CplanAttrAccess *f = &t->field;
+        *at = arm_text_next(*at, nat, cat, k);
+        Buf *ab = &(*at)[*nat - 1].t;
+        buf_printf(ab, " case %d: { sp_%s *_dst = (sp_%s *)%s; ", k, c->classes[k].c_name,
+                   c->classes[k].c_name, selfptr);
+        if (f->check_frozen) emit_frozen_obj_guard(c, k, "_dst", ab);
+        const char *iv = iv_c(f->ivar_name + 1);
+        if (f->slot.kind == RK_OPT) {
+          char value[64];
+          if (atmp_o[0]) snprintf(value, sizeof value, "_t%d", atmp[0]);
+          else snprintf(value, sizeof value, "%s(_t%d)", oint_of(f->slot.as_ty), atmp[0]);
+          buf_printf(ab, "_dst->iv_%s = ", iv);
+          emit_ivar_text_nilbit(c, f->owner_cid, f->ivar_idx, "_dst->", value, ab);
+          buf_puts(ab, "; ");
+        } else {
+          buf_printf(ab, "_dst->iv_%s = _t%d; ", iv, atmp[0]);
+        }
+        char mk[300];
+        const char *mark = ivar_set_mark(c, f->owner_cid, f->ivar_name, "_dst", "->", mk, sizeof mk);
+        if (mark) buf_printf(ab, "%s ", mark);
+        /* The caller holds the assignment result separately, before adaptation. */
+        buf_printf(ab, "_t%d = %s; break; }", rtmp,
+                   slot.kind == RK_OPT ? oint_nil(slot.as_ty) : default_value_from_compiler(c, slot.as_ty));
+        continue;
+      }
+      kmi = t->mi;
+      owner = t->owner;
+    } else {
+      if (!is_descendant(c, k, cid)) continue;
+      MethodLookup ml = { .def_class = -1 };
+      kmi = call_target(c, g_nd_call_id, k, name, 0, &ml);
+      if (kmi < 0 || !scope_has_callable_symbol(c, kmi)) continue;
+      owner = ml.def_class;
+    }
+    nd_callee(c, g_nd_call_id, kmi, owner, 1);
     Buf _ac; memset(&_ac, 0, sizeof _ac);
-    buf_printf(&_ac, "%s((sp_%s *)%s", mc_method(c, &c->scopes[kmi]), c->classes[ml.def_class].c_name, selfptr);
+    buf_printf(&_ac, "%s((sp_%s *)%s", mc_method(c, &c->scopes[kmi]), c->classes[owner].c_name, selfptr);
     for (int a = 0; a < np; a++) emit_arm_arg(c, &c->scopes[kmi], a, atmp[a], atmp_ty[a], atmp_h[a], atmp_o[a], &_ac);
     buf_puts(&_ac, ")");
     *at = arm_text_next(*at, nat, cat, k);
@@ -14934,6 +14967,23 @@ else {
     return;
   }
 
+  /* Use the same class-to-target mapping on both hot and cold paths.
+     Stores here require a lossless, already evaluated argument temp. */
+  CplanInstSwitch sw = {0};
+  const CplanInstSwitch *plan = NULL;
+  int recv = miss_id >= 0 ? nt_ref(nt, miss_id, "receiver") : -1;
+  int allow_private = recv < 0 || nt_kind(nt, recv) == NK_SelfNode;
+  if (miss_id >= 0 && blk_node < 0 && cplan_inst_switch(c, miss_id, cid, name, allow_private, &sw)) {
+    plan = &sw;
+    for (int u = 0; u < sw.ntargets; u++) {
+      const CplanInstTarget *t = &sw.targets[u];
+      if (t->kind != CIT_STORE) continue;
+      Repr r = t->field.slot;
+      if (np != 1 || r.big || (atmp_o[0] && r.kind != RK_OPT) ||
+          r.as_ty != atmp_ty[0] || (r.as_ty == TY_STRING && r.handle != atmp_h[0])) plan = NULL;
+    }
+  }
+
   /* runtime dispatch on cls_id (GCC statement-expression) */
   int rtmp = ++g_tmp;
   Buf rct; memset(&rct, 0, sizeof rct);
@@ -14948,7 +14998,7 @@ else {
   for (int pass = 0; pass < (held ? 2 : 1); pass++) {
     ArmText *at = NULL;
     int nat = 0, cat = 0;
-    disp_uniform_arms(c, cid, name, held, pass, 0, selfptr, rtmp, np, atmp, atmp_ty, atmp_h, atmp_o,
+    disp_uniform_arms(c, cid, name, plan, held, pass, 0, selfptr, rtmp, np, atmp, atmp_ty, atmp_h, atmp_o,
                       slot, &at, &nat, &cat);
     /* The cold switch lists every class below cid the plan leaves out, and
        every site of the method wrote it again: a program with many classes
@@ -14971,7 +15021,7 @@ else {
       buf_puts(&rb, ") {");
       ArmText *all = NULL;
       int nall = 0, call = 0;
-      disp_uniform_arms(c, cid, name, held, pass, 1, sname, ctmp, np, atmp, atmp_ty, atmp_h, atmp_o,
+      disp_uniform_arms(c, cid, name, plan, held, pass, 1, sname, ctmp, np, atmp, atmp_ty, atmp_h, atmp_o,
                         slot, &all, &nall, &call);
       arm_texts_flush(all, nall, &rb);
       free(all);
@@ -15014,6 +15064,7 @@ else {
   }
   if (cold != 2) disp_uniform_default(c, cid, miss_id, name, m, defcls, selfptr, rtmp, np, atmp, slot, b);
   if (cold == 1) buf_puts(b, " }");
+  cplan_inst_switch_free(&sw);
   free(held); free(rct.p);
   buf_printf(b, " } _t%d; })", rtmp);
   free(atmp); free(atmp_ty); free(atmp_h); free(atmp_o); arg_layout_free(&L);

@@ -3630,6 +3630,11 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
             nt_ref(nt, id, "block") < 0 && !g_setter_value_inner &&
             call_is_setter_assign(nt, id) &&   /* not a send's plain call (#4921) */
             (name[0] == '_' || (name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z'))) {   /* a setter, not ==, <=, [] = */
+          /* A typed instance switch already holds the RHS in setter_value_open.
+             Binding it here as well can run it before the receiver. */
+          CallPlan cp = cplan_user(c, id);
+          if (cp.via == UC_INST && cp.chain && cp.owner_ci == _arc &&
+              (cp.dispatch == CP_SWITCH || cp.dispatch == CP_PER_ARM)) return 0;
           if (emit_setter_assign_value(c, id, argv, b)) return 1;
         }
       }

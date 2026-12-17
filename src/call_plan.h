@@ -21,6 +21,7 @@
 
 #include "compiler.h"
 #include "sp_strlist.h"
+#include "repr.h"
 
 typedef enum {
   CP_NONE,      /* no user method */
@@ -3666,26 +3667,6 @@ typedef struct {
 
 int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);
 
-/* Layer 1 instance class-tag switch plan for plain heap object hierarchies
-   (CP_SWITCH / CP_PER_ARM with UC_INST): enumerates reachable concrete
-   descendants whose implementation differs from the base default_mi.
-   The caller frees out->arms. */
-typedef struct {
-  int cls;
-  int mi;
-  int def_cls;
-} CplanInstSwitchArm;
-
-typedef struct {
-  int default_mi;
-  int default_def_cls;
-  int n;
-  CplanInstSwitchArm *arms;
-} CplanInstSwitch;
-
-int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
-                      int allow_private, CplanInstSwitch *out);
-
 /* Layer 1 plain attribute reader/writer field access plan (attr_reader,
    attr_writer, attr_accessor, Struct/Data members) on a typed user object
    with no overriding `def` in the class or any reachable descendant. */
@@ -3694,14 +3675,38 @@ typedef struct {
   int owner_cid;
   int ivar_idx;
   const char *ivar_name;       /* "@foo" */
-  TyKind slot_ty;
-  unsigned char slot_handle;
+  Repr slot;
   unsigned char is_write;
-  unsigned char has_nilbit;
   unsigned char check_frozen;
   unsigned char needs_set_mark;
   unsigned char has_dyn_cls;
 } CplanAttrAccess;
+
+/* A closed set of ordinary instance targets. The base is target 0.
+   by_class[k] indexes targets, or is -1 for a class outside this plan.
+   Each distinct implementation is bound once, including inherited methods. */
+typedef enum { CIT_METHOD, CIT_STORE } CplanInstKind;
+typedef struct {
+  CplanInstKind kind;
+  int owner;
+  union { int mi; CplanAttrAccess field; };
+} CplanInstTarget;
+
+typedef struct {
+  CplanInstTarget *targets;
+  int ntargets;
+  int *by_class;
+  int assignment;
+} CplanInstSwitch;
+
+int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
+                      int allow_private, CplanInstSwitch *out);
+void cplan_inst_switch_free(CplanInstSwitch *sw);
+
+/* Include generated writers in boxed dispatch. Assignments already have
+   a held RHS, independent of the explicit methods' result representations. */
+int cplan_poly_writer_arms(Compiler *c, int id, const char *name, int argc, int pos_argc, int kwh,
+                          int splat_a, TyKind ret, TyKind val_ty, char *wbase, size_t cap);
 
 /* For one receiver class, does the generated writer win over an explicit
    setter? On success *defc is its owner, or -1 for the receiver class. */

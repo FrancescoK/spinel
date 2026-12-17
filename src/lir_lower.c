@@ -616,7 +616,12 @@ static int lir_snapshot_ctor(LirBuild *b, int cid, int initm) {
   return id;
 }
 
-static int lir_snapshot_field(LirBuild *b, const CplanAttrAccess *aa, Repr field_r) {
+static int lir_snapshot_field(LirBuild *b, const CplanAttrAccess *aa) {
+  if (aa->slot.as_ty == TY_STRING && !aa->slot.handle) return lir_fail(b, "attr-str-bytes");
+  Repr field_r = lir_val_repr(aa->slot);
+  if (!lir_supported_repr(b->c, field_r)) return lir_fail(b, "attr-repr");
+  if (field_r.kind == RK_PTR || field_r.as_ty == TY_SYMBOL) field_r.may_nil = 1;
+  int opt = field_r.kind == RK_OPT;
   char fbuf[LIR_MAX_C_NAME_LEN + 8], mbuf[LIR_MAX_C_NAME_LEN + 16];
   const char *ivn = iv_c(aa->ivar_name + 1);
   if (strlen(ivn) >= LIR_MAX_C_NAME_LEN) return -1;
@@ -628,9 +633,9 @@ static int lir_snapshot_field(LirBuild *b, const CplanAttrAccess *aa, Repr field
   desc.ivar_idx = aa->ivar_idx;
   desc.obj_ty = ty_object(aa->recv_cid);
   desc.repr = field_r;
-  desc.ivar_nilbit_idx = aa->has_nilbit ? ivar_nilbit_index(b->c, aa->owner_cid, aa->ivar_idx) : -1;
-  if (aa->has_nilbit && desc.ivar_nilbit_idx < 0) return -1;
-  desc.is_opt = aa->has_nilbit;
+  desc.ivar_nilbit_idx = opt ? ivar_nilbit_index(b->c, aa->owner_cid, aa->ivar_idx) : -1;
+  if (opt && desc.ivar_nilbit_idx < 0) return -1;
+  desc.is_opt = opt;
   desc.check_frozen = aa->check_frozen;
   desc.has_dyn_cls = aa->has_dyn_cls;
   desc.c_field = fbuf;
@@ -638,6 +643,17 @@ static int lir_snapshot_field(LirBuild *b, const CplanAttrAccess *aa, Repr field
   desc.ruby_cls_name = class_ruby_name(b->c, aa->recv_cid) ? class_ruby_name(b->c, aa->recv_cid)
                                                            : b->c->classes[aa->recv_cid].name;
   return lir_add_field(b->fn, &desc);
+}
+
+/* A store converts to the slot representation but the assignment returns its input. */
+static void lower_field_store(LirBuild *b, int id, int rv, int fid, int rhs, int node, const char *name) {
+  int stored = lower_coerce(b, rhs, b->fn->fields[fid].repr, node);
+  if (b->failed) return;
+  LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_SET, -1, id);
+  in->a = rv;
+  in->b = stored;
+  in->u.field.field_id = fid;
+  in->u.field.nil_msg = name;
 }
 
 static int lower_slot_read(LirBuild *b, int id) {
@@ -1824,6 +1840,31 @@ static int lower_obj_cast(LirBuild *b, int rv, int target_cid, int node) {
   return d;
 }
 
+/* Keep descriptor indices, since evaluating an argument can grow the tables. */
+typedef struct { int desc, bb; } LirBoundArm;
+
+static Repr arm_param(const LirFunc *fn, const CplanInstTarget *t, int desc, int k) {
+  return t->kind == CIT_STORE ? fn->fields[desc].repr : fn->callees[desc].param_reprs[k];
+}
+
+static int bind_arm(LirBuild *b, const CplanInstTarget *t, int ac) {
+  if (t->kind == CIT_STORE) {
+    if (ac != 1) return lir_fail(b, "switch-store-arity");
+    int fid = lir_snapshot_field(b, &t->field);
+    return fid < 0 ? lir_fail(b, "attr-field") : fid;
+  }
+  if (!lir_scope_callable_plain(b->c, t->mi, 0, 0)) return lir_fail(b, "switch-callee-abi");
+  int id = lir_snapshot_callee(b, t->mi, -1);
+  const LirCalleeDesc *d = &b->fn->callees[id];
+  if (!d->abi.takes_self || d->abi.self_kind != SA_SELF_PTR || d->nparams != ac)
+    return lir_fail(b, "switch-callee-abi");
+  if (!d->abi.ret_void && !lir_supported_repr(b->c, lir_val_repr(d->abi.ret)))
+    return lir_fail(b, "switch-callee-ret");
+  for (int k = 0; k < ac; k++)
+    if (!lir_supported_repr(b->c, d->param_reprs[k])) return lir_fail(b, "switch-param-repr");
+  return id;
+}
+
 static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *written_nm,
                                   const char *nm, const int *av, int ac,
                                   int want_val, int recv_non_nil) {
@@ -1844,155 +1885,100 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
   CplanInstSwitch sw;
   if (!cplan_inst_switch(b->c, id, cid, call_nm, allow_private, &sw))
     return lir_fail(b, "user-dispatch");
+  int result = -1;
+  LirBoundArm *arms = sp_xcalloc((size_t)sw.ntargets, sizeof(*arms));
+  int *raw = ac ? sp_xmalloc((size_t)ac * sizeof(int)) : NULL;
+  int *args = ac ? sp_xmalloc((size_t)ac * sizeof(int)) : NULL;
   int rvis = SP_VIS_PUBLIC;
   if (cplan_root_closed(b->c, id, &rvis) >= 0) {
-    free(sw.arms);
-    return lir_fail(b, "root-closed");
+    lir_fail(b, "root-closed");
+    goto done;
+  }
+  for (int u = 0; u < sw.ntargets; u++) {
+    arms[u].desc = bind_arm(b, &sw.targets[u], ac);
+    if (arms[u].desc < 0) goto done;
   }
 
-  /* Verify every target scope (default + all descendant arms) has a plain positional ABI
-     matching ac and a supported return Repr before emitting any IR. */
-  int n_all = sw.n + 1;
-  for (int i = 0; i < n_all; i++) {
-    int mi = (i == 0) ? sw.default_mi : sw.arms[i - 1].mi;
-    Scope *cal = &b->c->scopes[mi];
-    ScopeAbi cabi = repr_scope_abi(b->c, mi);
-    if (!cabi.takes_self || cabi.self_kind != SA_SELF_PTR ||
-        !lir_scope_callable_plain(b->c, mi, 0, 0) || cal->nparams != ac) {
-      free(sw.arms);
-      return lir_fail(b, "switch-callee-abi");
-    }
-    if (!cabi.ret_void && !lir_supported_repr(b->c, lir_val_repr(cabi.ret))) {
-      free(sw.arms);
-      return lir_fail(b, "switch-callee-ret");
-    }
-    for (int k = 0; k < ac; k++) {
-      LocalVar *plv = cal->pnames[k] ? scope_local(cal, cal->pnames[k]) : NULL;
-      if (!plv || !lir_supported_repr(b->c, lir_val_repr(repr_of_slot(b->c, plv)))) {
-        free(sw.arms);
-        return lir_fail(b, "switch-param-repr");
-      }
-    }
-  }
-
-  /* If rv may be nil and NilClass answers or catches this selector, let the nil guard
-     split nil vs non-nil before the class-tag switch. */
   if (lir_val_may_be_nil(b->fn, rv, recv_non_nil)) {
-    int nil_handled = 0;
-    int nil_res = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, 0, &nil_handled);
-    if (b->failed || nil_handled) { free(sw.arms); return nil_res; }
+    int handled = 0;
+    int v = lower_nil_dispatch_guard(b, id, rv, written_nm, av, ac, want_val, recv_non_nil, 0, &handled);
+    if (b->failed || handled) { result = v; goto done; }
   }
 
-  /* Evaluate arguments ONCE in source order before switching (exact Ruby 4.0.10 order,
-     including before sp_nil_recv when rv == NULL). Pass param Repr hint when all arms agree. */
-  int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
-  int *raw_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+  /* Preserve the original receiver and arguments until the selected arm converts them. */
   for (int k = 0; k < ac; k++) {
-    Scope *dcal = &b->c->scopes[sw.default_mi];
-    LocalVar *dplv = dcal->pnames[k] ? scope_local(dcal, dcal->pnames[k]) : NULL;
-    Repr hint_r = dplv ? lir_val_repr(repr_of_slot(b->c, dplv)) : repr_storage(b->c, TY_POLY);
-    int all_same = (dplv != NULL);
-    for (int i = 0; all_same && i < sw.n; i++) {
-      Scope *acal = &b->c->scopes[sw.arms[i].mi];
-      LocalVar *aplv = acal->pnames[k] ? scope_local(acal, acal->pnames[k]) : NULL;
-      if (!aplv) { all_same = 0; break; }
-      Repr ar = lir_val_repr(repr_of_slot(b->c, aplv));
-      if (ar.kind != hint_r.kind || ar.as_ty != hint_r.as_ty) all_same = 0;
+    Repr hint = arm_param(b->fn, sw.targets, arms[0].desc, k);
+    int same = 1;
+    for (int u = 1; u < sw.ntargets; u++) {
+      Repr r = arm_param(b->fn, &sw.targets[u], arms[u].desc, k);
+      if (r.kind != hint.kind || r.as_ty != hint.as_ty) { same = 0; break; }
     }
-    int v = all_same ? lower_val_hint(b, av[k], hint_r) : lower_val(b, av[k]);
-    if (b->failed || lir_terminated(b)) { free(raw_args); free(sw.arms); return -1; }
-    raw_args[k] = v;
+    raw[k] = same ? lower_val_hint(b, av[k], hint) : lower_val(b, av[k]);
+    if (b->failed || lir_terminated(b)) goto done;
   }
 
-  /* Read runtime class tag (raises sp_nil_recv(written_nm) if rv == NULL). */
-  int cid_v = lir_new_val_ty(b, TY_INT);
-  LirInst *ci = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CLS_ID, cid_v, id);
+  int tag = lir_new_val_ty(b, TY_INT);
+  LirInst *ci = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CLS_ID, tag, id);
   ci->a = rv;
   ci->u.nil_msg = written_nm;
-
-  /* Deduplicate distinct target methods so sibling subclasses sharing an override share one arm block. */
-  int *uniq_mi = sp_xmalloc(sizeof(int) * (size_t)(sw.n + 1));
-  int *uniq_bb = sp_xmalloc(sizeof(int) * (size_t)(sw.n + 1));
-  int n_uniq = 0;
-  int def_bb = lir_add_block(b);
-  uniq_mi[n_uniq] = sw.default_mi;
-  uniq_bb[n_uniq++] = def_bb;
-
-  LirSwitchCase *cases = sw.n > 0 ? sp_xcalloc((size_t)sw.n, sizeof(LirSwitchCase)) : NULL;
-  for (int i = 0; i < sw.n; i++) {
-    int target_bb = -1;
-    for (int u = 0; u < n_uniq; u++) {
-      if (uniq_mi[u] == sw.arms[i].mi) { target_bb = uniq_bb[u]; break; }
-    }
-    if (target_bb < 0) {
-      target_bb = lir_add_block(b);
-      uniq_mi[n_uniq] = sw.arms[i].mi;
-      uniq_bb[n_uniq++] = target_bb;
-    }
-    cases[i].key = sw.arms[i].cls;
-    lir_edge_set(&cases[i].edge, target_bb, NULL, 0);
-  }
-
-  int merge_bb = lir_add_block(b);
-  int merge_want = (!is_setter && want_val);
-  Repr res_r;
-  int merge_v = lir_merge_param(b, id, merge_want, merge_bb, &res_r);
-  if (b->failed) {
-    for (int i = 0; i < sw.n; i++) free(cases[i].edge.args);
-    free(cases); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
-    return -1;
-  }
-
-  /* Emit LIR_TERM_SWITCH terminator on current block (or plain JMP when all descendants inherit). */
-  if (sw.n == 0) {
-    free(cases);
-    lir_set_jmp(b, def_bb, NULL, 0, id);
-  }
+  for (int u = 0; u < sw.ntargets; u++) arms[u].bb = lir_add_block(b);
+  int join = lir_add_block(b);
+  int merge = !sw.assignment && want_val;
+  Repr res;
+  int joined = lir_merge_param(b, id, merge, join, &res);
+  if (b->failed) goto done;
+  if (sw.ntargets == 1) lir_set_jmp(b, arms[0].bb, NULL, 0, id);
   else {
     LirTerm *st = &b->fn->blocks[b->cur_bb].term;
     st->kind = LIR_TERM_SWITCH;
-    st->cond = cid_v;
+    st->cond = tag;
     st->node = id;
-    lir_edge_set(&st->edge, def_bb, NULL, 0);
-    st->cases = cases;
-    st->ncases = sw.n;
+    lir_edge_set(&st->edge, arms[0].bb, NULL, 0);
+    int count = 0;
+    for (int k = 0; k < b->c->nclasses; k++) count += sw.by_class[k] > 0;
+    st->cases = sp_xcalloc((size_t)count, sizeof(*st->cases));
+    for (int k = 0; k < b->c->nclasses; k++) {
+      int u = sw.by_class[k];
+      if (u <= 0) continue;
+      LirSwitchCase *cs = &st->cases[st->ncases++];
+      cs->key = k;
+      lir_edge_set(&cs->edge, arms[u].bb, NULL, 0);
+    }
   }
 
-  /* Emit each unique arm block: cast self, coerce evaluated args, CALL_DIRECT, jump merge_bb. */
-  int *arm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
-  for (int u = 0; u < n_uniq; u++) {
-    int mi = uniq_mi[u];
-    Scope *cal = &b->c->scopes[mi];
-    ScopeAbi cabi = repr_scope_abi(b->c, mi);
-    b->cur_bb = uniq_bb[u];
-    int arm_rv = lower_obj_cast(b, rv, cal->class_id, id);
-    for (int k = 0; k < ac; k++) {
-      LocalVar *plv = scope_local(cal, cal->pnames[k]);
-      Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
-      arm_args[k] = lower_coerce(b, raw_args[k], pr, id);
-      if (b->failed) {
-        free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
-        return -1;
+  for (int u = 0; u < sw.ntargets; u++) {
+    const CplanInstTarget *t = &sw.targets[u];
+    b->cur_bb = arms[u].bb;
+    int self = lower_obj_cast(b, rv, t->owner, id);
+    int desc = arms[u].desc, d = -1;
+    if (t->kind == CIT_STORE) {
+      lower_field_store(b, id, self, desc, raw[0], av[0], written_nm);
+    } else {
+      const LirCalleeDesc *cal = &b->fn->callees[desc];
+      for (int k = 0; k < ac; k++) {
+        args[k] = lower_coerce(b, raw[k], cal->param_reprs[k], id);
+        if (b->failed) goto done;
       }
+      Repr ret = cal->abi.ret_void ? repr_storage(b->c, TY_POLY) : lir_val_repr(cal->abi.ret);
+      if (merge) d = lir_new_val(b->fn, ret);
+      LirInst *call = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
+      call->u.call.callee_id = desc;
+      call->u.call.name = written_nm;
+      call->a = self;
+      if (ac > 0) lir_inst_set_args(call, args, ac);
     }
-    Repr cret = cabi.ret_void ? repr_storage(b->c, TY_POLY) : lir_val_repr(cabi.ret);
-    int d = merge_want ? lir_new_val(b->fn, cret) : -1;
-    LirInst *call_in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
-    call_in->u.call.callee_id = lir_snapshot_callee(b, mi, -1);
-    call_in->u.call.name = written_nm;
-    call_in->a = arm_rv;
-    if (ac > 0) lir_inst_set_args(call_in, arm_args, ac);
-    lir_jmp_merge(b, merge_bb, d, merge_want, res_r, id);
-    if (b->failed) {
-      free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
-      return -1;
-    }
+    if (b->failed) goto done;
+    lir_jmp_merge(b, join, d, merge, res, id);
+    if (b->failed) goto done;
   }
-
-  int setter_ret = (is_setter && want_val) ? raw_args[0] : -1;
-  free(arm_args); free(uniq_mi); free(uniq_bb); free(raw_args); free(sw.arms);
-  b->cur_bb = merge_bb;
-  return is_setter ? setter_ret : merge_v;
+  b->cur_bb = join;
+  result = sw.assignment ? (want_val ? raw[0] : -1) : joined;
+done:
+  free(args);
+  free(raw);
+  free(arms);
+  cplan_inst_switch_free(&sw);
+  return result;
 }
 
 static int lower_super(LirBuild *b, int id, int want_val) {
@@ -2402,14 +2388,9 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     if (ac == 0 || ac == 1) {
       CplanAttrAccess aa;
       if (cplan_attr_access(b->c, id, cid, call_nm, ac == 1, allow_private, &aa)) {
-        if (aa.slot_ty == TY_STRING && !aa.slot_handle)
-          return lir_fail(b, "attr-str-bytes");
-        Repr fr = aa.has_nilbit ? lir_opt_repr(b->c, aa.slot_ty)
-                                : lir_val_repr(repr_storage(b->c, aa.slot_ty));
-        if (!lir_supported_repr(b->c, fr)) return lir_fail(b, "attr-repr");
-        if (!aa.has_nilbit && (fr.kind == RK_PTR || fr.as_ty == TY_SYMBOL)) fr.may_nil = 1;
-        int fid = lir_snapshot_field(b, &aa, fr);
+        int fid = lir_snapshot_field(b, &aa);
         if (fid < 0) return lir_fail(b, "attr-field");
+        Repr fr = b->fn->fields[fid].repr;
         if (ac == 0) {
           int d = lir_new_val(b->fn, fr);
           LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_GET, d, id);
@@ -2420,13 +2401,8 @@ static int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         }
         int rhs = lower_val_hint(b, av[0], fr);
         if (b->failed || lir_terminated(b)) return -1;
-        int store_v = lower_coerce(b, rhs, fr, av[0]);
+        lower_field_store(b, id, rv, fid, rhs, av[0], written_nm);
         if (b->failed) return -1;
-        LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_SET, -1, id);
-        in->a = rv;
-        in->b = store_v;
-        in->u.field.field_id = fid;
-        in->u.field.nil_msg = written_nm;
         return want_val ? rhs : -1;
       }
     }
