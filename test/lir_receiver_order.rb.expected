@@ -1,0 +1,11 @@
+["docgo", "name"]
+["namego!?", "doc"]
+["copygo!?", "name"]
+["start", "arg", "arg", "arg"]
+"x"
+"xS"
+["start", "arg", "arg", "arg", "write"]
+"docgo"
+"copygo!?"
+:value
+["start", "arg", "arg", "arg", "write", "used", "used", "used"]
