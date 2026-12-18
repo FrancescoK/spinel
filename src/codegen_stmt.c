@@ -10346,7 +10346,7 @@ static int hc_builtin_call_ok(Compiler *c, int id, int stmt, HcRegion *r) {
      hc_push_own_stmt, not part of an expression such as `c && (a << i)`):
      like a store past the length, it grows (and so may move) its array, and
      the statement reads the headers again after it (hc_after_stmt). */
-  if (stmt && ty_is_num_array(rt) && cplan_array_push(c, id, rt) == CP_PUSH_ONE &&
+  if (stmt && ty_is_num_array(rt) && cplan_array_push(c, id, rt, NULL) == CP_PUSH_ONE &&
       (repr_of(c, av[0]).as_ty == ty_array_elem(rt) || (rt == TY_INT_ARRAY && hc_promoted_int(c, av[0]))) &&
       an_node_dropped(c, id) && hc_push_own_stmt(c, id)) {
     hc_note_grow(r, id, rt == TY_FLOAT_ARRAY ? HCG_PUSH_FLOAT : HCG_PUSH_INT);
@@ -25861,7 +25861,7 @@ static int emit_array_mutate_stmt_body(Compiler *c, int id, Buf *b, int indent) 
     return 0;
   }
 
-  ArrayPushKind pushing = cplan_array_push(c, id, rt);
+  ArrayPushKind pushing = cplan_array_push(c, id, rt, NULL);
   if (rt == TY_POLY_ARRAY && !pushing) {
     if (sp_streq(name, "[]=") && argc == 2) {
       /* a splatted index (`recv[*args] = v`) has runtime arity -- it selects

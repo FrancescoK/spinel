@@ -775,6 +775,46 @@ const double *sp_FloatArray_ffi_data(sp_FloatArray *a);
 sp_IntArray *sp_IntArray_concat(sp_IntArray *a, sp_IntArray *b);
 sp_StrArray *sp_StrArray_concat(sp_StrArray *a, sp_StrArray *b);
 sp_FloatArray *sp_FloatArray_concat(sp_FloatArray *a, sp_FloatArray *b);
+static inline sp_IntArray *sp_IntArray_repeat(sp_IntArray *a, sp_int n) {
+  SP_GC_SAVE(); SP_GC_ROOT(a);
+  if (SP_UNLIKELY(!a)) sp_nil_recv("*");
+  n = sp_ary_times_chk(n, a->len);
+  sp_IntArray *r = sp_IntArray_new_cap(n * a->len);
+  SP_GC_ROOT(r);
+  if (SP_UNLIKELY(a->nilbits != NULL)) {
+    for (sp_int k = 0; k < n; k++)
+      for (sp_int i = 0; i < a->len; i++) sp_IntArray_push_o(r, sp_IntArray_oget(a, i));
+  } else {
+    for (sp_int k = 0; k < n; k++)
+      for (sp_int i = 0; i < a->len; i++) sp_IntArray_push(r, a->data[a->start + i]);
+  }
+  return r;
+}
+static inline sp_FloatArray *sp_FloatArray_repeat(sp_FloatArray *a, sp_int n) {
+  SP_GC_SAVE(); SP_GC_ROOT(a);
+  if (SP_UNLIKELY(!a)) sp_nil_recv("*");
+  n = sp_ary_times_chk(n, a->len);
+  sp_FloatArray *r = sp_FloatArray_new_cap(n * a->len);
+  SP_GC_ROOT(r);
+  if (SP_UNLIKELY(a->nilbits != NULL)) {
+    for (sp_int k = 0; k < n; k++)
+      for (sp_int i = 0; i < a->len; i++) sp_FloatArray_push_o(r, sp_FloatArray_oget(a, i));
+  } else {
+    for (sp_int k = 0; k < n; k++)
+      for (sp_int i = 0; i < a->len; i++) sp_FloatArray_push(r, a->data[i]);
+  }
+  return r;
+}
+static inline sp_StrArray *sp_StrArray_repeat(sp_StrArray *a, sp_int n) {
+  SP_GC_SAVE(); SP_GC_ROOT(a);
+  if (SP_UNLIKELY(!a)) sp_nil_recv("*");
+  n = sp_ary_times_chk(n, a->len);
+  sp_StrArray *r = sp_StrArray_new();
+  SP_GC_ROOT(r);
+  for (sp_int k = 0; k < n; k++)
+    for (sp_int i = 0; i < a->len; i++) sp_StrArray_push_e(r, sp_StrArray_get_e(a, i));
+  return r;
+}
 sp_PolyArray *sp_IntArray_to_poly(sp_IntArray *a);
 sp_PolyArray *sp_StrArray_to_poly_fmt(sp_StrArray *a);
 sp_PolyArray *sp_FloatArray_to_poly(sp_FloatArray *a);

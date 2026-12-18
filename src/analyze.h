@@ -193,6 +193,7 @@ int an_const_path_keys(Compiler *c, int v, const char **early, int cap, int *rea
    facts, the defined? fold and the desugars before inference, which read
    the same facts less the inferred one. */
 int an_const_read_may_raise(Compiler *c, int id);
+int an_const_read_plain_or_flagged(Compiler *c, int id);
 int an_const_read_keeps_class(Compiler *c, int id);
 int an_const_read_is_value(Compiler *c, int id);
 /* The program's files (analyze_program.c, #9898):

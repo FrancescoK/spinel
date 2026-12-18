@@ -5869,6 +5869,7 @@ static void synth_enum_stream(Compiler *c, int ci, int yarity, int packed, int w
       nt_range_set_excl(nt, rng, 1);
       int key = te_call(nt, te_lvread(nt, "__enum_k"), "[]", te_args1(nt, te_lvread(nt, "__enum_j")), -1);
       int sorted = te_call(nt, ast_paren(nt, te_stmts1(nt, rng)), "sort_by", -1, es_block1(nt, "__enum_j", key));
+      nt_mark_builtin_call(nt, sorted);   /* internal index range sort: never dispatch to a reopened Range#each */
       int val = te_call(nt, te_lvread(nt, "__enum_acc"), "[]", te_args1(nt, te_lvread(nt, "__enum_j")), -1);
       st[nst++] = te_call(nt, sorted, "map", -1, es_block1(nt, "__enum_j", val));
     }
@@ -14089,7 +14090,8 @@ static int desugar_enum_named_call(Compiler *c, int id, NodeTable *nt, const cha
         TyKind ert = demr_recv_ty(c, rty);
         if (ert == TY_UNKNOWN) {
         }
-        else if (ty_is_array(ert) || ty_is_hash(ert) || ert == TY_RANGE ||
+        else if (ty_is_array(ert) || ty_is_hash(ert) ||
+                 (ert == TY_RANGE && !cplan_range_each_reopened(c, id)) ||
                  ert == TY_ENUMERATOR || ert == TY_DIR) {
           /* #each_entry answers the receiver, which #each does not do for an
              Enumerator; record it before the name is gone (#3591). A blockless
@@ -15428,6 +15430,8 @@ static int enum_stream_unrename(Compiler *c) {
       if (!from || recv < 0) continue;
       TyKind rt = infer_type(c, recv);
       if (ty_is_object(rt) && enum_stream_serves(c, id, ty_object_class(rt), hname)) continue;
+      if (rt == TY_RANGE && cplan_range_each_reopened(c, id) &&
+          enum_stream_serves(c, id, comp_core_class(c, CORE_RANGE), hname)) continue;
       if (nt_int(nt, id, "enum_stream_split", 0) && (rt == TY_POLY || ty_is_unknown_or_void(rt))) continue;
       char orig[32];
       snprintf(orig, sizeof orig, "%s", from);
@@ -15773,6 +15777,42 @@ static int desugar_enum_method_recv(Compiler *c) {
         c->nscope[zwrap] = c->nscope[id];
         changed = 1;
         zav = nt_arr(nt, zargs, "arguments", &zn);
+      }
+    }
+    /* Reopened Range#each: Enumerable methods that Range inherits from
+       Enumerable (not Range's own endpoint methods matching CRuby 4.0 and not
+       methods directly overridden on Range) dispatch through Range#each via the
+       synthesized streaming / __enum_to_a helpers. */
+    if (rt == TY_RANGE && ctx.has_any_e2a && cplan_range_each_reopened(c, id)) {
+      int rcid = comp_core_class(c, CORE_RANGE);
+      int ran = 0; const int *rav = call_args(nt, id, &ran);
+      int rn_lit = nt_paren_single(nt, recv);
+      int endless_lit = rn_lit >= 0 && nt_kind(nt, rn_lit) == NK_RangeNode && nt_ref(nt, rn_lit, "right") < 0;
+      int range_own =
+        (sp_streq(qn, "sum") && blk < 0 &&
+         (ran == 0 || (ran == 1 && infer_type(c, rav[0]) == TY_INT))) ||
+        ((sp_streq(qn, "to_a") || sp_streq(qn, "entries") || sp_streq(qn, "to_set")) && endless_lit) ||
+        (builtin_method_known("Range", qn) &&
+         !(sp_streq(qn, "to_a") || sp_streq(qn, "entries") || sp_streq(qn, "to_set") ||
+           (sp_streq(qn, "first") && ran > 0) ||
+           ((sp_streq(qn, "count") || sp_streq(qn, "min")) && (blk >= 0 || ran > 0)) ||
+           ((sp_streq(qn, "max") || sp_streq(qn, "minmax")) && blk >= 0)));
+      if (rcid >= 0 && !range_own && !sp_streq(nm, "each") &&
+          !(sp_streq(nm, "each_with_index") && blk >= 0) &&
+          core_method_vis("Enumerable", qn, 0, NULL) == 1 &&
+          an_reopen_owner(c, id, CORE_RANGE) < 0 &&
+          demr_class_may_have_e2a(&ctx, rcid) &&
+          call_target(c, id, rcid, "__enum_to_a", CT_METHODS, NULL) >= 0) {
+        if (!is_each_window(nm) && enum_stream_rename(c, id, rcid)) { changed = 1; continue; }
+        if (enum_stream_builtin_walk(c, id, rcid)) continue;
+        int is_win = blk >= 0 && is_each_window(nm);
+        if (is_win) nt_node_set_int(nt, id, "enum_self_result", recv);
+        int wrap = an_interpose_recv_call(c, id, "__enum_to_a", -1);
+        if (wrap >= 0) {
+          if (is_win) nt_node_set_str(nt, wrap, "enum_recv", "1");
+          changed = 1;
+          continue;
+        }
       }
     }
     if (!ty_is_object(rt) || !ctx.has_any_e2a) continue;
@@ -35414,8 +35454,8 @@ int mark_nullable_params_of_args(Compiler *c, const int *av, int an, int mi) {
     int a = layout_plain_arg(c, m, av, &L, k);
     LocalVar *p = a >= 0 && m->pnames[k] ? scope_local(m, m->pnames[k]) : NULL;
     if (!p) continue;
-    /* an object parameter handed nil, or handed one that was (#5088) */
-    if (ty_is_object(p->type) && !p->obj_nilable && obj_nil_arg(c, a)) { p->obj_nilable = 1; changed = 1; }
+    /* an object or nil-tracked builtin parameter handed nil, or handed one that was (#5088) */
+    if ((ty_is_object(p->type) || nil_fact_tracked(p->type)) && !p->obj_nilable && obj_nil_arg(c, a)) { p->obj_nilable = 1; changed = 1; }
     /* ...or a box, which may hold nil, for a parameter an RBS signature
        types as the class: the boundary check lets nil through, and a call
        on the parameter raises CRuby's NoMethodError for it, where it read
@@ -35460,7 +35500,7 @@ int mark_nullable_params_of_args(Compiler *c, const int *av, int an, int mi) {
     const char *pk = m->pnames[k];
     LocalVar *p = pk ? scope_local(m, pk) : NULL;
     if (!p || !callee_param_is_declared_kwarg(c, m, pk)) continue;
-    if (ty_is_object(p->type)) {
+    if (ty_is_object(p->type) || nil_fact_tracked(p->type)) {
       if (!p->obj_nilable && obj_nil_arg(c, ie_kwhash_value(c, kwh, lv_wname(p)))) { p->obj_nilable = 1; changed = 1; }
       continue;
     }

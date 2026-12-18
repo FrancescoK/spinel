@@ -2562,7 +2562,7 @@ int emit_call_append_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
   if (recv >= 0 && emit_array_splat_mutator(c, id, b)) return 1;
   if (recv >= 0 && emit_ptr_array_concat(c, id, recv, name, argv, argc, b)) return 1;
   TyKind art = recv >= 0 ? repr_as_ty(c, recv) : TY_UNKNOWN;
-  ArrayPushKind push = cplan_array_push(c, id, art);
+  ArrayPushKind push = cplan_array_push(c, id, art, NULL);
   if (push != CP_PUSH_NONE) {
     /* A narrowed pointer array (int-array-array): push the element pointer
        (an sp_IntArray*) directly into the sp_PtrArray, no boxing. */

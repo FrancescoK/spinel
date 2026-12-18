@@ -1671,6 +1671,10 @@ static void sp_fd_retired_sweep(void) {
 }
 
 void sp_gc_collect(void){
+  if (SP_EXPECT(sp_lir_nogc_depth > 0, 0)) {
+    fprintf(stderr, "spinel: LIR NO_GC effect violation: sp_gc_collect inside non-collecting instruction (depth=%d)\n", sp_lir_nogc_depth);
+    abort();
+  }
   /* The previous cycle's sweep may still be running beside the mutators:
      finish it before anything here walks a list or reads a live total. */
   double ph_top0 = sp_gc_ph_on ? sp_gc_stat_now() : 0;

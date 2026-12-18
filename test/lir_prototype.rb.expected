@@ -1,0 +1,384 @@
+verifier_self_test=true
+=== lowered funcs (50) ===
+fn sp_Counter_initialize(self: Counter, base: int, label: string) -> void  # vals=2 blocks=1 roots=0
+fn sp_Counter_add_and_tag(self: Counter, delta: int, suffix: string) -> int  # vals=10 blocks=1 roots=1
+fn sp_Counter_total(self: Counter) -> int  # vals=1 blocks=1 roots=0
+fn sp_Counter_label(self: Counter) -> string  # vals=1 blocks=1 roots=0
+fn sp_Counter_total_set(self: Counter, v: int) -> int  # vals=2 blocks=1 roots=0
+fn sp_Counter_secret_val(self: Counter) -> int  # vals=3 blocks=1 roots=0
+fn sp_PrivNew_initialize(self: PrivNew, x: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_PrivNew_x(self: PrivNew) -> int  # vals=1 blocks=1 roots=0
+fn sp_MaybeArr_initialize(self: MaybeArr, fill: bool) -> void  # vals=5 blocks=3 roots=1
+fn sp_MaybeArr_safe_nav_and_sc(self: MaybeArr, flag: bool) -> poly_array  # vals=34 blocks=10 roots=3
+fn sp_MaybeArr_raw_size(self: MaybeArr) -> int  # vals=2 blocks=1 roots=0
+fn sp_arith_and_flow(n: int) -> int  # vals=22 blocks=6 roots=0
+fn sp_unless_until_and_ops(flag: bool, x: int) -> poly  # vals=32 blocks=6 roots=1
+fn sp_expr_hash_set_order(h: int_int_hash, x: int) -> int_array  # vals=16 blocks=1 roots=2
+fn sp_rb_hash_or_and_write_order(h: int_int_hash, x: int) -> int_array  # vals=49 blocks=7 roots=4
+fn sp_rb_hash_lit_side_effect_key() -> int_array  # vals=35 blocks=1 roots=6
+fn sp_rb_array_index_or_write(a: int_array, idx: int) -> int_array  # vals=31 blocks=5 roots=3
+fn sp_object_and_direct_call(seed: int) -> poly_array  # vals=22 blocks=1 roots=5
+fn sp_and_write_miss_and_nil_store(h: int_int_hash, a: int_array) -> poly_array  # vals=76 blocks=5 roots=7
+fn sp_post_test_loop_once() -> int  # vals=6 blocks=4 roots=0
+fn sp_rb_float_assign_returns_rhs(f: poly_array) -> poly_array  # vals=10 blocks=1 roots=3
+fn sp_rb_unbox_across_live_gc(flag: bool, x: poly) -> string  # vals=16 blocks=7 roots=2
+fn sp_eq_miss(a: int_array) -> poly_array  # vals=41 blocks=1 roots=1
+fn sp_opt_add_miss(a: int_array) -> int  # vals=6 blocks=1 roots=0
+fn sp_rb_float_inf_and_int_min() -> poly_array  # vals=11 blocks=1 roots=1
+fn sp_setter_returns_rhs(c: Counter) -> int_array  # vals=6 blocks=1 roots=1
+fn sp_shift_checked(x: int, n: int) -> int_array  # vals=7 blocks=1 roots=1
+fn sp_early_return_in_expr() -> int  # vals=2 blocks=1 roots=0
+fn sp_opt_return_lookup(h: int_int_hash, k: int) -> opt int  # vals=3 blocks=1 roots=0
+fn sp_gvar_slot_ops(n: int) -> int_array  # vals=11 blocks=3 roots=1
+fn sp_rb_int_case_switch(x: int) -> int  # vals=13 blocks=6 roots=0
+fn sp_both_arms_return_if(flag: bool, n: int) -> int  # vals=7 blocks=3 roots=0
+fn sp_rb_builtin_ops_demo(n: int, f: float, s: string, a: int_array, h: str_int_hash) -> poly_array  # vals=44 blocks=1 roots=1
+fn sp_while_break_val(limit: int) -> poly_array  # vals=20 blocks=6 roots=2
+fn sp_OptIvar_set(self: OptIvar, flag: bool, n: int) -> void  # vals=3 blocks=3 roots=0
+fn sp_OptIvar_get(self: OptIvar) -> opt int  # vals=1 blocks=1 roots=0
+fn sp_IvarTrack_set_x(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_IvarTrack_set_y(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_NumEq_initialize(self: NumEq, v: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_NumEq_v(self: NumEq) -> int  # vals=1 blocks=1 roots=0
+fn sp_CmpBox_initialize(self: CmpBox, v: int) -> void  # vals=1 blocks=1 roots=0
+fn sp_CmpBox_v(self: CmpBox) -> int  # vals=1 blocks=1 roots=0
+fn sp_CmpBox__lt_set_gt(self: CmpBox, o: CmpBox) -> int  # vals=4 blocks=1 roots=0
+fn sp_set_unseeded_g(n: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_rb_get_unseeded_g() -> opt int  # vals=1 blocks=1 roots=0
+fn sp_write_defined_g(n: int) -> void  # vals=2 blocks=1 roots=0
+fn sp_rb_caller_roots_chain(a: string, b: string) -> int  # vals=8 blocks=1 roots=2
+fn sp_rb_float_inline_edge_cases() -> float_array  # vals=15 blocks=1 roots=1
+fn sp_void_container_literals(a: string, b: string) -> int  # vals=19 blocks=1 roots=6
+fn sp_layer1_bop_templates(n: int, f: float, s: string) -> poly_array  # vals=50 blocks=1 roots=5
+has_computed_roots=true
+strict_ssa_no_mov=true
+has_block_params=true
+has_switch=true
+has_call_op=true
+has_opt_return=true
+has_gvar_slot=true
+has_atomic_alloc=true
+no_dead_or_trampoline_blocks=true
+compile_ok=true
+gc_stress2_match=true
+=== runtime output ===
+[:arith, 44]
+[:ops_t, [24, true, -1]]
+[:ops_f, -6]
+[:sc_t, [25, 31, 30, 3, false]]
+[:sc_f, [false, true, 10, nil, true]]
+[:hset, [3, 3, 0, 2]]
+[:hiow, [3, 10, 4, 4, 3, 2]]
+[:hlit, [3, 5, 2]]
+[:aiow, [42, 5, 42, 9]]
+[:obj, [108, 116, 112, "hi!?"]]
+[:and_nil, [nil, nil, nil, nil, 4, nil, 10, nil, 20]]
+[:post_loop, 1]
+[:flt_rhs, true, [3, 3]]
+[:unbox_gc, "keep_me_yes", "keep_me_no"]
+[:eq_miss, [false, true, false, true, true, true], :caught_opt_nomethod]
+[:nil_recv, 3, :caught_nil]
+[:edge_lit, [Infinity, -9223372036854775808, -0.0, -Infinity], [64, 4], [4, 64]]
+[:setter_vis, [77, 77], [:priv_err, :new_err, 5]]
+[:edge_fb, [false, true, false, true], 10]
+[:edge_hk, [10], [nil]]
+[:fb, 5, -1]
+[:opt_ret, 42, nil]
+[:gvar, [5, 5], [12, 12]]
+[:switch, 11, 21, 1000, 105, 0]
+[:both_ret, 20, 13]
+[:builtins, [4, false, true, false, 2.5, false, 3, false, false, 10, -4, false, 1]]
+[:while_val, [30, 3], [nil, 2]]
+[:opt_ivar, nil, 42]
+[:delegated, [true, false, true, true, false, false]]
+[:bigval, [false, 2]]
+[:unseeded_g, nil, 99]
+[:defined_g, nil, "global-variable", 7]
+[:caller_root, 8]
+[:ivar_track, [:@y, :@x], true, true]
+[:flt_inline, [0.5, 3000000000.0, 1.5, 0.0, Infinity]]
+[:void_lit, 6]
+[:bop_l1, [false, true, -7, -7, true, false, true, false, "hi  ", "  hi", 32, "  hi  ", 3, false, "abc", :abd]]
+[:bop_nil, [:a, 3.5], [nil, 0.0]]
+fzl_lowered=true
+fzl_compile_ok=true
+[:fzl, "hello", true, true]
+reopen_compile_ok=true
+[:reopen_ne, true, true]
+review2_all_lir=true
+review2_gc_stress2_match=true
+[:break_cond, 4]
+[:next_cond, [4, 4]]
+[:nil_str_len, 1, 90]
+[:nil_int_abs, 100, 5]
+[:arr_shovel, 3, [1, 2, 3]]
+[:saved_recv, "old!"]
+[:box_if_str, ["a", 1], ["b", 1]]
+[:sym_nil, [false, false, 1], [true, true, 2]]
+[:foo_to_s, "foo", ""]
+[:foo_nil, 1, 99]
+opw_nil_guarded=true
+[:opw_ok, 6, 1]
+opw_ovr_ok=true
+[:opw_ovr, 999]
+v4_prot_declined=true
+v4_wide_declined=true
+v4_arr_lir=true
+v4_sym_lir=true
+v4_hash_at_declined=true
+v4_gc2_match=true
+[:nme, []]
+[:nme, [:tick]]
+[1, [:tick, :deep]]
+[1180591620717411303424, nil]
+undefined method 'first' for nil
+undefined method 'last' for nil
+undefined method 'at' for nil
+undefined method 'append' for nil
+[10, 30, 20, [10, 20, 30, 40]]
+"static"
+[:hello, nil]
+[:seed, nil]
+hash_at_nme=true
+v5_exc_all_lir=true
+v5_exc_gc2_match=true
+[:v5_div, 5, -1]
+[:v5_keep, "ok", "kept_abc!"]
+[:v5_defret, "ret_hi_early", "fallthrough", ["ens:hi", "ens:"]]
+[:v5_reraise, "divided by 0", ["ran_ensure"]]
+[:v5_loop, 20100]
+[:v5_non_std, 1, "boom"]
+[:v5_cause, ["inner", "outer"]]
+[:v5_uncond, 42, ["uncond"]]
+v52_all_lir=true
+v52_blank_declined=true
+v52_gc2_match=true
+[:v52_params, 14, 26, 4, 12]
+[:v52_self, 12, -9, 6, "hi!", nil]
+[:v52_vobj, 7, 21]
+[:v52_arrs, [3, 99, 3], 7, [], ["a", "b"], 0, 7]
+[:v52_poly_empty, ["hi"], 1, {1 => :ok}, 1]
+[:v52_iopw_a, 25, [10, 25, 30], [:idx, :rhs]]
+[:v52_iopw_h, 15, {1 => 15}]
+[:v52_iopw_hd, :nme, 14, {1 => 10, 3 => 14}]
+[:v52_iopw_s, "hi!", {"a" => "hi!"}]
+[:v52_blank, :nme, false, :nme]
+v52_nil_ov_lir=true
+[:v52_nil_ov, false, false, false, false]
+v53_all_lir=true
+v53_gc2_match=true
+[:v53_str, ["abbb", "abbb!abbb!", "ab!ab!"]]
+[:v53_str_err, :te, :fe, :fe]
+[:v53_const, [17, 3, 4, nil, 17, 17]]
+[:v53_interp, "42-1.5-true-ok-xy-"]
+[:v53_fresh, ["hi", "hi!"]]
+[:v53_mut, "ab-ab", "a-other", "aab"]
+[:v53_nested, "litfold:outer(in:9)"]
+[:v53_enc, :ece]
+line1
+2
+[:v53_puts_ret, true]
+11
+11
+"z"
+[:v53_p_ret, [11, [11, "z"]]]
+v53_puts_ov_declined=true
+[:v53_puts_sub, [:sub_puts, 99]]
+[:v53_puts_undef, true]
+v54_all_lir=true
+v54_poly_declined=true
+v54_gc2_match=true
+[:v54_times, [0, 0], [-3, 0], [4, 6]]
+[:v54_times_ctrl, [:stopped, 99, [[0, 1], [2, 1], [20, 2], [3, 1]]]]
+[:v54_upto, [2, [2, 3, 4], :brk, [4]], [5, [], 3, []]]
+[:v54_bounds, [1, 1]]
+[:v54_range, [10, 6, ["1", "2", "3", "4"], [2], [1, 3]]]
+[:v54_each_mut, [4, [1, 2, 3, 99]]]
+[:v54_each_redo, [[1, 1], [10, 2], [2, 1], [20, 2]]]
+[:v54_map, [[nil, 3, 100, 9], ["0", "1", "2", "3"], :early, [nil, nil, nil, nil]]]
+[:v54_safe_map, [11, 21], nil]
+[:v54_sel_rej, [[2, 4], [1, 4]]]
+[:v54_widen_to_s, [[2, 3, "s"], [2, 3, "r"], "2.5", "abc!"]]
+[:v54_nil_sel, true, true]
+[2, 3]
+[2, 3]
+nil
+:map
+[11, 21]
+nil
+[1]
+:map
+v54_reopen_declined=true
+[:v54_reopen, [:reopened_times, :reopened_map]]
+[:v54_reopen_range, [198], [99]]
+v55_all_lir=true
+v55_gc2_match=true
+[:v55_poly, ["shape", 3, "shape:3", 6], ["circle", 27, "circle:27", 6], ["square", 9, "square:9", 6], ["disk", 27, "disk:27", 6]]
+[:v55_setter, [5, 100, 3, "circle"], [:rhs]]
+[:v55_per_arm, 5, 23, "3:2"]
+[:v55_nil_order, 12, true, [:evaled, :evaled]]
+[:v55_safe_nav, nil, 13, [:evaled]]
+[:v55_inh, 28]
+[:v55_super, [20, 20, 21, "user(mod:ruby)", "prep[base:ruby]"]]
+v55_nil_poly_lir=true
+v55_sg_declined=true
+v55_vis_declined=true
+v55_anon_rest_declined=true
+v55_guard_gc2_match=true
+[:v55_nil_poly0, "nil", "base", "sub"]
+[:v55_sg, :base, :sub, :singleton]
+[:v55_reg, :base, :nme, :ae]
+v56_all_lir=true
+v56_gc2_match=true
+[:v56_attr, [42, 42, 2, "one", "two", "two"], [:rhs]]
+[:v56_sub, [99, "sub"]]
+[:v56_safe, [nil, nil], [1, 5], [:evaled]]
+[:v56_nil_err, true, [:before_nil]]
+[:v56_sd, [15, "hi", :k, 77]]
+[:v56_frozen, :fe]
+[:v56_eq, [true, false, true, false, true, true, false, false, false, true], [true, false, true, false, true, false, true, true, false, true]]
+[:v56_math, [1.7320508075688772, 5.0, 4.0, 3.0, 3.0, 0.0, 1.0, true, true]]
+[:v56_math_dom, :de]
+[:v56_conv, [7.0, -3]]
+[:v56_fderr, :fde]
+[:v56_str, ["e", "o", nil, "ell", nil, "he", 104, 111, nil, true, false, true, false]]
+[:v56_str_err, :te]
+[:v56_hkey, [true, false, true, true, true, false, true, true]]
+v56_guards_declined=true
+v56_guard_gc2_match=true
+[:v56_g_attr, 5, 60]
+[:v56_g_seq, true, false]
+[:v56_g_eq, true, false]
+[:v56_reg, true, false, [nil, 42], true, :nme, 2]
+v58_all_lir=true
+v58_gc2_match=true
+[:v58_arr, [[], [nil, nil, nil], [7, 7, 7], ["x", "x", "x"], [0, 10, 20], [0, 99, 2], :stopped, [50, 1]]]
+[:v58_arr_neg, :ae, [:fill_evaled], :ae, [], :ae, []]
+[:v58_multi, [11, 22, [11, 22], [22, 11]]]
+P:123
+[:v58_print_ret, true]
+[:v58_raise, "boom", :te, "inner_err"]
+[:v58_opt, [false, true, false, 3, [1, 2, 88]], [true, false, false, -1, [1, 2, 3]]]
+[:v58_opt_errs, :ae, :nme, :te, :fe]
+[:v58_str, [true, true, true, false, "ih", "abc!", 42, 0, "", "abcabcabc", ["a", "b", "c"], ["a", "b"], "ell", nil, 1, 3, nil, "a:b:c", "A"], true, [99, "99"]]
+[:v58_str_dup_ovf, [3, "UTF-8"], [3, "ASCII-8BIT"], :re]
+[:v58_str_err, :ae]
+[:v58_poly_eq, [true, false], [true, false], [false, true], [true, false]]
+[:v58_case, :sub, :base, :base, :other, :other, :base, :base, :other]
+v58_guards_ok=true
+v58_guard_gc2_match=true
+[:v58_g_eq, 42, true]
+[:v58_g_case, :matched, :matched, :int, :other]
+[:v58_g_nil, 5, 777]
+v59_all_lir=true
+v59_gc2_match=true
+[:v59_isa_u, [true, true, false, false, false, false, false, false, false, false, false, false, true], [true, false, false, false, false, false, false, false, false, false, false, false, true], [false, false, true, false, true, false, false, false, false, false, false, false, true], [false, false, false, true, true, false, false, false, false, false, false, false, true]]
+[:v59_isa_c, [false, false, false, false, false, true, false, false, false, false, false, false, true], [false, false, false, false, false, false, true, false, false, false, false, false, true], [false, false, false, false, false, false, false, true, false, false, false, false, true], [false, false, false, false, false, false, false, false, true, false, false, false, true], [false, false, false, false, false, false, false, false, false, true, false, false, true], [false, false, false, false, false, false, false, false, false, false, true, false, true], [false, false, false, false, false, false, false, false, false, false, false, true, true]]
+[:v59_isa_t, [true, false, true, true, true, false, true, false, false], [false, true, true, false, false, true, false, true, false]]
+[:v59_poly, 30, 7, 3, 4, :nme]
+[:v59_ewi, [50, 72]]
+[:v59_sum, [12, 40], [0, 0]]
+[:v59_raise, [:ae, "bad_arg"], [:te, "bad_type"], [:ie, "bad_idx"], [:ae_nil, "ArgumentError"], [:ae_str, "custom_msg"], :ok]
+[:v59_str, [6, 0, 65, 1, 65, 70], :fe]
+[:v59_slice, "bcd", :te, :nme]
+[:v59_bit, [12, 3, 11, 8], :te, :te]
+v59_sub_guards_ok=true
+v59_sub_guard_gc2_match=true
+[:v59_sg_sub, true, true, true, true]
+[:v59_sg_cmeth, 7, 999]
+[:v59_sg_exc, [:nested, "nested"], true]
+v59_guards_ok=true
+v59_guard_gc2_match=true
+[:v59_g_ov, true, true, false]
+[:v59_g_ewi, [99]]
+[:v59_g_raise, "idx:hi"]
+v60_all_lir=true
+v60_gc2_match=true
+[:v60_add, 19, "abcd"]
+[:v60_arith, [18, 10, 56, 3, 2], [10.0, 5.0, 18.75, 3.0, 0.0]]
+[:v60_bit, [28, 7, 4, 15, 11], [28, 7, 4, 14, 10]]
+[:v60_cmp, [true, true, false, false], [false, true, false, true], [true, true, false, false]]
+[:v60_mixed, [13, 7, 30, false, 13], [12.5, 7.5, 25.0, false, 13]]
+[:v60_nbit, [false, true, true], [false, false, false], [false, true, true], [false, true, true]]
+[:v60_opw, [21, 15], [13.5, 12.5]]
+[:v60_acc, 15, 17.5, 4.5]
+[:v60_tos, "hello", true, "123", "2.5", "sym", "", "true", "[1, 2]"]
+[:v60_ibit, [1, 1, 1, 0, 0], [1, 0, 1, 0, 0]]
+[:v60_cpath, [42, :ok, 3]]
+[:v60_eidx, [1, 12, 34, 45, 56], true, [[1, 12, 34], 99]]
+v60_guards_ok=true
+v60_guard_gc2_match=true
+[:v60_g_plus, 70, 7]
+[:v60_g_cmp, true, false]
+[:v60_g_tos, "custom_tos", "99", "99", "ab"]
+[:v60_g_ei, [77]]
+v60_r_nil_eq_lir=true
+v60_r_guards_ok=true
+v60_review_gc2_match=true
+[:v60_r_nileq, false, true, false]
+[:v60_r_dyncp, 42, 1]
+[:v60_r_privcp, 99]
+[:v60_r_clslt, false, true, true]
+[:v60_r_clslt_rhs, nil, false]
+v60_a_guards_ok=true
+v60_alias_gc2_match=true
+[:v60_a_plus, 7, "ab"]
+[:v60_a_tos, "HI", "1"]
+v61_all_lir=true
+v61_gc2_match=true
+[:v61_pack, 942, 14, 1, nil]
+[:v61_errs, :te, :nme, "no implicit conversion of nil into Integer", :nme, [:idx_eval], :te, [:rhs_eval]]
+[:v61_symc, 1, 2, 2, 9, 9]
+[:v61_ointc, :zero, :small, :small, :other, :other]
+[:v61_optc, 407, 410, 35, 40]
+[:v61_sg_empty, 42, nil, "hi", nil]
+v61_guards_ok=true
+v61_guard_gc2_match=true
+[:v61_g_sym, :other]
+[:v61_g_nilbit, false]
+[:v61_g_nilbit2, 3]
+[:v61_g_opt, 25]
+v61_undef_band_declined=true
+v61_undef_band_gc2_match=true
+[:v61_undef_band, 1, :nme]
+v62_no_double_wb=true
+v62_lir_ok=true
+v62_guards_ok=true
+v62_gc2_match=true
+[:v62_wb, "c", "d"]
+[:v62_bt, "boom", "bare", "Integer#/", "Integer#%"]
+[:v62_bare, "attr", "top", ["NoMethodError", :warn], [:top, 7]]
+[:v62_bitc, false, true, "unset", "set", "set", "no", "yes", "yes", true, false, false, true]
+[:v62_strict, 3, 3, ["NoMethodError", true], ["NoMethodError", true], 42]
+[:v62_widen, [99, "y"]]
+[:v62_proc, :ok, 9, :cur, 7, :sup, Object]
+[:v62_snil, "int_word", "nil_word", :ok, :nme]
+v63_lir_ok=true
+v63_guards_ok=true
+v63_gc2_match=true
+[:v63_const, 7, :MISSING_X]
+[:v63_opt_pair, 15, 30, [4, 6]]
+[:v63_masgn_sub, [3, 9], [3, 109], [2, 8], [11, 22]]
+[:v63_cls, "V63Base", :blank_nme]
+[:v63_fib, 16, 32]
+[:v63_arr, [[2, 3, 4, 1], "2-3-4-1-2-3-4-1", [20, 30], [10, 99, 100, 7, 8], [1.5, 2.5, 3.5], [5, 5, 5], []]]
+[:v63_rng, "yes:4", [1, 2, 3, 4], [1, 2, 3]]
+[:v63_pidx, 20, :ok, [20, 30], ["b", "c"]]
+[:v63_loop, 15, 0.0]
+[:v63_orinit, [1, 2], [3]]
+[:v63_nullstr, :upcase]
+[:v63_rec, 20, 5, 5]
+v64_lir_ok=true
+v64_opt_ok=true
+v64_gc2_match=true
+[:v64_box, 1, -1, true, false, :ae, :nme, :re]
+[:v64_chunk, 0, 24, 2500, 3]
+[:v64_imm, 42, 1, 0]
+[:v64_splice, [[42, nil, 30, 1, 1], :fe, :ie]]
+v64_fwd_lir=true
+v64_guard_gc2_match=true
+[:v64_unsafe_init, "aaaaaaa"]
+[:v64_guards, "aaabbbb", "aaaaaaa", "aaadddd"]
+[:v64_fwd, [1, 10, 20, 30, 1]]
+[:v64_subw, [107, 7, 8], [7, nil, 8]]
+[:v64_blank_loop, [2, false]]

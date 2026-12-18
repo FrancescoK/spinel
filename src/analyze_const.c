@@ -889,6 +889,23 @@ int an_const_read_may_raise(Compiler *c, int id) {
   return 0;
 }
 
+int an_const_read_plain_or_flagged(Compiler *c, int id) {
+  const char *early[8];
+  int ne = an_const_path_keys(c, id, early, 8, NULL);
+  if (ne < 0) return 0;
+  ConstReadEffect ce = an_const_read_effect(c, id);
+  if (ce.class_presence || ce.mixin_guard) return 0;
+  if (ne > 1 || (ne == 1 && !ce.presence)) return 0;
+  for (int seg = id; nt_kind(c->nt, seg) == NK_ConstantPathNode; seg = nt_ref(c->nt, seg, "parent")) {
+    int scope = -1;
+    if (const_path_is_private(c, seg) || const_path_misses_toplevel(c, seg) || (elab_path_names_none(c, seg, &scope) && scope >= 0))
+      return 0;
+    if (seg != id && !an_const_effect_runs_nothing(an_const_read_effect(c, seg)))
+      return 0;
+  }
+  return 1;
+}
+
 /* A definition-only file still runs a header's presence store when a
    constant read in this program consumes it. */
 int an_class_presence_is_read(const Compiler *c, int ci) {

@@ -549,6 +549,15 @@ extern int sp_slab_quar_on;
 int   sp_slab_is_quarantined(const void *p);
 void  sp_slab_quarantine_trim(void);     /* under the barrier: a quarantine past its size is let go */
 extern int sp_gc_alloc_fast_ok;         /* sp_gc_alloc's lean front may run: drop to 0 to route every allocation through the full form */        /* under the barrier: the workers' claimed-not-allocated runs are unclaimed */
+/* LIR runtime effect verification (--check-lir-effects): when enabled at
+   startup, every GC allocation takes sp_gc_alloc_full and aborts if a LIR
+   NO_GC bracket is active. Zero overhead on normal builds. */
+extern int sp_lir_nogc_check_on;
+extern SP_TLS int sp_lir_nogc_depth;
+void sp_lir_nogc_enable(void);
+static inline void sp_lir_nogc_enter(void) { sp_lir_nogc_depth++; }
+static inline void sp_lir_nogc_leave(void) { sp_lir_nogc_depth--; }
+static inline void sp_lir_nogc_clear(void) { sp_lir_nogc_depth = 0; }
 typedef struct { size_t freed_slots, slots, swept, kept_young, parked; } sp_slab_sweep_stats;   /* swept: finalizers run; parked: bytes of headers held by their pools */
 /* one worker's chunks: frees what the closed epoch holds unmarked (and,
    at a full cycle, the old generation's unmarked); `die` runs a dead

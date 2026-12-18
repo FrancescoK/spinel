@@ -125,6 +125,30 @@ static int op_operand_is_plain_read(Compiler *c, int id) {
   }
 }
 
+/* Expand a zero-arg BuiltinOp row tagged BP_ZERO_TEMPLATE for a pre-evaluated
+   receiver expression. Both legacy emit_op_template (want_handle=0) and LIR
+   emit_lir_call_op (want_handle=1) share this renderer; placeholders and NO_GC
+   effect contracts are verified by bop_check_contracts(). */
+void bop_emit_zero_template(const BuiltinOp *row, const char *recv_bytes,
+                            const char *recv_handle, int want_handle, Buf *b) {
+  int wrap_fresh = (want_handle && row->result == TY_STRING && !bop_returns_handle(row));
+  if (wrap_fresh) buf_puts(b, "sp_String_new_fresh(");
+  for (const char *p = row->arg; *p; p++) {
+    if (*p == '$' && p[1] == 'r') {
+      buf_puts(b, recv_bytes);
+      p++;
+    }
+    else if (*p == '$' && p[1] == 'S') {
+      buf_puts(b, recv_handle);
+      p++;
+    }
+    else {
+      buf_printf(b, "%c", *p);
+    }
+  }
+  if (wrap_fresh) buf_puts(b, ")");
+}
+
 static int op_row_boxed(Compiler *c, const BopCtx *x);
 static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
   static const char tnames[] = "tuvwxyz";
@@ -162,6 +186,28 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
               !strstr(tmpl, "$[") && !strstr(tmpl, "$<") && !strstr(tmpl, "$O") && !strstr(tmpl, "$N") &&
               !strstr(tmpl, "oint") && !strstr(tmpl, "_o(") && !strstr(tmpl, "_opt");
   if (tlift) buf_printf(b, "%s(", oint_of(x->op->result));
+  if (x->op->prim == BP_ZERO_TEMPLATE && tmpl == x->op->arg && argc == 0 && !held) {
+    Buf rb = {0};
+    int wants_handle_recv = (x->op->recv == TY_STRING && !(x->op->eff_flags & BOP_EFF_RECV_CSTR));
+    if (wants_handle_recv) {
+      if (x->rtext) buf_printf(&rb, x->t0 ? "%s" : "sp_strface_h_bytes(%s)", x->rtext);
+      else emit_str_form_handle(c, x->recv, &rb);
+    }
+    else if (x->rtext) {
+      buf_puts(&rb, x->rtext);
+    }
+    else if (x->rt == TY_STRING) {
+      emit_expr_face(c, x->recv, TY_STRING, &rb);
+    }
+    else {
+      emit_expr(c, x->recv, &rb);
+    }
+    const char *rs = rb.p ? rb.p : "";
+    bop_emit_zero_template(x->op, wants_handle_recv ? "" : rs, wants_handle_recv ? rs : "", 0, b);
+    free(rb.p);
+    if (tlift) buf_puts(b, ")");
+    return 1;
+  }
   for (const char *p = tmpl; *p; p++) {
     const char *tk = p[0] == '$' && p[1] ? strchr(tnames, p[1]) : NULL;
     if (p[0] == '$' && p[1] == 'r') {

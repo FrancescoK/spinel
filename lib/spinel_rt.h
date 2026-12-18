@@ -7310,6 +7310,45 @@ static sp_IntArray *sp_IntArray_from_elems(sp_RbVal v) {
   for (sp_int i = 0; i < p->len; i++) sp_IntArray_push_o(r, sp_poly_elem_i(p->data[i]));
   return r;
 }
+static SP_NOINLINE void sp_IntArray_splice_poly_slow(sp_IntArray *a, sp_int start, sp_int len, sp_RbVal rhs) {
+  SP_GC_SAVE(); SP_GC_ROOT(a); SP_GC_ROOT_RBVAL(rhs);
+  if (SP_UNLIKELY(!a)) sp_nil_recv("[]=");
+  if (SP_UNLIKELY(a->frozen)) sp_raise_frozen_array_at(a, SP_BUILTIN_INT_ARRAY);
+  rhs = sp_arr_res(rhs);
+  const sp_int *src = NULL; sp_int srcn = 0; sp_int v = 0;
+  sp_IntArray *so = NULL, *ca = NULL; SP_GC_ROOT(ca);
+  if (rhs.tag == SP_TAG_OBJ && rhs.cls_id == SP_BUILTIN_INT_ARRAY && rhs.v.p) {
+    sp_IntArray *sa = (sp_IntArray *)rhs.v.p;
+    src = sa->data + sa->start; srcn = sa->len;
+    if (SP_UNLIKELY(sa->nilbits != NULL)) so = sa;
+  } else if (rhs.tag == SP_TAG_OBJ && sp_poly_is_array_kind(rhs.cls_id)) {
+    ca = sp_IntArray_from_elems(rhs);
+    src = ca->data + ca->start; srcn = ca->len;
+    if (ca->nilbits) so = ca;
+  } else {
+    sp_oint o = sp_poly_elem_i(rhs);
+    if (o.nil) { ca = sp_IntArray_new(); sp_IntArray_push_nil(ca); so = ca; }
+    else { v = o.v; src = &v; srcn = 1; }
+  }
+  if (so) sp_IntArray_splice_o(a, start, len, so);
+  else sp_IntArray_splice(a, start, len, src, srcn);
+}
+static inline void sp_IntArray_splice_poly(sp_IntArray *a, sp_int start, sp_int len, sp_RbVal rhs) {
+  if (SP_LIKELY(!sp_arr_fwd_any && a != NULL && !a->frozen &&
+                rhs.tag == SP_TAG_OBJ && rhs.cls_id == SP_BUILTIN_INT_ARRAY && rhs.v.p != NULL)) {
+    sp_IntArray *sa = (sp_IntArray *)rhs.v.p;
+    if (SP_LIKELY(sa->nilbits == NULL)) {
+      if (SP_LIKELY(a->nilbits == NULL && len == sa->len &&
+                    start >= 0 && start <= a->len && len <= a->len - start)) {
+        if (len > 0) memmove(a->data + a->start + start, sa->data + sa->start, sizeof(sp_int) * (size_t)len);
+        return;
+      }
+      sp_IntArray_splice(a, start, len, sa->data + sa->start, sa->len);
+      return;
+    }
+  }
+  sp_IntArray_splice_poly_slow(a, start, len, rhs);
+}
 static sp_FloatArray *sp_FloatArray_from_elems(sp_RbVal v) {
   SP_GC_ROOT_RBVAL(v);
   sp_PolyArray *p = sp_poly_to_poly_array(v); SP_GC_ROOT(p);
@@ -10082,6 +10121,8 @@ static inline sp_int sp_poly_index_int(sp_RbVal a, sp_int i) {
   if (a.tag == SP_TAG_INT) return (a.v.i >> i) & 1;
   if (a.tag == SP_TAG_OBJ) {
     if (a.cls_id == SP_BUILTIN_METHOD) {
+      SP_GC_SAVE();
+      SP_GC_ROOT_RBVAL(a);
       sp_BoundMethod *m = (sp_BoundMethod *)a.v.p;
       /* A poly-ABI target (the promote signature, stamped at bind time)
          takes the operand boxed and answers boxed. This replaces the old

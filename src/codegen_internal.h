@@ -1244,6 +1244,8 @@ void effect_view_close(Compiler *c, int v);
    value is. A rescue operand is read so when an exception reaches its
    clause. */
 int const_read_raises(Compiler *c, int id);
+void const_read_name(Compiler *c, int id, char *out, size_t cap);
+int const_value_recv(Compiler *c, int id);
 /* The NameError of constant (path) node id, whose lookup the caller knows
    to fail there: its read where that raises, else (a path whose read
    answers by its last name, though the class or module before it holds no
@@ -1875,6 +1877,8 @@ void emit_hash_entry(Buf *b, TyKind hrt, const char *op);
 void emit_kind_push(Compiler *c, Buf *b, const char *k, int t, const char *text);
 void emit_array_push_call(Buf *b, ArrayPushPlan p, const char *recv, const char *value);
 void emit_array_push_arg(Compiler *c, Buf *b, TyKind rt, const char *recv, int arg);
+void bop_emit_zero_template(const BuiltinOp *row, const char *recv_bytes,
+                            const char *recv_handle, int want_handle, Buf *b);
 TyKind typed_elem_held(TyKind rt);
 static inline int typed_elem_is_handle(TyKind rt) {
   const TyTraits *tr = ty_traits_of(rt);
@@ -2308,6 +2312,7 @@ void emit_str_append_text(Compiler *c, int source, Buf *b, const char *sref, con
 int fzl_mark(void);
 void fzl_unwind(int mark);
 void fzl_publish(int mark);
+const char *fzl_reference(int id);
 void fzl_emit_defs(Buf *out);
 void repr_check_frozen_handles(const char *t);
 /* Emit a Ruby string literal. len is the true byte count (may exceed strlen

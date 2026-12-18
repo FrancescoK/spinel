@@ -286,6 +286,48 @@ typedef unsigned long long BopKinds;
 #define BOP_K(k) (1ULL << (k))
 _Static_assert(TY_ENV < 64, "a BopKinds set holds a bit per TyKind");
 
+/* Explicit Layer 1 primitive ID and backend-neutral effect flags on BuiltinOp
+   rows so emitters lower directly from selected rows without matching method
+   names or inspecting C template text. */
+typedef enum {
+  BP_NONE = 0,
+  BP_NEG, BP_BNOT, BP_NOT, BP_NIL_Q, BP_IS_A, BP_CLASS,
+  BP_ADD, BP_SUB, BP_MUL, BP_DIV, BP_MOD,
+  BP_BAND, BP_BOR, BP_BXOR, BP_SHL, BP_SHR,
+  BP_EQ, BP_NE, BP_LT, BP_LE, BP_GT, BP_GE,
+  BP_STR_PLUS, BP_STR_LEN, BP_STR_APPEND, BP_TO_S,
+  BP_INT_TO_FLOAT, BP_FLOAT_TO_INT, BP_INT_BIT,
+  BP_STR_GETBYTE, BP_STR_SETBYTE, BP_STR_SUM, BP_STR_SLICE, BP_STR_INCLUDE, BP_STR_END_WITH,
+  BP_STR_DUP, BP_STR_TO_I, BP_STR_MUL, BP_STR_SPLIT, BP_STR_BYTESLICE2,
+  BP_STR_INDEX, BP_STR_GSUB2, BP_STR_FMT,
+  BP_ARR_LEN, BP_ARR_EMPTY, BP_ARR_FIRST, BP_ARR_LAST,
+  BP_ARR_GET, BP_ARR_SET, BP_ARR_PUSH,
+  BP_ARR_CLEAR, BP_ARR_ROTATE_BANG, BP_ARR_FILL, BP_ARR_MUL, BP_ARR_JOIN, BP_ARR_CONCAT, BP_ARR_SLICE_BANG2,
+  BP_HASH_LEN, BP_HASH_EMPTY, BP_HASH_GET, BP_HASH_SET, BP_HASH_HAS_KEY,
+  BP_FIBER_RESUME,
+  BP_KERNEL_PUTS, BP_KERNEL_P, BP_KERNEL_PRINT, BP_KERNEL_RAISE, BP_KERNEL_ABORT,
+  BP_ZERO_TEMPLATE
+} BopPrim;
+
+/* Layer 1 Math module primitive IDs for plain float-returning Math.* calls. */
+typedef enum {
+  BMATH_NONE = 0,
+  BMATH_SQRT, BMATH_SIN, BMATH_COS, BMATH_TAN,
+  BMATH_ASIN, BMATH_ACOS, BMATH_ATAN,
+  BMATH_SINH, BMATH_COSH, BMATH_TANH,
+  BMATH_ASINH, BMATH_ACOSH, BMATH_ATANH,
+  BMATH_EXP, BMATH_CBRT, BMATH_EXPM1, BMATH_LOG1P,
+  BMATH_ERF, BMATH_ERFC, BMATH_GAMMA,
+  BMATH_LOG, BMATH_LOG2, BMATH_LOG10,
+  BMATH_ATAN2, BMATH_HYPOT, BMATH_LOG_BASE
+} BopMathOp;
+enum {
+  BOP_EFF_NO_GC        = 1u, /* proved allocation- and GC-free (verified by bop_check_contracts) */
+  BOP_EFF_PROTECT_RECV = 2u, /* caller must root receiver across call */
+  BOP_EFF_PROTECT_ARG0 = 4u, /* caller must root arg0 across call */
+  BOP_EFF_RECV_CSTR    = 8u  /* BOPE_TEMPLATE $r on TY_STRING expects const char * */
+};
+
 typedef struct BuiltinOp {
   TyKind recv;            /* receiver kind the row applies to */
   const char *name;
@@ -308,6 +350,8 @@ typedef struct BuiltinOp {
                              (io/console), or NULL for the core's: the row
                              answers only where the program has it
                              (sp_feature_enabled) */
+  BopPrim prim;           /* Layer 1 primitive ID, or BP_NONE */
+  unsigned char eff_flags;/* BOP_EFF_* GC / operand-survival / CSTR flags */
 } BuiltinOp;
 
 /* The row answers for a boxed (poly) receiver too, behind a run-time class
@@ -819,6 +863,7 @@ int bop_runtime_callback(const char *name);
 #define BOP_ENV      ((TyKind)-10)  /* ENV's methods (`ENV["HOME"]`) */
 #define BOP_FILETEST ((TyKind)-11)  /* FileTest's path tests */
 #define BOP_BOXED_FALLBACK ((TyKind)-12)  /* boxed helpers reached after earlier call routes */
+#define BOP_POLY_BINOP ((TyKind)-13)  /* boxed binary operator descriptors for Layer 2 (inert to legacy inference/codegen) */
 
 typedef enum {
   BSH_PURE = 1,   /* keeps none of its arguments; answers no value it was handed
@@ -1025,24 +1070,17 @@ int iter_shape_count(TyKind rt, const char *nm, int argc, TyKind *elem, int *has
    overrides an eligible row with a different answer. Prints a
    "plan-check: iter-row-error" line per fault. */
 void iter_rows_check(void);
-
-/* Layer 1 Math module primitive IDs for plain float-returning Math.* calls. */
-typedef enum {
-  BMATH_NONE = 0,
-  BMATH_SQRT, BMATH_SIN, BMATH_COS, BMATH_TAN,
-  BMATH_ASIN, BMATH_ACOS, BMATH_ATAN,
-  BMATH_SINH, BMATH_COSH, BMATH_TANH,
-  BMATH_ASINH, BMATH_ACOSH, BMATH_ATANH,
-  BMATH_EXP, BMATH_CBRT, BMATH_EXPM1, BMATH_LOG1P,
-  BMATH_ERF, BMATH_ERFC, BMATH_GAMMA,
-  BMATH_LOG, BMATH_LOG2, BMATH_LOG10,
-  BMATH_ATAN2, BMATH_HYPOT, BMATH_LOG_BASE
-} BopMathOp;
-
+/* Verify BuiltinOp BP_ZERO_TEMPLATE placeholder hygiene and BOP_EFF_NO_GC
+   runtime helper allowlist. Returns 0 on pass, >0 fault count on failure. */
+int bop_check_contracts(void);
+/* Does any BuiltinOp row (across all builtin receiver families, including
+   Proc, Process::Tms, Method, etc.) carry selector `name`? */
+int bop_has_name(const char *name);
 /* Single Layer 1 catalog for plain float-returning Math.* operations, shared
-   by analyze_infer.c and codegen_call_module.c. Pass argc < 0 to match any
-   arity (type inference). */
+   by analyze_infer.c, call_plan.c, legacy codegen_call_module.c, and lir_emit.c.
+   Pass argc < 0 to match any arity (type inference). */
 BopMathOp bop_math_lookup(const char *name, int argc);
 const char *bop_math_c_fn(BopMathOp op);
+int bop_math_may_raise(BopMathOp op);
 
 #endif

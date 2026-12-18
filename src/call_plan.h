@@ -340,6 +340,14 @@ CallPlan cplan_send_arm(Compiler *c, int id);
 CallPlan cplan_exception_render(Compiler *c, int id, int ci);
 CallPlan cplan_user(Compiler *c, int id);
 int cplan_method_value_read(Compiler *c, int mi); /* may anything read def mi's value */
+/* True when cp is an unguarded direct call to a single plain user method. */
+static inline int cplan_is_plain_direct(const CallPlan *cp) {
+  return cp && cp->dispatch == CP_DIRECT && cp->mi >= 0 &&
+         !cp->delegate && !cp->delegate_undef && !cp->method_call &&
+         !cp->answers_receiver && !cp->vis_cell && !cp->closed &&
+         !cp->absent && !cp->by_name &&
+         (cp->via == UC_INST || cp->via == UC_TOP || cp->via == UC_INCLUDED || cp->via == UC_CMETH);
+}
 /* The program's def a builtin's wrapper, method mi, stands for in place of
    the builtin where its Method is made (a reopen's def of the name), -1
    where it stands for the builtin, -2 where the record cannot tell */
@@ -734,7 +742,7 @@ typedef enum {
   CP_PUSH_LIFT_LITERAL, /* typed Array literal pushed a heterogeneous element */
   CP_PUSH_SPECIAL       /* multi-arg, splat, block, ptr-array, or fresh-widened receiver */
 } ArrayPushKind;
-ArrayPushKind cplan_array_push(Compiler *c, int id, TyKind rt);
+ArrayPushKind cplan_array_push(Compiler *c, int id, TyKind rt, const struct BuiltinOp *row);
 /* The boxed display or Symbol fallback when it can answer the given slot. */
 const struct BuiltinOp *cplan_boxed_fallback_row(Compiler *c, int id, const char *name, TyKind slot, int *argc);
 /* The boxed receiver of a call that can use builtin display bytes at an
@@ -1276,8 +1284,15 @@ typedef struct {
   unsigned is_struct:1; /* Struct / Data record class */
   unsigned is_exc:1;    /* user exception subclass */
   unsigned is_module:1; /* module (not instantiable via Class#new) */
+  unsigned direct_new:1;/* plain heap sp_<Cls>_new(...) (CK_OBJECT + CTOR_NEW, no record/data/value/native/embedded subclass) */
 } CtorPlan;
 CtorPlan cplan_ctor(Compiler *c, int id, int ci, int allow_reopen_builtin);
+/* If call site `id` is a plain, public, direct `sp_<Cls>_new(...)` call for
+   an ordinary heap-allocated user class (no user `def self.new`, custom
+   `allocate`, runtime-hooked/struct/data/value/native/exception/reopened
+   builtin class, and `CTOR_NEW` run plan), returns the class index >= 0 and
+   populates *out (if non-NULL). Otherwise returns -1. */
+int cplan_direct_new(Compiler *c, int id, CtorPlan *out);
 /* The ar = -1 (`*r, **k`) version entry for class ci's initialize, if one was
    built (used by boxed Data#with dispatch); -1 if none. */
 int cplan_init_poly_entry(Compiler *c, int ci);
@@ -2941,8 +2956,13 @@ int cplan_kernel_owned(Compiler *c, int id, int iec, int emc);
 int cplan_kernel_owned_in_tree(Compiler *c, int id);
 /* Does the self the code names explicitly undefine receiverless call id on its
    chain so it raises NoMethodError / hits method_missing instead of reaching
-   Kernel? Shared by cplan_kernel_fn and the output/kernel emitters. */
+   Kernel? Shared by cplan_kernel_fn, legacy output/kernel emitters, and LIR lowering. */
 int cplan_kernel_undef_at(Compiler *c, int id, int iec, int emc);
+/* Shared Layer 1 oracle: 1 iff receiverless call id (`puts`, `p`, etc.) in
+   emitting class emc (-1 for top-level/non-class) is guaranteed to invoke
+   unredirected Kernel output (no user override, no undef, no IO subclass,
+   no $stdout reassignment, no main-chain override/stop). */
+int cplan_kernel_io_plain(Compiler *c, int id, const char *nm, int emc);
 /* Does Kernel's conversion `name` (Integer, Float, ...) answer a call whose receiver has type rt: an object of the
    program whose chain defines no method of the name, or a nil, boxed or untyped receiver where no class of the
    program and no top-level def defines it (for a send, which reaches private methods: no top-level def does)?
@@ -3627,6 +3647,7 @@ typedef struct {
   int         vcid;
   int         mi;              /* CVR_ROOT: closed root method scope id */
   int         protected_guard; /* runtime protected-self owner class id, or -1 */
+  int         vis_guarded;     /* 1: call visibility guarded by a runtime vis cell */
   int         at_main;
   int         plain;
   int         vrecv;
@@ -3734,5 +3755,237 @@ int cplan_builtin_inspect_hook(Compiler *c, int core_slot);
 CplanClassHook cplan_exc_text_hook(Compiler *c, int i, int want_message);
 int cplan_struct_default_cmethod(Compiler *c, int cid, const char *name);
 int cplan_class_answers_universal(Compiler *c, int k, const char *name);
+
+/* Layer 1 inline builtin iterator plan (D5): resolves builtin block-driving
+   iterators (`Integer#times`/`upto`/`downto`, `Array#each`/`each_with_index`/
+   `map`/`select`/`reject`/`any?`/`all?`/`none?`, and inline `Range` forms)
+   with full override, visibility, and arity checks so Layer 2 never matches
+   method names or class names directly. */
+typedef enum {
+  IP_NONE = 0,
+  IP_TIMES,          /* Integer#times { |i| ... } -> recv */
+  IP_UPTO,           /* Integer#upto(hi) { |i| ... } -> recv */
+  IP_DOWNTO,         /* Integer#downto(hi) { |i| ... } -> recv */
+  IP_STEP,           /* Integer#step(hi, pos_step_lit) { |i| ... } -> recv */
+  IP_RANGE_EACH,     /* (lo..hi).each { |i| ... } -> recv (stmt only) */
+  IP_RANGE_MAP,      /* (lo..hi).map / collect { |i| ... } -> Array */
+  IP_RANGE_SELECT,   /* (lo..hi).select / filter { |i| ... } -> Array */
+  IP_RANGE_REJECT,   /* (lo..hi).reject { |i| ... } -> Array */
+  IP_RANGE_ANY,      /* (lo..hi).any? { |i| ... } -> bool */
+  IP_RANGE_ALL,      /* (lo..hi).all? { |i| ... } -> bool */
+  IP_RANGE_NONE,     /* (lo..hi).none? { |i| ... } -> bool */
+  IP_ARRAY_EACH,     /* Array#each { |x| ... } -> recv */
+  IP_ARRAY_EACH_INDEX, /* Array#each_index { |i| ... } -> recv */
+  IP_ARRAY_EWI,      /* Array#each_with_index { |x, i| ... } -> recv */
+  IP_ARRAY_MAP,      /* Array#map / collect { |x| ... } -> Array */
+  IP_ARRAY_SELECT,   /* Array#select / filter { |x| ... } -> Array */
+  IP_ARRAY_REJECT,   /* Array#reject { |x| ... } -> Array */
+  IP_ARRAY_ANY,      /* Array#any? { |x| ... } -> bool */
+  IP_ARRAY_ALL,      /* Array#all? { |x| ... } -> bool */
+  IP_ARRAY_NONE,     /* Array#none? { |x| ... } -> bool */
+  IP_ARRAY_SUM,      /* Array#sum { |x| ... } -> int */
+} IterPlanKind;
+
+typedef struct {
+  IterPlanKind kind;
+  const char *written_name;  /* written selector for nil-receiver diagnostics */
+  TyKind ret_arr_ty;         /* result array type for map/select/reject, or acc type for sum */
+  int range_node;            /* NK_RangeNode id for IP_RANGE_*, else -1 */
+  int range_excl;            /* 1 for `...`, 0 for `..` */
+  long long step_val;        /* positive literal step for IP_STEP */
+  int ewi_recv_node;         /* receiver expr node for desugared __enum_each_with_index__N(arr), else -1 */
+} IterPlan;
+
+int cplan_range_each_reopened(Compiler *c, int id);
+int cplan_range_each_overridden(Compiler *c, int id);
+int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);
+
+/* Layer 1 instance class-tag switch plan for plain heap object hierarchies
+   (CP_SWITCH / CP_PER_ARM with UC_INST): enumerates reachable concrete
+   descendants whose implementation differs from the base default_mi.
+   The caller frees out->arms. */
+typedef struct {
+  int cls;
+  int mi;
+  int def_cls;
+} CplanInstSwitchArm;
+
+typedef struct {
+  int default_mi;
+  int default_def_cls;
+  int n;
+  CplanInstSwitchArm *arms;
+} CplanInstSwitch;
+
+int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
+                      int allow_private, CplanInstSwitch *out);
+
+/* Layer 1 plain attribute reader/writer field access plan (attr_reader,
+   attr_writer, attr_accessor, Struct/Data members) on a typed user object
+   with no overriding `def` in the class or any reachable descendant. */
+typedef struct {
+  int recv_cid;
+  int owner_cid;
+  int ivar_idx;
+  const char *ivar_name;       /* "@foo" */
+  TyKind slot_ty;
+  unsigned char slot_handle;
+  unsigned char is_write;
+  unsigned char has_nilbit;
+  unsigned char check_frozen;
+  unsigned char needs_set_mark;
+  unsigned char has_dyn_cls;
+} CplanAttrAccess;
+
+int cplan_attr_access(Compiler *c, int id, int cid, const char *name,
+                      int is_write, int allow_private, CplanAttrAccess *out);
+
+/* Layer 1 oracle: 1 iff call `id` (`==` or `!=`) on plain heap object class
+   `cid` is guaranteed to run BasicObject's pointer-identity comparison
+   (no user override, no Struct/Data value equality, no descendant override). */
+int cplan_obj_identity_eq(Compiler *c, int id, int cid, int allow_private, int *is_ne_out);
+
+/* Layer 1 oracle: 1 iff NilClass's builtin behavior for `name` (notably `==`,
+   `!=`, `nil?`, `!`) is altered by an undef_method on NilClass/Object/BasicObject
+   or by a NilClass#== override when calling `!=`. */
+int cplan_nil_builtin_altered(Compiler *c, int id, const char *name);
+
+/* Layer 1 Math module float-returning call plan (`Math.sqrt`, `Math.sin`, etc.). */
+typedef struct {
+  BopMathOp op;
+  unsigned char argc;
+  unsigned char may_raise;
+} CplanMathCall;
+
+int cplan_math_call(Compiler *c, int id, int argc, CplanMathCall *out);
+int cplan_math_const(Compiler *c, int id, double *val_out);
+int cplan_fiber_yield(Compiler *c, int id, int argc);
+void cplan_nil_class_val(const Compiler *c, int *id_out, const char **name_out);
+
+typedef enum {
+  CPI_NONE = 0,
+  CPI_INT,       /* sp_poly_index_int(recv, idx) -> TY_INT scalar */
+  CPI_OINT,      /* sp_poly_index_oint(recv, idx) -> TY_INT RK_OPT */
+  CPI_ARR_AON,   /* sp_poly_arr_get_aon(recv, idx) -> RK_BOXED (non-GC) */
+  CPI_ARR_HASH,  /* sp_poly_arr_get_hash(recv, idx) -> RK_BOXED */
+  CPI_ARR_AON_OPT,  /* optional int idx: nil -> index_poly(nil), else aon */
+  CPI_ARR_HASH_OPT, /* optional int idx: nil -> index_poly(nil), else hash */
+  CPI_SLICE2     /* sp_poly_slice(recv, a0, a1) -> RK_BOXED (with hash 2-arg guard) */
+} CplanPolyIndexKind;
+int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out);
+int cplan_call_target_direct(Compiler *c, int tid, int rcid, const char *name);
+
+/* Layer 1 Array.new constructor plan, shared by legacy codegen and LIR. */
+typedef enum {
+  ANP_NONE = 0,
+  ANP_EMPTY,       /* Array.new() */
+  ANP_SIZE_NIL,    /* Array.new(n) where n is non-big scalar TY_INT */
+  ANP_SIZE_FILL,   /* Array.new(n, val) where n is non-big scalar TY_INT */
+  ANP_SIZE_BLOCK   /* Array.new(n) { |i| ... } where n is non-big scalar TY_INT */
+} ArrayNewKind;
+
+typedef struct {
+  ArrayNewKind kind;
+  TyKind arr_ty;   /* TY_INT_ARRAY, TY_FLOAT_ARRAY, TY_STR_ARRAY, TY_POLY_ARRAY */
+  int size_node;   /* -1 for ANP_EMPTY */
+  int fill_node;   /* -1 unless ANP_SIZE_FILL */
+  int block_node;  /* -1 unless ANP_SIZE_BLOCK */
+} ArrayNewPlan;
+
+int cplan_array_new(Compiler *c, int id, ArrayNewPlan *out);
+
+/* Layer 1 oracle for `case pred when Cls ...`: resolves a plain user-class
+   constant `when` condition to all concrete class IDs it matches (itself +
+   descendants) when Module#=== / Class#=== / Cls.=== is unmodified.
+   Returns number of class IDs written to cids_out (<= max_cids), or 0 if not
+   eligible for static class-id switch dispatch. */
+int cplan_case_class_arm(Compiler *c, int site_id, int cond_id,
+                         int *cids_out, int max_cids);
+
+/* Layer 1 oracle: 1 iff boxed `==` / `!=` at call `id` can use `sp_poly_eq`
+   directly (no core ==/!= override or undef, no custom != when is_ne, Bool result). */
+int cplan_poly_eq_plain(Compiler *c, int id, int is_ne);
+
+/* Layer 1 oracle: 1 iff boxed binary op (`+`..`>>`) at call `id` can dispatch
+   directly to `sp_poly_<op>(a, b)` (no user/core override, undef, coerce, <=>,
+   to_int/to_str/to_ary, method_missing, blank slate, or container subclass). */
+int cplan_poly_binop_plain(Compiler *c, int id, const char *op);
+
+/* Layer 1 oracle: 1 iff boxed `to_s` at call `id` can dispatch directly to
+   `sp_poly_as_strbuf(sp_poly_to_s_box(a))` (no user/core override or undef). */
+int cplan_poly_to_s_plain(Compiler *c, int id);
+
+/* Layer 1 oracle: 1 iff bare `raise` / `raise str` at call `id` in enclosing
+   class `emc` resolves directly to Kernel#raise with unmodified RuntimeError /
+   StandardError / Exception constructors. */
+int cplan_kernel_raise_plain(Compiler *c, int id, const char *nm, int emc);
+
+/* Layer 1 oracle: 1 iff 2-arg `raise BuiltinExc, str` at call `id` can raise
+   the builtin exception class directly (unmodified initialize/new/exception). */
+int cplan_kernel_raise_cls(Compiler *c, int id, const char *nm, int emc,
+                           int cls_node, const char **cls_name_out);
+
+/* Layer 1 oracle for `x.is_a?(Cls)` / `x.kind_of?(Cls)`. */
+typedef enum {
+  CISA_NONE = 0,
+  CISA_USER_CIDS,  /* plain user class hierarchy -> cls_id list */
+  CISA_CORE        /* core class (Integer/Float/Numeric/String/Symbol/Array/Hash/Bool/Nil/Object) */
+} CplanIsAKind;
+
+typedef struct {
+  CplanIsAKind kind;
+  int core;        /* CORE_* enum value when kind == CISA_CORE */
+  int ncids;
+  int cids[64];
+} CplanIsA;
+
+int cplan_is_a(Compiler *c, int id, int arg_node, CplanIsA *out);
+
+/* Layer 1 oracle for 0-arg attr_reader dispatch on a boxed TY_POLY receiver
+   when only plain heap user classes answer `name` via attr_reader/Struct/Data. */
+typedef struct {
+  int cid;
+  CplanAttrAccess aa;
+} CplanPolyAttrArm;
+
+typedef struct {
+  int n;
+  CplanPolyAttrArm arms[32];
+} CplanPolyAttr;
+
+int cplan_poly_attr_dispatch(Compiler *c, int id, const char *name, CplanPolyAttr *out);
+
+/* Layer 1 oracle: 1 iff ConstantPathNode `id` has a pure static constant-path
+   ancestor chain (no dynamic parents, no value-holding constant parents, no
+   builtin/FFI/Errno paths, no raising segments) and resolves to a leaf slot. */
+int cplan_const_path_plain_slot(Compiler *c, int id);
+
+/* Layer 1 oracle: 1 iff scope `mi` is proved never to allocate or trigger GC
+   on any non-raising execution path (whole-program fixpoint, conservative). */
+int cplan_scope_no_gc(Compiler *c, int mi);
+
+/* Layer 1 oracle: 1 iff constant `cv` is initialized once at top level and
+   never reassigned, so its `cst_*` global permanently roots its value. */
+int cplan_const_is_immortal(Compiler *c, const LocalVar *cv);
+
+/* Layer 1 oracle: 1 iff ivar `iv_idx` on class `cid` is only ever written
+   inside `initialize` (never overwritten in any other method, attr_writer,
+   instance_variable_set, or dynamic send) and `in_scope` is not `initialize`,
+   so on SA_SELF_PTR, `self` permanently roots `self->iv_*`. */
+int cplan_ivar_is_immortal(Compiler *c, const Scope *in_scope, int cid, int iv_idx);
+
+/* Layer 1 oracle: 1 iff `while i < bound ... i += 1` can be lowered as a
+   1024-iteration chunked outer/inner loop with the signal poll outside the
+   inner hot loop (no mutations to `i` or `bound` inside the body before step). */
+typedef struct {
+  int iv_node;
+  int bound_node;
+} CplanWhileChunk;
+
+int cplan_while_counted_chunk(Compiler *c, int while_id, CplanWhileChunk *out);
+
+static inline int cplan_scope_is_init(const Scope *s) {
+  return !s || !s->name || sp_streq(s->name, "initialize");
+}
 
 #endif

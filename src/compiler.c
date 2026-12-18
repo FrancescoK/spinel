@@ -8494,6 +8494,18 @@ int comp_class_is_module(Compiler *c, const ClassInfo *ci) {
   return class_def_is_module(c->nt, ci->def_node);
 }
 
+/* True when class cid has the ordinary heap-object C struct layout (not a
+   value type, singleton, module, native/IO/Array/Exception subclass). */
+int comp_class_is_plain_heap_obj(const Compiler *c, int cid) {
+  if (!c || cid < 0 || cid >= c->nclasses) return 0;
+  const ClassInfo *ci = &c->classes[cid];
+  return !ci->is_value_type && !ci->is_singleton_of &&
+         !comp_class_is_module((Compiler *)c, ci) &&
+         !ci->is_native_class && ci->nsub_root <= 0 && ci->ary_root <= 0 &&
+         !io_family_class((Compiler *)c, cid) &&
+         !class_is_exc_subclass((Compiler *)c, cid);
+}
+
 int scope_is_initialize(const Scope *s) {
   if (s->class_id < 0 || s->is_cmethod || !s->name) return 0;
   const char *u = comp_scope_user_name(s);

@@ -4476,6 +4476,7 @@ SP_COLD sp_RbVal sp_poly_arr_get_typed(sp_RbVal a, sp_int i) { a = sp_arr_res(a)
 }
 
 SP_COLD void sp_raise_frozen_obj(sp_RbVal v, const char *what) {
+  sp_lir_nogc_clear();
   SP_GC_ROOT_RBVAL(v);
   what = sp_frozen_what(v, what);
   SP_GC_ROOT_STR(what);
@@ -5075,6 +5076,8 @@ sp_RbVal sp_poly_arr_get_aon_cold(sp_RbVal a, sp_int i) { a = sp_arr_res(a);
 }
 
 sp_RbVal sp_poly_arr_get_hash_cold(sp_RbVal a, sp_int i) {
+  SP_GC_SAVE();
+  SP_GC_ROOT_RBVAL(a);
   /* a Range has no #[]: it read as an empty collection's nil */
   if (a.tag == SP_TAG_OBJ && (a.cls_id == SP_BUILTIN_RANGE || a.cls_id == SP_BUILTIN_FLOAT_RANGE || a.cls_id == SP_BUILTIN_STR_RANGE))
     sp_raise_poly_nomethod("[]", a);

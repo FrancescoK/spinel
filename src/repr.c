@@ -873,18 +873,6 @@ TyKind repr_opt_kind(const Compiler *c, int node) {
   return r.kind == RK_OPT ? r.as_ty : TY_UNKNOWN;
 }
 
-ArrayPushPlan repr_array_push(TyKind array, Repr value) {
-  TyKind t = value.as_ty, elem = ty_array_elem(array);
-  ArrayPushInput how;
-  if (array == TY_POLY_ARRAY) how = AP_BOX;
-  else if (value.kind == RK_BOXED || ty_is_array(t) || ty_is_obj_array(t) ||
-           ty_is_hash(t) || ty_is_object(t)) how = AP_CHECK;
-  else if (value.untyped || t == TY_UNKNOWN) how = AP_UNRESOLVED;
-  else if (ty_is_int_or_float(elem) && (ty_is_nil_or_void(t) || value.kind == RK_OPT)) how = AP_OPTIONAL;
-  else how = AP_HOLD;
-  return (ArrayPushPlan){ array, elem, how };
-}
-
 int repr_has_opt(const Compiler *c, int node) {
   return node >= 0 && (nt_kind(c->nt, node) == NK_NilNode || repr_opt_kind(c, node) != TY_UNKNOWN);
 }
@@ -1935,8 +1923,9 @@ Repr repr_of_slot(const Compiler *c, const LocalVar *lv) {
   r.handle = repr_storage_is_handle(r.as_ty);
   ReprKind k = repr_slot_kind(c, lv);
   if (k == RK_OPT) r.may_nil = 1;
-  /* a `||=` can read the slot before any write: nil until then */
-  if (lv->or_written) r.may_nil = 1;
+  /* a `||=` can read the slot before any write, and a parameter with
+     nil_passed/box_nullable/maybe_unset can arrive nil even when stored as a pointer */
+  if (lv->or_written || lv->nil_passed || lv->box_nullable || lv->maybe_unset) r.may_nil = 1;
   /* a pointer slot that can hold nil (repr_may_nil) */
   if (repr_may_nil(r.as_ty, lv->obj_may_nil)) r.may_nil = 1;
   repr_slot_storage(&r, lv);
@@ -2236,22 +2225,25 @@ ScopeParams repr_scope_params(const Compiler *c, int si) {
   int pn = s->def_node >= 0 ? nt_ref(c->nt, s->def_node, "parameters") : -1;
   if (pn >= 0 && nt_kind(c->nt, pn) == NK_ParametersNode) {
     const int *rq = nt_arr(c->nt, pn, "requireds", &sp.nreq);
-    nt_arr(c->nt, pn, "optionals", &sp.nopt);
+    const int *op = nt_arr(c->nt, pn, "optionals", &sp.nopt);
     nt_arr(c->nt, pn, "posts", &sp.npost);
     nt_arr(c->nt, pn, "keywords", &sp.nkw);
     sp.has_rest = nt_ref(c->nt, pn, "rest") >= 0;
     sp.has_kwrest = nt_ref(c->nt, pn, "keyword_rest") >= 0;
     has_block_node = nt_ref(c->nt, pn, "block") >= 0;
-    if (sp.nopt == 0 && sp.npost == 0 && sp.nkw == 0 &&
+    if (sp.npost == 0 && sp.nkw == 0 &&
         !sp.has_rest && !sp.has_kwrest && !has_block_node) {
       for (int i = 0; i < sp.nreq; i++)
         if (nt_kind(c->nt, rq[i]) != NK_RequiredParameterNode) { has_destruct = 1; break; }
+      for (int i = 0; i < sp.nopt && !has_destruct; i++)
+        if (nt_kind(c->nt, op[i]) != NK_OptionalParameterNode) { has_destruct = 1; break; }
     }
   }
-  sp.plain_positional = (unsigned)(s->def_node >= 0 && s->rest_idx < 0 && s->kwrest_idx < 0 &&
-                                   sp.nopt == 0 && sp.npost == 0 && sp.nkw == 0 &&
-                                   !sp.has_rest && !sp.has_kwrest && !has_block_node &&
-                                   !has_destruct && sp.nreq == s->nparams);
+  sp.positional_opt = (unsigned)(s->def_node >= 0 && s->rest_idx < 0 && s->kwrest_idx < 0 &&
+                                 sp.npost == 0 && sp.nkw == 0 &&
+                                 !sp.has_rest && !sp.has_kwrest && !has_block_node &&
+                                 !has_destruct && sp.nreq + sp.nopt == s->nparams);
+  sp.plain_positional = (unsigned)(sp.positional_opt && sp.nopt == 0);
   return sp;
 }
 
@@ -2265,6 +2257,8 @@ ScopeAbi repr_scope_abi(Compiler *c, int si) {
   abi.ret_void = !is_scalar_ret(abi.ret.as_ty);
   abi.has_blk_param = (unsigned)(s->blk_param && s->blk_param[0] && !s->yields);
   abi.params = repr_scope_params(c, si);
+  abi.plain_positional = abi.params.plain_positional;
+  abi.has_synth_self = (unsigned)(s->nparams > 0 && s->pnames[0] && sp_streq(s->pnames[0], "__self"));
   if (s->is_cmethod) {
     if (cmethod_takes_self_cls(c, s)) {
       abi.takes_self_cls = 1;
