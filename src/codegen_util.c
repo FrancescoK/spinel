@@ -3867,7 +3867,7 @@ void emit_const_flag_set(const LocalVar *lv, const char *key, Buf *b, int indent
 /* The name CRuby shows for the constant node id reads: a path as written, a
    bare name qualified by the class it is written in. A collision-qualified
    key (Outer__Inner) shows its leaf. */
-void const_read_name(Compiler *c, int id, char *out, size_t cap) {
+void const_read_name_in(Compiler *c, int id, int class_body_id, char *out, size_t cap) {
   const NodeTable *nt = c->nt;
   const char *segs[16]; int n = 0;
   for (int k = id; k >= 0 && n < 16; k = nt_kind(nt, k) == NK_ConstantPathNode ? nt_ref(nt, k, "parent") : -1) {
@@ -3886,13 +3886,16 @@ void const_read_name(Compiler *c, int id, char *out, size_t cap) {
   }
   else if (n == 1 && nt_kind(nt, id) != NK_ConstantPathNode) {
     Scope *s = comp_scope_of(c, id);
-    int cls = s && s->class_id >= 0 ? s->class_id : g_cg.self.class_body_id;
+    int cls = s && s->class_id >= 0 ? s->class_id : class_body_id;
     if (cls >= 0 && cls < c->nclasses && class_ruby_name(c, cls)) snprintf(out, cap, "%s::", class_ruby_name(c, cls));
   }
   for (int i = n - 1; i >= 0; i--) {
     size_t l = strlen(out);
     snprintf(out + l, cap - l, "%s%s", segs[i], i ? "::" : "");
   }
+}
+void const_read_name(Compiler *c, int id, char *out, size_t cap) {
+  const_read_name_in(c, id, g_cg.self.class_body_id, out, cap);
 }
 /* The receiver of constant path node id when it is a value (a class held in
    a variable, a call): -1 for a constant or no receiver. */

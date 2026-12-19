@@ -47,8 +47,13 @@ int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
     if (s->kind != desc->kind) continue;
     if (s->kind == HK_CONST) {
       if (s->c_name && desc->c_name && strcmp(s->c_name, desc->c_name) == 0 &&
+          s->const_immortal == desc->const_immortal &&
           ((!s->debug_name && !desc->debug_name) ||
-           (s->debug_name && desc->debug_name && strcmp(s->debug_name, desc->debug_name) == 0)))
+           (s->debug_name && desc->debug_name && strcmp(s->debug_name, desc->debug_name) == 0)) &&
+          ((!s->const_init_guard && !desc->const_init_guard) ||
+           (s->const_init_guard && desc->const_init_guard && strcmp(s->const_init_guard, desc->const_init_guard) == 0)) &&
+          ((!s->const_set_flag && !desc->const_set_flag) ||
+           (s->const_set_flag && desc->const_set_flag && strcmp(s->const_set_flag, desc->const_set_flag) == 0)))
         return i;
       continue;
     }
@@ -64,6 +69,7 @@ int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
   d->ivar_mark = lir_strdup_opt(desc->ivar_mark);
   d->gvar_def_flag = lir_strdup_opt(desc->gvar_def_flag);
   d->const_init_guard = lir_strdup_opt(desc->const_init_guard);
+  d->const_set_flag = lir_strdup_opt(desc->const_set_flag);
   return id;
 }
 
@@ -156,6 +162,7 @@ void lir_func_free(LirFunc *fn) {
     free(fn->slots[i].ivar_mark);
     free(fn->slots[i].gvar_def_flag);
     free(fn->slots[i].const_init_guard);
+    free(fn->slots[i].const_set_flag);
   }
   free(fn->slots);
   for (int i = 0; i < fn->ncallees; i++) {
@@ -925,6 +932,8 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, i
   if (slot_id < 0 || slot_id >= fn->nslots) return "slot descriptor out of range";
   const LirSlotDesc *sl = &fn->slots[slot_id];
   if (sl->idx < 0) return "negative slot index";
+  if (sl->const_set_flag && (sl->kind != HK_CONST || sl->const_immortal))
+    return "const_set_flag invalid for slot";
   switch ((HolderKind)sl->kind) {
     case HK_LOCAL:
       if (sl->idx >= fn->nlocals) return "local slot index out of range";
@@ -942,7 +951,8 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, i
     case HK_GVAR:
       break;
     case HK_CONST:
-      if (is_write) return "cannot store to const slot";
+      if (is_write && (!fn->is_toplevel || !sl->c_name || sl->const_immortal))
+        return "cannot store to const slot";
       break;
     default:
       return "unsupported slot kind";
@@ -1847,6 +1857,8 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
 const char *lir_verify(const LirFunc *fn) {
   if (!fn || fn->nblocks <= 0) return "empty function";
   if (fn->blocks[0].nparams != 0) return "entry block has parameters";
+  if (fn->is_toplevel && (!fn->abi.ret_void || fn->abi.takes_self))
+    return "toplevel must be ret_void with no self";
   int nb = fn->nblocks;
   int *def_bb  = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
   int *def_pos = fn->nvals > 0 ? sp_xmalloc(sizeof(int) * (size_t)fn->nvals) : NULL;
@@ -4399,6 +4411,71 @@ int lir_verify_self_test(void) {
       fails++;
     }
     lir_func_free(fn_ng);
+
+    /* 28: is_toplevel + HK_CONST store verification rules */
+    ScopeAbi tabi;
+    memset(&tabi, 0, sizeof tabi);
+    tabi.ret_void = 1;
+    LirFunc *ft = lir_func_new(NULL, tabi, 0);
+    ft->is_toplevel = 1;
+    LirSlotDesc csd;
+    memset(&csd, 0, sizeof csd);
+    csd.kind = HK_CONST;
+    csd.cid = -1;
+    csd.idx = 0;
+    csd.ty = TY_INT;
+    csd.repr = t_int;
+    csd.c_name = "cst_X";
+    csd.const_set_flag = "cst_X__set";
+    csd.debug_name = "X";
+    int csid = lir_add_slot(ft, &csd);
+    int tb0 = lir_new_block(ft);
+    int tv = lir_new_val(ft, t_int);
+    LirInst *tc = lir_emit(ft, tb0, LIR_CONST_INT, tv, 0);
+    tc->u.i = 42;
+    LirInst *ts = lir_emit(ft, tb0, LIR_STORE_SLOT, -1, 0);
+    ts->u.slot_id = csid;
+    ts->a = tv;
+    ft->blocks[tb0].term.kind = LIR_TERM_RET_VOID;
+    if (lir_verify(ft) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#28a valid toplevel const store rejected)\n");
+      fails++;
+    }
+    ft->is_toplevel = 0;
+    if (!lir_verify(ft)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#28b accepted const store in non-toplevel)\n");
+      fails++;
+    }
+    ft->is_toplevel = 1;
+    ft->slots[csid].const_immortal = 1;
+    if (!lir_verify(ft)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#28c accepted const store to immortal slot)\n");
+      fails++;
+    }
+    ft->slots[csid].const_immortal = 0;
+    ft->abi.ret_void = 0;
+    ft->abi.ret = t_int;
+    if (!lir_verify(ft)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#28d accepted non-void toplevel)\n");
+      fails++;
+    }
+    ft->abi.ret_void = 1;
+    LirSlotDesc bad_ls;
+    memset(&bad_ls, 0, sizeof bad_ls);
+    bad_ls.kind = HK_GVAR;
+    bad_ls.cid = -1;
+    bad_ls.idx = 0;
+    bad_ls.ty = TY_INT;
+    bad_ls.repr = t_int;
+    bad_ls.c_name = "gv_x";
+    bad_ls.const_set_flag = "cst_X__set";
+    int bad_sid = lir_add_slot(ft, &bad_ls);
+    ts->u.slot_id = bad_sid;
+    if (!lir_verify(ft)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#28e accepted const_set_flag on non-HK_CONST)\n");
+      fails++;
+    }
+    lir_func_free(ft);
   }
   return fails;
 }

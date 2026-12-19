@@ -31556,7 +31556,8 @@ int cplan_inst_switch(Compiler *c, int id, int cid, const char *name,
     }
     if (kmi >= c->nscopes || ml.unsure || ml.kind != ML_METHOD ||
         ml.def_class < 0 || ml.def_class >= c->nclasses ||
-        c->scopes[kmi].class_id != ml.def_class) {
+        c->scopes[kmi].class_id != ml.def_class ||
+        cplan_attr_shadows_def(c, id, k, name, ml.def_class)) {
       free(out->arms); out->arms = NULL; out->n = 0;
       return 0;
     }
@@ -33195,4 +33196,99 @@ int cplan_while_counted_chunk(Compiler *c, int while_id, CplanWhileChunk *out) {
   out->iv_node = pre_recv;
   out->bound_node = pav[0];
   return 1;
+}
+
+int cplan_toplevel_decl_noop(Compiler *c, int id, int class_body_id) {
+  if (!c || id < 0) return 0;
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_NONE) return 1;
+  if (k == NK_DefNode) {
+    if (nt_str(nt, id, "sg_activates") ||
+        nt_str(nt, id, "sg_basic_to_a") ||
+        nt_int(nt, id, "sg_needs_self_refused", 0) ||
+        nt_pass_flag(nt, id, NT_PF_SG_UNTRACED_REFUSED))
+      return 0;
+    int rv = nt_ref(nt, id, "receiver");
+    if (class_body_id < 0) return rv < 0;
+    return rv < 0 || nt_kind(nt, rv) == NK_SelfNode;
+  }
+  if (k == NK_AliasMethodNode) {
+    return !nt_str(nt, id, "alias_absent");
+  }
+  if (k == NK_LoadNode) {
+    int f = (int)nt_int(nt, id, "target_file", -1);
+    const char *how = nt_str(nt, id, "how");
+    return !is_load_how_missing(how) && !is_load_how_set(how) &&
+           (f < 0 || prog_defines_only(c, f)) && !prog_load_sets_flag(c, id);
+  }
+  if (k == NK_CallNode && class_body_id >= 0 && class_body_id < c->nclasses) {
+    if (nt_ref(nt, id, "receiver") >= 0 || nt_ref(nt, id, "block") >= 0) return 0;
+    if (nt_int(nt, id, "attr_splat", 0) || nt_int(nt, id, "attr_name", 0) ||
+        nt_int(nt, id, "mixin_class_arg", 0) || nt_int(nt, id, "mixin_const_later", 0) ||
+        nt_str(nt, id, "alias_absent"))
+      return 0;
+    const LocalVar *vg = NULL;
+    int vv = 0, vo = 0, ve = 0;
+    if (cplan_vis_cell_after(c, id, 0, &vg, &vv, &vo, &ve)) return 0;
+    if (prog_stmt_call_executable(c, id, class_body_id)) return 0;
+    const char *cn = nt_str(nt, id, "name");
+    if (!cn) return 0;
+    if (is_attr_reader_family(cn) || is_attr_writer_family(cn) || is_mixin_call(cn))
+      return 1;
+    int vis = visibility_of_name(cn);
+    if (vis > 0 && nt_ref(nt, id, "arguments") < 0) {
+      int wlv = 0;
+      if (vis == BVIS_MODULE_FUNCTION &&
+          (!comp_class_is_module(c, &c->classes[class_body_id]) ||
+           elab_word_singleton(c, id, &wlv) >= 0))
+        return 0;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int cplan_toplevel_class_header_noop(Compiler *c, int id, int *out_ci) {
+  if (!c || id < 0) return 0;
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, id);
+  if (k != NK_ClassNode && k != NK_ModuleNode) return 0;
+  int cp = nt_ref(nt, id, "constant_path");
+  if (cp < 0 || nt_kind(nt, cp) != NK_ConstantReadNode) return 0;
+  if (an_class_presence_write(c, id)) return 0;
+  if (nt_int(nt, id, "class_new_anonymous", 0) == 1) return 0;
+  int sup = nt_ref(nt, id, "superclass");
+  while (sup >= 0) {
+    NodeKind sk = nt_kind(nt, sup);
+    if (!nt_kind_is_constant(sk)) return 0;
+    if (!an_const_effect_runs_nothing(an_const_read_effect(c, sup))) return 0;
+    sup = (sk == NK_ConstantPathNode) ? nt_ref(nt, sup, "parent") : -1;
+  }
+  int ci = elab_header_class(c, id, NULL, NULL);
+  if (ci < 0 || ci >= c->nclasses) return 0;
+  if (out_ci) *out_ci = ci;
+  return 1;
+}
+
+int cplan_attr_shadows_def(Compiler *c, int id, int cid, const char *name, int def_cid) {
+  if (!c || id < 0 || cid < 0 || cid >= c->nclasses || !name) return 0;
+  char base_buf[256];
+  char *wb = setter_base_of(name, base_buf, sizeof base_buf);
+  MethodLookup aml = { .def_class = -1 };
+  int has_attr = wb
+    ? call_attr_target(c, id, cid, wb, CT_ATTR | CT_WRITER, &aml)
+    : call_attr_target(c, id, cid, name, CT_ATTR, &aml);
+  if (wb && wb != base_buf) free(wb);
+  if (!has_attr || aml.def_class < 0 || aml.def_class == def_cid) return 0;
+  /* accessor_chain walks flattened class tables so aml.def_class is normally a
+     class on cid's parent chain; if a module ever appears here, return 1
+     conservatively so the caller declines or routes to attr resolution rather
+     than silently calling a potentially shadowed superclass def. */
+  if (comp_class_is_module(c, &c->classes[aml.def_class])) return 1;
+  for (int k = cid; k >= 0; k = c->classes[k].parent) {
+    if (k == aml.def_class) return 1;
+    if (k == def_cid) return 0;
+  }
+  return 0;
 }

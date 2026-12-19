@@ -3988,4 +3988,22 @@ static inline int cplan_scope_is_init(const Scope *s) {
   return !s || !s->name || sp_streq(s->name, "initialize");
 }
 
+/* Layer 1 oracle: 1 iff statement `id` at top level (class_body_id < 0) or
+   inside a class/module body (class_body_id >= 0) is a pure compile-time
+   declaration no-op emitting zero runtime C code (plain `def`, `alias`,
+   `attr_*`, `include`/`prepend`/`extend`, bare `private`/`public`/`protected`/
+   `module_function` with no runtime visibility/edit/singleton effects). */
+int cplan_toplevel_decl_noop(Compiler *c, int id, int class_body_id);
+
+/* Layer 1 oracle: 1 iff a top-level or nested `class`/`module` node `id` has
+   a pure compile-time header (simple constant name, non-raising constant
+   superclass if any, no class presence store, no anonymous class naming),
+   setting `*out_ci` to its resolved class index. */
+int cplan_toplevel_class_header_noop(Compiler *c, int id, int *out_ci);
+
+/* Layer 1 oracle: 1 iff an attr_reader/attr_writer on `cid` (or an ancestor/
+   included module strictly closer than `def_cid`) shadows an inherited `def`
+   of `name` owned by `def_cid`. */
+int cplan_attr_shadows_def(Compiler *c, int id, int cid, const char *name, int def_cid);
+
 #endif

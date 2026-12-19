@@ -700,6 +700,10 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
         buf_printf(b, "%s = %s;\n", sl->c_name, ra);
         if (sl->gvar_def_flag) buf_printf(b, "  %s = 1;\n", sl->gvar_def_flag);
       }
+      else if (sl->kind == HK_CONST) {
+        buf_printf(b, "%s = %s;\n", sl->c_name, ra);
+        if (sl->const_set_flag) buf_printf(b, "  %s = 1;\n", sl->const_set_flag);
+      }
       else {
         buf_printf(b, "%s = %s;\n", sl->c_name, ra);
       }
@@ -1322,7 +1326,7 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
   unsigned char *dead_hc_load = NULL;
   const LirInst **fused_uw = NULL;
 
-  int has_try = 0, has_chunked_poll = 0, has_loop = 0, arrays_ro = 1;
+  int has_try = 0, has_chunked_poll = 0, has_loop = 0, arrays_ro = 1, emitted_toplevel_exit = 0;
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
     if (bb->term.kind == LIR_TERM_TRY) { has_try = 1; arrays_ro = 0; }
@@ -1373,6 +1377,19 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
         const LirSlotDesc *sl = &fn->slots[sid];
         if ((sl->kind != HK_IVAR && sl->kind != HK_LOCAL && sl->kind != HK_CONST) || sl->const_init_guard)
           continue;
+        if (sl->kind == HK_CONST) {
+          if (fn->is_toplevel) continue;
+          int aliased_wr = 0;
+          for (int w = 0; slot_wr && w < fn->nslots; w++) {
+            if (slot_wr[w] && fn->slots[w].kind == HK_CONST &&
+                fn->slots[w].c_name && sl->c_name &&
+                strcmp(fn->slots[w].c_name, sl->c_name) == 0) {
+              aliased_wr = 1;
+              break;
+            }
+          }
+          if (aliased_wr) continue;
+        }
         int dup = 0;
         for (int k = 0; k < ec.nhc; k++) if (ec.hc_slot[k] == sid) { dup = 1; break; }
         if (!dup) {
@@ -1632,7 +1649,13 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
         buf_puts(b, ";\n");
         break;
       case LIR_TERM_RET_VOID:
-        buf_puts(b, "  return;\n");
+        if (fn->is_toplevel) {
+          buf_puts(b, "  goto _bb_lir_exit;\n");
+          emitted_toplevel_exit = 1;
+        }
+        else {
+          buf_puts(b, "  return;\n");
+        }
         break;
       case LIR_TERM_RAISE:
         if (bb->term.raise_site)
@@ -1693,6 +1716,7 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
     }
     if (bi == shrink_bb) buf_puts(b, "  }\n");
   }
+  if (emitted_toplevel_exit) buf_puts(b, "_bb_lir_exit: ;\n");
 
   free(fused_uw);
   free(dead_hc_load);
@@ -1759,7 +1783,7 @@ static void lir_dump_edge(const LirEdge *e, Buf *b) {
 
 void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
   Scope *s = fn->scope;
-  buf_printf(b, "fn %s(", (c && s) ? mc_method((Compiler *)c, s) : "<anon>");
+  buf_printf(b, "fn %s(", fn->is_toplevel ? "_sp_main_body" : ((c && s) ? mc_method((Compiler *)c, s) : "<anon>"));
   int first = 1;
   if (fn->abi.takes_self && s) {
     buf_printf(b, "self: %s", (c && s->class_id >= 0) ? c->classes[s->class_id].name : "Object");

@@ -3289,4 +3289,172 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v64ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v64gbin], &:read)
   puts "v64_guard_gc2_match=#{v64gout == v64ggc2}"
   puts v64gout
+
+  # v6.5: top-level native LIR lowering (classes, defs, constants, top-level
+  # return + ensure + at_exit epilogue) + opt-default-nil-recv ordering.
+  v65_top_fixture = <<~'RUBY'
+    TOP_BASE = 100
+    TOP_LABEL = "v65"
+
+    module V65Mod
+      def scaled
+        @v * 3
+      end
+    end
+
+    class V65Box
+      include V65Mod
+      SCALE = 3
+      attr_accessor :v
+      def initialize(v)
+        @v = v
+      end
+      def add(a = 1, b = @v)
+        a + b + @v
+      end
+      private
+      def hidden
+        99
+      end
+    end
+
+    def v65_opt_nil(flag, log)
+      o = flag ? V65Box.new(7) : nil
+      o.add((log.push(:arg); 5))
+    end
+
+    if TOP_BASE > 50
+      COND_C = TOP_BASE + 23
+    end
+
+    def v65_arm_atexit
+      at_exit do
+        p [:v65_atexit, $v65_log]
+      end
+    end
+
+    $v65_log = []
+    v65_arm_atexit
+
+    box = V65Box.new(4)
+    sum = 0
+    5.times { |i| sum += i }
+    r1 = v65_opt_nil(true, $v65_log)
+    r2 = begin
+      v65_opt_nil(false, $v65_log)
+    rescue
+      :nme
+    end
+    p [:v65_top, TOP_LABEL, TOP_BASE, COND_C, V65Box::SCALE, box.scaled, sum, r1, r2, $v65_log]
+
+    begin
+      $v65_log.push(:before_ret)
+      return
+    ensure
+      $v65_log.push(:ensure_ran)
+    end
+    $v65_log.push(:unreachable)
+  RUBY
+  v65tsrc = File.join(dir, "v65_top.rb")
+  v65tbin = File.join(dir, "v65_top")
+  File.write(v65tsrc, v65_top_fixture)
+  v65ttrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v65tsrc, "-o", v65tbin, err: [:child, :out]], &:read)
+  v65_top_lir = v65ttrace.lines.any? { |l| l.include?("toplevel <main> entry=_sp_main_body backend=lir") }
+  v65_opt_lir = v65ttrace.lines.any? { |l| l.include?("method v65_opt_nil ") && l.include?("backend=lir") }
+  puts "v65_top_lir=#{v65_top_lir} v65_opt_lir=#{v65_opt_lir}"
+  v65tout = IO.popen([v65tbin], &:read)
+  v65tgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v65tbin], &:read)
+  puts "v65_top_gc2_match=#{v65tout == v65tgc2}"
+  puts v65tout
+
+  # v6.5 negative guards: BEGIN block and executable class-body statement must decline toplevel cleanly.
+  v65_guard_fixture = <<~'RUBY'
+    BEGIN { $v65_order = [:begin] }
+    class V65ExecBody
+      $v65_order.push(:class_body)
+      def self.ok = :ok
+    end
+    $v65_order.push(V65ExecBody.ok)
+    p [:v65_guard, $v65_order]
+  RUBY
+  v65gsrc = File.join(dir, "v65_guard.rb")
+  v65gbin = File.join(dir, "v65_guard")
+  File.write(v65gsrc, v65_guard_fixture)
+  v65gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v65gsrc, "-o", v65gbin, err: [:child, :out]], &:read)
+  v65_guard_legacy = v65gtrace.lines.any? { |l| l.include?("toplevel <main> entry=_sp_main_body backend=legacy") }
+  puts "v65_guard_legacy=#{v65_guard_legacy}"
+  v65gout = IO.popen([v65gbin], &:read)
+  v65ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v65gbin], &:read)
+  puts "v65_guard_gc2_match=#{v65gout == v65ggc2}"
+  puts v65gout
+
+  # v6.5 review regressions: B1 (dropped version-cell conditional def at top-level),
+  # B2 (polymorphic superclass receiver with subclass attr_writer shadowing def,
+  # both CP_DIRECT and CP_SWITCH), and B3 (class-body IntArray const read in loop).
+  v65_rev_fixture = <<~'RUBY'
+    flag = 1 == 1
+    if flag
+      def v65_unused_cond_def
+        1
+      end
+    end
+
+    class V65ArrHost
+      DATA = [10, 20, 30]
+    end
+    sum_c = 0
+    i = 0
+    while i < 3
+      sum_c += V65ArrHost::DATA[i]
+      i += 1
+    end
+
+    class V65DP1
+      def initialize; @z = 0; end
+      attr_reader :z
+      def z=(v); @z = v * 10; end
+    end
+    class V65DM1 < V65DP1
+      attr_writer :z
+    end
+    def v65_set_direct(o, v)
+      o.z = v
+    end
+
+    class V65DP2
+      def initialize; @z = 0; end
+      attr_reader :z
+      def z=(v); @z = v * 10; end
+    end
+    class V65DM2 < V65DP2
+      attr_writer :z
+    end
+    class V65DS2 < V65DP2
+      def z=(v); @z = v * 100; end
+    end
+    def v65_set_switch(o, v)
+      o.z = v
+    end
+
+    m_direct = V65DM1.new
+    m_direct.z = 3
+    a1 = V65DP1.new; v65_set_direct(a1, 3)
+    b1 = V65DM1.new; v65_set_direct(b1, 3)
+    a2 = V65DP2.new; v65_set_switch(a2, 3)
+    b2 = V65DM2.new; v65_set_switch(b2, 3)
+    c2 = V65DS2.new; v65_set_switch(c2, 3)
+    p [:v65_rev, sum_c, m_direct.z, a1.z, a2.z, c2.z]
+  RUBY
+  v65rsrc = File.join(dir, "v65_rev.rb")
+  v65rbin = File.join(dir, "v65_rev")
+  File.write(v65rsrc, v65_rev_fixture)
+  v65rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v65rsrc, "-o", v65rbin, err: [:child, :out]], &:read)
+  v65_rev_top_lir = v65rtrace.lines.any? { |l| l.include?("toplevel <main> entry=_sp_main_body backend=lir") }
+  v65_b2_declined = v65rtrace.lines.any? { |l| l.include?("method v65_set_direct ") && l.include?("backend=legacy") && l.include?("reason=attr-sub-shadow") } &&
+                    v65rtrace.lines.any? { |l| l.include?("method v65_set_switch ") && l.include?("backend=legacy") }
+  puts "v65_rev_top_lir=#{v65_rev_top_lir} v65_b2_declined=#{v65_b2_declined}"
+  v65rout = IO.popen([v65rbin], &:read)
+  v65rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v65rbin], &:read)
+  puts "v65_rev_gc2_match=#{v65rout == v65rgc2}"
+  puts v65rout
 end

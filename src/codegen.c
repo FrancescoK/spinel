@@ -31661,15 +31661,37 @@ char *codegen_program(const NodeTable *nt) {
     }
   }
   else {
-    /* each statement's end is noted, where main_body_split may cut */
     int tb = c->scopes[0].body, tn = 0;
     if (tb >= 0 && nt_kind(c->nt, tb) == NK_StatementsNode) nt_arr(c->nt, tb, "body", &tn);
-    size_t *cuts = (size_t *)sp_xcalloc((size_t)(tn + 1), sizeof(size_t));
-    size_t sbeg = body->len;
-    volatile int ncuts = 0;   /* set under the collect unit's setjmp */
-    EMIT_COLLECT_UNIT(ncuts = emit_top_stmts(c, tb, body, 1, cuts));
-    main_body_split(c, body, main_open, &main_frame_ins, main_dbeg, main_dends, main_ndecl, sbeg, cuts, ncuts);
-    free(cuts);
+    int top_lir_done = 0;
+    if (g_opt_lir || g_dump_lir || g_lir_trace) {
+      const char *top_reason = NULL;
+      if (dedit_on(c) || g_anc_dyn_nev > 0) top_reason = "toplevel-dyn-meta";
+      LirFunc *tlfn = top_reason ? NULL : lir_lower_toplevel(c, &c->scopes[0], tb, &top_reason);
+      if (tlfn) {
+        lir_compute_gc_roots(tlfn);
+        if (g_dump_lir) lir_dump_func(c, tlfn, &lir_dump);
+        if (g_opt_lir) {
+          lir_emit_c(c, tlfn, body);
+          top_lir_done = 1;
+        }
+        lir_func_free(tlfn);
+      }
+      if (g_lir_trace) {
+        fprintf(stderr, "toplevel <main> entry=_sp_main_body backend=%s reason=%s\n",
+                top_lir_done ? "lir" : (top_reason ? "legacy" : "shadow"),
+                top_reason ? top_reason : "-");
+      }
+    }
+    if (!top_lir_done) {
+      /* each statement's end is noted, where main_body_split may cut */
+      size_t *cuts = (size_t *)sp_xcalloc((size_t)(tn + 1), sizeof(size_t));
+      size_t sbeg = body->len;
+      volatile int ncuts = 0;   /* set under the collect unit's setjmp */
+      EMIT_COLLECT_UNIT(ncuts = emit_top_stmts(c, tb, body, 1, cuts));
+      main_body_split(c, body, main_open, &main_frame_ins, main_dbeg, main_dends, main_ndecl, sbeg, cuts, ncuts);
+      free(cuts);
+    }
   }
   free(main_dends);
   /* Run any fire-and-forget threads that never got a turn before the program

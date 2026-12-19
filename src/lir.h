@@ -93,6 +93,7 @@ typedef struct {
   char *ivar_mark;          /* HK_IVAR: optional ivar-defined mark C stmt, or NULL */
   char *gvar_def_flag;      /* HK_GVAR: optional gvdef_<name> C identifier, or NULL */
   char *const_init_guard;   /* HK_CONST: optional sp_init_in_progress_<name> guard, or NULL */
+  char *const_set_flag;     /* HK_CONST: optional cst_<name>__set C identifier for store, or NULL */
   const char *debug_name;   /* Ruby name for --dump-lir / NameError (borrowed) */
 } LirSlotDesc;
 
@@ -329,6 +330,7 @@ typedef struct {
   Scope *scope;           /* borrowed back-reference for lowering/dump only; unused by lir.c core */
   ScopeAbi abi;           /* settled Layer 1 method ABI (self, return Repr, void) */
   unsigned char has_prologue_roots; /* 1 if method prologue already roots self/params/locals */
+  unsigned char is_toplevel; /* 1 for top-level _sp_main_body (RET_VOID jumps to exit label) */
   int n_ensure_slots;     /* count of ensure-state C frame slots (_luwN/_licN/_lrspN) */
   int nlocals;            /* frozen local count for core passes */
   char **local_c_names;   /* [nlocals] frozen C local names (`lv_<renamed>`) */
@@ -402,6 +404,7 @@ int lir_verify_self_test(void);
    On unsupported method, returns NULL and sets *reason_out (if non-NULL).
    On invalid lowered graph, lir_verify_structure()/lir_verify() aborts compilation loudly under --lir. */
 LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out);
+LirFunc *lir_lower_toplevel(Compiler *c, Scope *s, int body_id, const char **reason_out);
 
 #ifdef SPINEL_CODEGEN_INTERNAL_H
 void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b);

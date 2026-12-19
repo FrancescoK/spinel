@@ -1244,6 +1244,7 @@ void effect_view_close(Compiler *c, int v);
    value is. A rescue operand is read so when an exception reaches its
    clause. */
 int const_read_raises(Compiler *c, int id);
+void const_read_name_in(Compiler *c, int id, int class_body_id, char *out, size_t cap);
 void const_read_name(Compiler *c, int id, char *out, size_t cap);
 int const_value_recv(Compiler *c, int id);
 /* The NameError of constant (path) node id, whose lookup the caller knows
