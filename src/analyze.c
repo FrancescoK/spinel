@@ -35278,6 +35278,28 @@ static int alloc_defaults_pure(const NodeTable *nt, int dn) {
   return 1;
 }
 
+/* Can retaining a definition add a call to another body, including
+   through an omitted argument? Use the same proof as for fresh objects. */
+int an_def_value_only(const NodeTable *nt, int def) {
+  int body = nt_ref(nt, def, "body");
+  return alloc_defaults_pure(nt, def) && (body < 0 || alloc_pure_expr(nt, body, NULL, 0));
+}
+
+/* The only call is to the supplied block. As for an_def_value_only,
+   neither the defaults nor the arguments introduce any other calls. */
+int an_def_yields_values(const NodeTable *nt, int def) {
+  int body = nt_ref(nt, def, "body"), n = 0;
+  if (body >= 0 && nt_kind(nt, body) == NK_StatementsNode) {
+    const int *st = nt_arr(nt, body, "body", &n);
+    if (n != 1) return 0;
+    body = st[0];
+  }
+  if (body < 0 || nt_kind(nt, body) != NK_YieldNode || !alloc_defaults_pure(nt, def)) return 0;
+  const int *args = nt_call_args(nt, body, &n);
+  for (int i = 0; i < n; i++) if (!alloc_pure_expr(nt, args[i], NULL, 0)) return 0;
+  return 1;
+}
+
 /* Does the call `nx` on an object of class k just allocated set ivn before
    anything can read it: a send of :initialize whose initialize does, or a
    method of k's whose body starts with a straight line of plain ivar
@@ -52928,6 +52950,7 @@ static void an_phase_pre_fixpoint(Compiler *c) {
      grows. This is where comp_method_in_class / comp_cmethod_in_class are
      hottest (called per node, every fixpoint iteration). */
   elab_mark_versions(c);
+  elab_mark_super_captures(c);
   ver_entries_build(c);
   comp_scope_index_set_frozen(1);
 
