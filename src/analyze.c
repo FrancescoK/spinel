@@ -12734,6 +12734,25 @@ static int bam_synth_wrapper(Compiler *c, int id, const char *bsm, const char *w
 }
 
 static int ts_arg_may_nil(Compiler *c, int a);
+/* A Method that may store an element of another kind (`a.method(:map!)`,
+   `a.method(:fill)`), taken on receiver `r`, a typed Array of kind `rt`. A
+   call in sight widens the receiver by what it stores (iwcu_method_sites);
+   one that is not, a held or passed Method's, stored into a converted copy
+   or raised. The arrays `r` can be are built as the general Array, as for a
+   parameter such a store is made through (widen_arg_array). push, << and
+   []= of an Integer or String Array keep their typed adapters. Returns 1 on a
+   change: the wrapper waits for the receiver's new type. */
+static int bam_widen_stored_array(Compiler *c, int id, int r, TyKind rt) {
+  static const char *const stores[] = { "map!", "collect!", "fill", "replace", "concat", "unshift", "prepend",
+                                        "insert", "append", "<<", "push", "[]=", NULL };
+  if (rt != TY_INT_ARRAY && rt != TY_FLOAT_ARRAY && rt != TY_STR_ARRAY) return 0;
+  if (!sp_streq(nt_str(c->nt, id, "name"), "method")) return 0;
+  const char *sym = method_sym_arg(c, id);
+  if (!sym || (rt != TY_FLOAT_ARRAY && (sp_streq(sym, "push") || sp_streq(sym, "<<") || sp_streq(sym, "[]=")))) return 0;
+  for (int k = 0; stores[k]; k++)
+    if (sp_streq(sym, stores[k])) return widen_arg_array(c, r);
+  return 0;
+}
 static int desugar_builtin_method_obj(Compiler *c) {
   int rebound = 0;
   /* (repin wrappers made in an earlier round whose receiver type settled since) */
@@ -12767,9 +12786,11 @@ static int desugar_builtin_method_obj(Compiler *c) {
   for (int q = 0; q < nmcalls; q++) {
     int id = mcalls[q], r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
     rt_of[q] = bam_prescan_recv_type(c, id, r, &reader_of[q]);
+    if (r >= 0 && bam_widen_stored_array(c, id, r, rt_of[q])) { mcalls[q] = -1; changed = 1; }
   }
   for (int q = 0; q < nmcalls; q++) {
     int id = mcalls[q];
+    if (id < 0) continue;   /* (waits for its receiver's new type) */
     if (nt_kind(nt, id) != NK_CallNode) continue;
     const char *nm = nt_str(nt, id, "name");
     int imcap = nm && sp_streq(nm, "instance_method");
