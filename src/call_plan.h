@@ -4501,9 +4501,16 @@ int cplan_case_class_arm(Compiler *c, int site_id, int cond_id,
    directly (no core ==/!= override or undef, no custom != when is_ne, Bool result). */
 int cplan_poly_eq_plain(Compiler *c, int id, int is_ne);
 
-/* Layer 1 oracle: 1 iff boxed binary op (`+`..`>>`) at call `id` can dispatch
-   directly to `sp_poly_<op>(a, b)` (no user/core override, undef, coerce, <=>,
-   to_int/to_str/to_ary, method_missing, blank slate, or container subclass). */
+/* Layer 1 oracle: 1 iff boxed `case` with all-Integer literal `when` labels at
+   CaseNode `id` can map its boxed subject via `sp_poly_case_int_key` (no core
+   ==/=== override or undef, all user == return Bool). */
+int cplan_poly_case_int_plain(Compiler *c, int id);
+
+/* Layer 1 oracle: 1 iff boxed binary op (`+`..`>>`) at call/op-assign `id` can
+   dispatch directly to `sp_poly_<op>(a, b)` (no core/reopened/cmethod/top-level
+   override, undef, coerce, to_int/to_str/to_ary, method_missing, blank slate,
+   or container subclass; any reachable plain user class defining `op` is
+   verified covered by `sp_user_binop_dispatch` via `cplan_op_hook`). */
 int cplan_poly_binop_plain(Compiler *c, int id, const char *op);
 
 /* Layer 1 oracle: 1 iff boxed `to_s` at call `id` can dispatch directly to

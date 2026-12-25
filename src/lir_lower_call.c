@@ -1776,8 +1776,25 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     if (is_setter) return want_val ? orig_rhs : -1;
     return d;
   }
-  if (cp.dispatch == CP_SWITCH || cp.dispatch == CP_PER_ARM)
+  if (cp.dispatch == CP_SWITCH || cp.dispatch == CP_PER_ARM) {
+    /* Boxed binary operator where Layer 1 cplan_poly_binop_plain / cplan_poly_eq_plain
+       proves every reachable plain user class arm is dispatched by sp_user_binop_dispatch. */
+    if (cp.via == UC_POLY && rv >= 0 && b->fn->vals[rv].repr.kind == RK_BOXED &&
+        ac == 1 && !nt_safe_nav(b->nt, id) && !nt_str(b->nt, id, "vis_enforce") &&
+        !nt_str(b->nt, id, "send_blind")) {
+      const BuiltinOp *prow = bop_find(BOP_POLY_BINOP, nm, 1, 0);
+      if (!prow) prow = bop_find(TY_POLY, nm, 1, 0);
+      if (prow && prow->prim != BP_NONE &&
+          ((prow->prim == BP_EQ || prow->prim == BP_NE)
+             ? cplan_poly_eq_plain(b->c, id, prow->prim == BP_NE)
+             : cplan_poly_binop_plain(b->c, id, prow->name))) {
+        int av0 = lower_val(b, av[0]);
+        if (b->failed || lir_terminated(b)) return -1;
+        return lower_poly_binop(b, id, prow, written_nm, rv, av0);
+      }
+    }
     return lower_call_inst_switch(b, id, rv, written_nm, nm, av, ac, want_val, recv_non_nil);
+  }
   if (cp.dispatch != CP_NONE) return lir_fail(b, "user-dispatch");
 
   /* 2. Array.new / Cls.new(args...) via Layer 1 cplan_array_new / CtorPlan.direct_new. */

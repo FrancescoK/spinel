@@ -151,6 +151,20 @@ static void lir_edge_free(LirEdge *e) {
   e->target = -1;
 }
 
+static void lir_free_block_contents(LirBlock *bb) {
+  free(bb->params);
+  for (int j = 0; j < bb->ninsts; j++) {
+    free(bb->insts[j].args);
+    if (bb->insts[j].op == LIR_POLY_CASE_INT) free(bb->insts[j].u.poly_case.keys);
+  }
+  free(bb->insts);
+  lir_edge_free(&bb->term.edge);
+  lir_edge_free(&bb->term.else_edge);
+  for (int k = 0; k < bb->term.ncases; k++) lir_edge_free(&bb->term.cases[k].edge);
+  free(bb->term.cases);
+  free(bb->term.args);
+}
+
 void lir_func_free(LirFunc *fn) {
   if (!fn) return;
   for (int i = 0; i < fn->nlocals; i++) free(fn->local_c_names[i]);
@@ -180,17 +194,7 @@ void lir_func_free(LirFunc *fn) {
     free(fn->fields[i].c_mark_field);
   }
   free(fn->fields);
-  for (int i = 0; i < fn->nblocks; i++) {
-    LirBlock *bb = &fn->blocks[i];
-    free(bb->params);
-    for (int j = 0; j < bb->ninsts; j++) free(bb->insts[j].args);
-    free(bb->insts);
-    lir_edge_free(&bb->term.edge);
-    lir_edge_free(&bb->term.else_edge);
-    for (int k = 0; k < bb->term.ncases; k++) lir_edge_free(&bb->term.cases[k].edge);
-    free(bb->term.cases);
-    free(bb->term.args);
-  }
+  for (int i = 0; i < fn->nblocks; i++) lir_free_block_contents(&fn->blocks[i]);
   free(fn->blocks);
   free(fn->vals);
   for (int i = 0; i < fn->nowned_strs; i++) free(fn->owned_strs[i]);
@@ -504,6 +508,11 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
                          pk == LIR_PIDX_OINT || pk == LIR_PIDX_ARR_HASH) ? 0 : LIR_PROT_A;
       return ef;
     }
+    case LIR_POLY_CASE_INT:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A;
+      return ef;
     case LIR_MASSIGN_GET:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -580,17 +589,6 @@ int lir_inst_may_gc(const LirFunc *fn, const LirInst *in) {
 }
 
 /* ---- CFG Simplification (Jump Threading & Dead Block Compaction) ---- */
-
-static void lir_free_block_contents(LirBlock *bb) {
-  free(bb->params);
-  for (int j = 0; j < bb->ninsts; j++) free(bb->insts[j].args);
-  free(bb->insts);
-  lir_edge_free(&bb->term.edge);
-  lir_edge_free(&bb->term.else_edge);
-  for (int k = 0; k < bb->term.ncases; k++) lir_edge_free(&bb->term.cases[k].edge);
-  free(bb->term.cases);
-  free(bb->term.args);
-}
 
 static inline int lir_remap_bb(const int *remap, int nb, int id) {
   return (id >= 0 && id < nb) ? remap[id] : id;
@@ -1930,6 +1928,22 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         return "bad poly_index kind";
       }
       return NULL;
+    case LIR_POLY_CASE_INT: {
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "poly_case_int arity error";
+      if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.kind != RK_BOXED)
+        return "poly_case_int repr mismatch";
+      if (in->u.poly_case.nkeys <= 0 || !in->u.poly_case.keys)
+        return "poly_case_int empty keys";
+      for (int ki = 0; ki < in->u.poly_case.nkeys; ki++) {
+        if (in->u.poly_case.keys[ki] == in->u.poly_case.miss)
+          return "poly_case_int miss collides with key";
+        for (int kj = 0; kj < ki; kj++)
+          if (in->u.poly_case.keys[kj] == in->u.poly_case.keys[ki])
+            return "poly_case_int duplicate key";
+      }
+      return NULL;
+    }
     case LIR_MASSIGN_GET:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 || in->u.i < 0)
         return "massign_get arity error";
@@ -3245,6 +3259,7 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
           if (in->u.poly_idx == LIR_PIDX_SLICE2) ma = 1;
           if (in->u.poly_idx == LIR_PIDX_ARR_AON_OPT || in->u.poly_idx == LIR_PIDX_ARR_HASH_OPT) { ma = 1; mb = 1; }
           break;
+        case LIR_POLY_CASE_INT:
         case LIR_ENSURE_ENTER:
           ma = 1;
           break;
@@ -5398,6 +5413,38 @@ static int lir_self_test_part3(void) {
       fails++;
     }
     lir_func_free(fp);
+
+    /* #32: LIR_POLY_CASE_INT verifier checks (valid + miss collision + non-boxed) */
+    LirFunc *fpc = lir_func_new(NULL, v68abi, 0);
+    int bpc = lir_new_block(fpc);
+    int vpbx = lir_new_val(fpc, t_poly);
+    int vpk = lir_new_val(fpc, t_int);
+    lir_emit(fpc, bpc, LIR_CONST_NIL, vpbx, 0);
+    LirInst *ipc = lir_emit(fpc, bpc, LIR_POLY_CASE_INT, vpk, 0);
+    ipc->a = vpbx;
+    ipc->u.poly_case.nkeys = 2;
+    ipc->u.poly_case.keys = sp_xmalloc(sizeof(long long) * 2);
+    ipc->u.poly_case.keys[0] = 0;
+    ipc->u.poly_case.keys[1] = 2;
+    ipc->u.poly_case.miss = 1;
+    fpc->blocks[bpc].term.kind = LIR_TERM_RET;
+    fpc->blocks[bpc].term.ret_val = vpk;
+    if (lir_verify(fpc) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#32a valid poly_case_int rejected: %s)\n", lir_verify(fpc));
+      fails++;
+    }
+    ipc->u.poly_case.miss = 2;
+    if (!lir_verify(fpc)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#32b accepted poly_case_int miss colliding with key)\n");
+      fails++;
+    }
+    ipc->u.poly_case.miss = 1;
+    ipc->a = vpk;
+    if (!lir_verify(fpc)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#32c accepted non-boxed poly_case_int operand)\n");
+      fails++;
+    }
+    lir_func_free(fpc);
   }
   return fails;
 }

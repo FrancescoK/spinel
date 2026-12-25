@@ -181,6 +181,7 @@ typedef enum {
   LIR_FIBER_YIELD,  /* dst: RK_BOXED (or void) = Fiber.yield([a]) */
   LIR_CLASS_OF,     /* dst: TY_CLASS = a.class (u.cls_of nil fallback) */
   LIR_POLY_INDEX,   /* dst = boxed a[int b] (u.poly_idx: int/oint/aon/hash) */
+  LIR_POLY_CASE_INT,/* dst: TY_INT = sp_poly_case_int_key(a: RK_BOXED, u.poly_case) */
   LIR_MASSIGN_GET,  /* dst: RK_BOXED = sp_poly_massign_get(a, u.i) */
   LIR_RANGE_NEW,    /* dst: TY_RANGE = ((sp_Range){ a, b, u.i }) */
   LIR_OBJ_NEW,      /* Cls.new(args...) via fn->ctors[u.ctor_id] */
@@ -276,6 +277,7 @@ typedef struct {
     struct { BopMathOp op; unsigned char may_raise; } math; /* CALL_MATH */
     struct { int nil_cls_id; const char *nil_cls_name; } cls_of; /* CLASS_OF */
     LirPolyIdxKind poly_idx; /* POLY_INDEX */
+    struct { long long *keys; int nkeys; long long miss; } poly_case; /* POLY_CASE_INT */
     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
     int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
     LirCoreCls core_cls;  /* IS_A_CORE: target core class */

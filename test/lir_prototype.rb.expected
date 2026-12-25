@@ -440,3 +440,20 @@ v68_gc2_match=true
 v68_guards_ok=true
 v68_guard_gc2_match=true
 [:v68_guard, true, [:mm, :v68_unknown_for_mm, [7]], :v68_unknown_for_mm, :fe, [:mm, :[], [:title]], "ok", "pre:asub"]
+v610_all_lir=true
+v610_gc2_match=true
+[:v610_bit_int, [8, 14, 6], [12, 0]]
+[:v610_bit_set, [[2], [1, 2, 3], [1, 3]]]
+[:v610_ao_int, [14, 6, false, false, true, true], [8, 0, false, true, false, true]]
+[:v610_ao_set, [1, 2], [2], false, false, true, true]
+[:v610_case, :zero, :small, :small, :small, :neg, :miss, :miss, :miss]
+[:v610_cloop, 21, :v610_bit_ops, 1]
+v610_guards_ok=true
+v610_guard_gc2_match=true
+[:v610_guard, 5, 15, 5, [:hadd, 1, 7], true, 42, true, nil, :te]
+v610_case_guard_declined=true
+v610_case_guard_gc2_match=true
+[:v610_case_eq, :one, :one, :other]
+v610_rev_guards_ok=true
+v610_rev_guard_gc2_match=true
+[:v610_rev_guard, 1, 999, 5, true, true, false, :hit, :hit]

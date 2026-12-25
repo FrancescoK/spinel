@@ -1408,8 +1408,12 @@ static int lower_int_case(LirBuild *b, int id, int want_val) {
     int pv = lower_val(b, pred_n);
     if (b->failed || lir_terminated(b)) return -1;
     Repr pr = b->fn->vals[pv].repr;
+    int poly_pred_val = -1;
     if (all_int && pr.as_ty == TY_INT && pr.kind == RK_OPT) {
       opt_pred_nil_val = pv;
+    }
+    else if (all_int && pr.kind == RK_BOXED && cplan_poly_case_int_plain(b->c, id)) {
+      poly_pred_val = pv;
     }
     else if (pr.as_ty != key_ty || pr.kind != RK_SCALAR) {
       return lir_fail(b, "case-pred-type");
@@ -1438,6 +1442,22 @@ static int lower_int_case(LirBuild *b, int id, int want_val) {
           case_arm[ncase_keys++] = i;
         }
       }
+    }
+    if (poly_pred_val >= 0) {
+      long long miss = 0;
+      for (;;) {
+        int hit = 0;
+        for (int s = 0; s < ncase_keys; s++) if (case_keys[s] == miss) { hit = 1; break; }
+        if (!hit) break;
+        miss++;
+      }
+      switch_val = lir_new_val_ty(b, TY_INT);
+      LirInst *pci = lir_emit(b->fn, b->cur_bb, LIR_POLY_CASE_INT, switch_val, id);
+      pci->a = poly_pred_val;
+      pci->u.poly_case.nkeys = ncase_keys;
+      pci->u.poly_case.keys = sp_xmalloc(sizeof(long long) * (size_t)ncase_keys);
+      memcpy(pci->u.poly_case.keys, case_keys, sizeof(long long) * (size_t)ncase_keys);
+      pci->u.poly_case.miss = miss;
     }
   }
   else {

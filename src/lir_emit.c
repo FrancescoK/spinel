@@ -535,14 +535,19 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
       g_cgp.tu_poly_values = 1;
       buf_printf(b, "%s = %ssp_poly_eq(%s, %s);\n", rd, row->prim == BP_NE ? "!" : "", ra, rb);
       return;
+    case BP_BAND: case BP_BOR: case BP_BXOR: {
+      int bit_op = row->prim == BP_BAND ? 0 : (row->prim == BP_BOR ? 1 : 2);
+      g_cgp.tu_poly_values = 1;
+      buf_printf(b, "%s = sp_poly_bitop(%s, %s, %d);\n", rd, ra, rb, bit_op);
+      return;
+    }
     case BP_ADD:  case BP_SUB:  case BP_MUL:  case BP_DIV:  case BP_MOD:
-    case BP_BAND: case BP_BOR:  case BP_BXOR: case BP_SHL:  case BP_SHR:
+    case BP_SHL:  case BP_SHR:
     case BP_LT:   case BP_LE:   case BP_GT:   case BP_GE: {
       static const struct { BopPrim prim; const char *fn; } poly_ops[] = {
         { BP_ADD,  "sp_poly_add"  }, { BP_SUB,  "sp_poly_sub"  },
         { BP_MUL,  "sp_poly_mul"  }, { BP_DIV,  "sp_poly_div"  },
-        { BP_MOD,  "sp_poly_mod"  }, { BP_BAND, "sp_poly_band" },
-        { BP_BOR,  "sp_poly_bor"  }, { BP_BXOR, "sp_poly_bxor" },
+        { BP_MOD,  "sp_poly_mod"  },
         { BP_SHL,  "sp_poly_shl"  }, { BP_SHR,  "sp_poly_shr"  },
         { BP_LT,   "sp_poly_lt"   }, { BP_LE,   "sp_poly_le"   },
         { BP_GT,   "sp_poly_gt"   }, { BP_GE,   "sp_poly_ge"   }
@@ -1254,6 +1259,24 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
           buf_printf(b, "%s = sp_poly_get_sym(%s, %s);\n", rd, ra, rb);
           break;
       }
+      break;
+    case LIR_POLY_CASE_INT:
+      g_cgp.tu_poly_values = 1;
+      buf_printf(b, "%s = (%s.tag == SP_TAG_INT ? %s.v.i : sp_poly_case_int_key(%s, (const sp_int[]){",
+                 rd, ra, ra, ra);
+      for (int ki = 0; ki < in->u.poly_case.nkeys; ki++) {
+        if (ki) buf_puts(b, ", ");
+        if (in->u.poly_case.keys[ki] == LLONG_MIN)
+          buf_puts(b, "(-9223372036854775807LL - 1)");
+        else
+          buf_printf(b, "%lldLL", in->u.poly_case.keys[ki]);
+      }
+      buf_printf(b, "}, %d, ", in->u.poly_case.nkeys);
+      if (in->u.poly_case.miss == LLONG_MIN)
+        buf_puts(b, "(-9223372036854775807LL - 1)");
+      else
+        buf_printf(b, "%lldLL", in->u.poly_case.miss);
+      buf_puts(b, "));\n");
       break;
     case LIR_MASSIGN_GET:
       g_cgp.tu_poly_values = 1;
@@ -2122,6 +2145,9 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           break;
         case LIR_POLY_INDEX:
           buf_printf(b, "poly_index(%d) v%d, v%d", (int)in->u.poly_idx, in->a, in->b);
+          break;
+        case LIR_POLY_CASE_INT:
+          buf_printf(b, "poly_case_int v%d [%d keys, miss=%lld]", in->a, in->u.poly_case.nkeys, in->u.poly_case.miss);
           break;
         case LIR_MASSIGN_GET:
           buf_printf(b, "massign_get v%d, %lld", in->a, in->u.i);

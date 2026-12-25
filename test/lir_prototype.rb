@@ -1837,9 +1837,11 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v56gbin = File.join(dir, "v56_guard")
   File.write(v56gsrc, v56_guard_fixture)
   v56gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v56gsrc, "-o", v56gbin, err: [:child, :out]], &:read)
-  v56_guards_declined = %w[v56_g_read v56_g_write v56_g_struct_eq v56_g_eq_ov v56_r_comp v56_r_undef].all? do |m|
+  v56_guards_declined = %w[v56_g_read v56_g_write v56_g_struct_eq v56_r_comp v56_r_undef].all? do |m|
     v56gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
-  end && v56gtrace.lines.any? { |l| l.include?("method v56_r_mark ") && l.include?("backend=lir") }
+  end && %w[v56_r_mark v56_g_eq_ov].all? do |m|
+    v56gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
   puts "v56_guards_declined=#{v56_guards_declined}"
   v56gout = IO.popen([v56gbin], &:read)
   v56ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v56gbin], &:read)
@@ -2477,9 +2479,10 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v60gbin = File.join(dir, "v60_guard")
   File.write(v60gsrc, v60_guard_fixture)
   v60gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v60gsrc, "-o", v60gbin, err: [:child, :out]], &:read)
-  v60_guards_ok = %w[v60_g_plus_ov v60_g_cmp_ov v60_g_tos_ov v60_g_tos_poly_ov v60_g_ei_ov].all? do |m|
-    v60gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
-  end
+  v60_guards_ok = v60gtrace.lines.any? { |l| l.include?("method v60_g_plus_ov ") && l.include?("backend=lir") } &&
+                  %w[v60_g_cmp_ov v60_g_tos_ov v60_g_tos_poly_ov v60_g_ei_ov].all? do |m|
+                    v60gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+                  end
   puts "v60_guards_ok=#{v60_guards_ok}"
   v60gout = IO.popen([v60gbin], &:read)
   v60ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v60gbin], &:read)
@@ -4098,4 +4101,196 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v68ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v68gbin], &:read)
   puts "v68_guard_gc2_match=#{v68gout == v68ggc2}"
   puts v68gout
+
+  # v6.10: Set / plain user binop hook dispatch, has_arysub + method() non-interference,
+  # fast sp_poly_bitop, and LIR_POLY_CASE_INT boxed integer switch.
+  v610_fixture = <<~'RUBY'
+    require "set"
+
+    class V610Map < Hash
+    end
+
+    def v610_bit_ops(a, b)
+      [a & b, a | b, a ^ b]
+    end
+
+    def v610_shift_ops(a, b)
+      [a << b, a >> b]
+    end
+
+    def v610_arith_ord(a, b)
+      [a + b, a - b, a < b, a <= b, a > b, a >= b]
+    end
+
+    def v610_poly_case_int(x)
+      case x
+      when 0 then :zero
+      when 1, 2 then :small
+      when -1 then :neg
+      else :miss
+      end
+    end
+
+    def v610_poly_case_loop(arr)
+      i = 0
+      acc = 0
+      while i < arr.length
+        case arr[i]
+        when 1 then acc += 10
+        when 2 then break
+        else acc += 1
+        end
+        i += 1
+      end
+      acc
+    end
+
+    m_ref = method(:v610_bit_ops)
+    hmap = V610Map.new
+    hmap[:k] = 1
+
+    s1 = Set[1, 2]
+    s2 = Set[2, 3]
+    s3 = Set[1]
+    p [:v610_bit_int, v610_bit_ops(0b1100, 0b1010), v610_shift_ops(3, 2)]
+    p [:v610_bit_set, v610_bit_ops(s1, s2).map { |s| s.to_a.sort }]
+    p [:v610_ao_int, v610_arith_ord(10, 4), v610_arith_ord(4, 4)]
+    ao_set = v610_arith_ord(s1, s3)
+    p [:v610_ao_set, ao_set[0].to_a.sort, ao_set[1].to_a.sort, ao_set[2], ao_set[3], ao_set[4], ao_set[5]]
+    p [:v610_case, v610_poly_case_int(0), v610_poly_case_int(1), v610_poly_case_int(1.0),
+       v610_poly_case_int(2), v610_poly_case_int(-1), v610_poly_case_int("x"),
+       v610_poly_case_int(nil), v610_poly_case_int(s3)]
+    p [:v610_cloop, v610_poly_case_loop([1, "a", 1.0, 2, 1]), m_ref.name, hmap[:k]]
+  RUBY
+  v610src = File.join(dir, "v610_slice.rb")
+  v610bin = File.join(dir, "v610_slice")
+  File.write(v610src, v610_fixture)
+  v610trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v610src, "-o", v610bin, err: [:child, :out]], &:read)
+  v610_all_lir = %w[v610_bit_ops v610_shift_ops v610_arith_ord v610_poly_case_int v610_poly_case_loop].all? do |m|
+    v610trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v610_all_lir=#{v610_all_lir}"
+  v610out = IO.popen([v610bin], &:read)
+  v610gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v610bin], &:read)
+  puts "v610_gc2_match=#{v610out == v610gc2}"
+  puts v610out
+
+  # v6.10 negative guards: private user binop, optional-param user binop, non-Bool ord return,
+  # Hash subclass defining +, Class-vs-Class ordering returning nil, Class-vs-Int TypeError,
+  # and reopened Integer#=== declining LIR_POLY_CASE_INT.
+  v610_guard_fixture = <<~'RUBY'
+    class V610PrivPlus
+      private
+      def +(o) = 999
+    end
+
+    class V610OptPlus
+      def +(a, b = 10) = a + b
+    end
+
+    class V610NonBoolLt
+      def <(o) = 42
+    end
+
+    class V610AddHash < Hash
+      def +(o) = [:hadd, size, o]
+    end
+
+    def v610_g_priv_plus(a, b) = (a + b)
+    def v610_g_opt_plus(a, b) = (a + b)
+    def v610_g_nonbool_lt(a, b) = (a < b)
+    def v610_g_cls_ord(a, b) = (a < b)
+
+    _keep_priv = V610PrivPlus.new
+    hh = V610AddHash.new
+    hh[:a] = 1
+    cls_e = begin; v610_g_cls_ord(String, 1); rescue TypeError; :te; end
+    p [:v610_guard, v610_g_priv_plus(2, 3), v610_g_opt_plus(V610OptPlus.new, 5), v610_g_opt_plus(2, 3),
+       v610_g_priv_plus(hh, 7),
+       v610_g_nonbool_lt(1, 2), v610_g_nonbool_lt(V610NonBoolLt.new, 1),
+       v610_g_cls_ord(String, Object), v610_g_cls_ord(String, Integer), cls_e]
+  RUBY
+  v610gsrc = File.join(dir, "v610_guard.rb")
+  v610gbin = File.join(dir, "v610_guard")
+  File.write(v610gsrc, v610_guard_fixture)
+  v610gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v610gsrc, "-o", v610gbin, err: [:child, :out]], &:read)
+  v610_guards_ok = %w[v610_g_priv_plus v610_g_opt_plus v610_g_nonbool_lt v610_g_cls_ord].all? do |m|
+    v610gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v610_guards_ok=#{v610_guards_ok}"
+  v610gout = IO.popen([v610gbin], &:read)
+  v610ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v610gbin], &:read)
+  puts "v610_guard_gc2_match=#{v610gout == v610ggc2}"
+  puts v610gout
+
+  v610_case_guard_fixture = <<~'RUBY'
+    class V610NonBoolEq
+      def ==(o) = (o == 1 ? 42 : nil)
+    end
+    def v610_g_case_nonbool_eq(x)
+      case x
+      when 1 then :one
+      else :other
+      end
+    end
+    p [:v610_case_eq, v610_g_case_nonbool_eq(1), v610_g_case_nonbool_eq(V610NonBoolEq.new), v610_g_case_nonbool_eq("x")]
+  RUBY
+  v610csrc = File.join(dir, "v610_case_guard.rb")
+  v610cbin = File.join(dir, "v610_case_guard")
+  File.write(v610csrc, v610_case_guard_fixture)
+  v610ctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v610csrc, "-o", v610cbin, err: [:child, :out]], &:read)
+  v610_eqq_src = File.join(dir, "v610_eqq_guard.rb")
+  v610_eqq_c = File.join(dir, "v610_eqq_guard.c")
+  File.write(v610_eqq_src, "class Integer; def ===(o) = (o == self + 1); end\ndef v610_g_case_eqq(x); case x; when 1 then :one; else :other; end; end\np v610_g_case_eqq(2)\n")
+  v610_eqq_trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v610_eqq_src, "-o", v610_eqq_c, err: [:child, :out]], &:read)
+  puts "v610_case_guard_declined=#{v610ctrace.lines.any? { |l| l.include?("method v610_g_case_nonbool_eq ") && l.include?("backend=legacy") } && v610_eqq_trace.lines.any? { |l| l.include?("method v610_g_case_eqq ") && l.include?("backend=legacy") }}"
+  v610cout = IO.popen([v610cbin], &:read)
+  v610cgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v610cbin], &:read)
+  puts "v610_case_guard_gc2_match=#{v610cout == v610cgc2}"
+  puts v610cout
+
+  # v6.10 adversarial-review guards: runtime-guarded prepend on binop & Comparable#== with optional <=> param
+  v610_rev_guard_fixture = <<~'RUBY'
+    module V610LateMod
+      def +(o) = 999
+    end
+    class V610LateCls
+      def +(o) = 1
+    end
+    def v610_r_late_plus(a, b) = (a + b)
+
+    class V610Cmp
+      include Comparable
+      attr_reader :x
+      def initialize(x) = (@x = x)
+      def <=>(o) = (o.is_a?(V610Cmp) ? @x <=> o.x : @x <=> o)
+    end
+    def v610_r_cmp_eq(a, b) = (a == b)
+    def v610_r_cmp_case(x)
+      case x
+      when 5 then :hit
+      else :miss
+      end
+    end
+
+    c = V610LateCls.new
+    r1 = v610_r_late_plus(c, 1)
+    V610LateCls.prepend(V610LateMod)
+    r2 = v610_r_late_plus(c, 1)
+    p [:v610_rev_guard, r1, r2, v610_r_late_plus(2, 3),
+       v610_r_cmp_eq(V610Cmp.new(5), V610Cmp.new(5)), v610_r_cmp_eq(V610Cmp.new(5), 5), v610_r_cmp_eq(1, 2),
+       v610_r_cmp_case(V610Cmp.new(5)), v610_r_cmp_case(5)]
+  RUBY
+  v610rsrc = File.join(dir, "v610_rev_guard.rb")
+  v610rbin = File.join(dir, "v610_rev_guard")
+  File.write(v610rsrc, v610_rev_guard_fixture)
+  v610rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v610rsrc, "-o", v610rbin, err: [:child, :out]], &:read)
+  v610_rev_guards_ok = %w[v610_r_late_plus v610_r_cmp_eq v610_r_cmp_case].all? do |m|
+    v610rtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v610_rev_guards_ok=#{v610_rev_guards_ok}"
+  v610rout = IO.popen([v610rbin], &:read)
+  v610rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v610rbin], &:read)
+  puts "v610_rev_guard_gc2_match=#{v610rout == v610rgc2}"
+  puts v610rout
 end

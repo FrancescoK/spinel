@@ -39239,9 +39239,10 @@ int cplan_case_class_arm(Compiler *c, int site_id, int cond_id,
   return n;
 }
 
-int cplan_poly_eq_plain(Compiler *c, int id, int is_ne) {
+static int cplan_poly_binop_user_hook_ok(Compiler *c, int id, int k, const char *op, int need_bool_ret);
+
+static int cplan_poly_eq_hooks_clean(Compiler *c, int id, int recv, int rhs, int is_ne) {
   if (!c || id < 0) return 0;
-  if (repr_of(c, id).as_ty != TY_BOOL) return 0;
   if (program_has_blank_slate(c)) return 0;
   if (is_ne && an_user_defines_method(c, "!=")) return 0;
   if (cplan_nil_builtin_altered(c, id, is_ne ? "!=" : "==")) return 0;
@@ -39254,16 +39255,37 @@ int cplan_poly_eq_plain(Compiler *c, int id, int is_ne) {
         return 0;
     }
   }
-  /* Decline if any class undefs ==/!= or any reopened core/builtin class overrides ==/!=. */
+  /* Decline if any class undefs ==/!=, any reopened/builtin-sub class overrides ==/!=,
+     or any reachable instantiated user class defines a non-hook-safe == or Comparable <=>. */
   for (int ci = 0; ci < c->nclasses; ci++) {
-    if (cplan_undefined(c, ci, 0, "==") || (is_ne && cplan_undefined(c, ci, 0, "!=")))
+    const ClassInfo *cls = &c->classes[ci];
+    if (cplan_undefined(c, ci, 0, "==") || cplan_undefined(c, ci, CT_CMETHOD, "==") ||
+        (is_ne && (cplan_undefined(c, ci, 0, "!=") || cplan_undefined(c, ci, CT_CMETHOD, "!="))))
       return 0;
-    if (class_is_builtin_reopen(c, ci)) {
+    if (class_is_builtin_reopen(c, ci) || cls->ary_root > 0) {
       if (call_target(c, id, ci, "==", CT_METHODS | CT_REACH, NULL) >= 0)
         return 0;
       if (is_ne && call_target(c, id, ci, "!=", CT_METHODS | CT_REACH, NULL) >= 0)
         return 0;
+      continue;
     }
+    if (comp_class_is_module(c, cls) || !cls->instantiated) continue;
+    int has_eq = (call_target(c, id, ci, "==", 0, NULL) >= 0 ||
+                  call_attr_target(c, id, ci, "==", 0, NULL));
+    for (int i = 0; !has_eq && i < cls->naliases; i++) {
+      if (cls->alias_new[i] && sp_streq(cls->alias_new[i], "==")) has_eq = 1;
+    }
+    int has_cmp = !has_eq && class_is_comparable(c, ci) &&
+                  (call_target(c, id, ci, "<=>", 0, NULL) >= 0 ||
+                   call_attr_target(c, id, ci, "<=>", 0, NULL));
+    if (!has_eq && !has_cmp) continue;
+    /* sp_poly_eq_slow can dispatch symmetrically onto the RHS operand (e.g., 1 == obj),
+       so only skip `ci` when both receiver and RHS (if present) exclude it. */
+    if (recv >= 0 && cls_fact_excludes(c, recv, ci) &&
+        (rhs < 0 || cls_fact_excludes(c, rhs, ci)))
+      continue;
+    if (has_cmp) return 0;
+    if (!cplan_poly_binop_user_hook_ok(c, id, ci, "==", !is_ne)) return 0;
   }
   /* Reuse master's shared Layer 1 equality override checks for top-level,
      Object/Kernel/BasicObject/NilClass/TrueClass/FalseClass and Numeric/Comparable. */
@@ -39279,6 +39301,31 @@ int cplan_poly_eq_plain(Compiler *c, int id, int is_ne) {
     if (is_ne && call_target(c, id, ci, "!=", CT_METHODS | CT_REACH, NULL) >= 0) return 0;
   }
   return 1;
+}
+
+int cplan_poly_eq_plain(Compiler *c, int id, int is_ne) {
+  if (!c || id < 0) return 0;
+  if (repr_of(c, id).as_ty != TY_BOOL) return 0;
+  int recv = -1, rhs = -1;
+  if (nt_kind(c->nt, id) == NK_CallNode) {
+    recv = nt_ref(c->nt, id, "receiver");
+    int ac = 0;
+    const int *av = call_args(c->nt, id, &ac);
+    if (ac >= 1) rhs = av[0];
+  }
+  return cplan_poly_eq_hooks_clean(c, id, recv, rhs, is_ne);
+}
+
+int cplan_poly_case_int_plain(Compiler *c, int id) {
+  if (!c || id < 0) return 0;
+  if (sp_feature_required("ostruct")) return 0;
+  int ici = comp_core_class(c, CORE_INTEGER);
+  if (ici >= 0 && cplan_implied_target(c, id, -1, ici, "===", 0, NULL) >= 0) return 0;
+  for (int ci = 0; ci < c->nclasses; ci++) {
+    if (cplan_undefined(c, ci, 0, "===")) return 0;
+  }
+  int pred = (nt_kind(c->nt, id) == NK_CaseNode) ? nt_ref(c->nt, id, "predicate") : -1;
+  return cplan_poly_eq_hooks_clean(c, id, pred, -1, 0);
 }
 
 static int cplan_name_altered_any(Compiler *c, const char *name) {
@@ -39298,7 +39345,8 @@ static int cplan_name_altered_any(Compiler *c, const char *name) {
 
 static int cplan_node_may_be_class_val(Compiler *c, int node) {
   if (node < 0) return 0;
-  if (comp_ntype(c, node) == TY_CLASS) return 1;
+  Repr r = repr_of(c, node);
+  if (r.kind != RK_BOXED) return r.as_ty == TY_CLASS;
   if (cls_fact_may_hold_builtin(c, node, CORE_CLASS) ||
       cls_fact_may_hold_builtin(c, node, CORE_MODULE))
     return 1;
@@ -39309,30 +39357,108 @@ static int cplan_node_may_be_class_val(Compiler *c, int node) {
   return 0;
 }
 
+static int cplan_poly_binop_user_hook_ok(Compiler *c, int id, int k, const char *op, int need_bool_ret) {
+  if (!comp_class_is_plain_heap_obj(c, k) || class_is_builtin_reopen(c, k) ||
+      c->classes[k].is_singleton_of || class_is_exc_subclass(c, k))
+    return 0;
+  if (call_attr_target(c, id, k, op, 0, NULL))
+    return 0;
+  if (cplan_method_vis(c, id, k, op, 0, NULL) != SP_VIS_PUBLIC ||
+      cplan_guarded_call_visibility(c, id, k, op))
+    return 0;
+  CplanClassHook h = cplan_op_hook(c, k, op, 1);
+  if (h.mi < 0 || h.mi >= c->nscopes) return 0;
+  const Scope *m = &c->scopes[h.mi];
+  if (!m->reachable || scope_is_shadowed(c, h.mi) || m->is_transplanted_source ||
+      m->yields || m->entry != ENTRY_NONE || m->is_cmethod ||
+      m->mixin_guarded || m->mixin_conditional)
+    return 0;
+  ScopeAbi abi = repr_scope_abi(c, h.mi);
+  if (!abi.plain_positional || abi.params.nreq != 1 || m->nparams != 1 || m->nrequired != 1 ||
+      (m->pdefault && m->pdefault[0] >= 0))
+    return 0;
+  const LocalVar *p0 = m->pnames[0] ? scope_local((Scope *)m, m->pnames[0]) : NULL;
+  Repr p0r = p0 ? repr_of_slot(c, p0) : (Repr){0};
+  if (!p0 || p0r.kind != RK_BOXED || p0r.as_ty != TY_POLY) return 0;
+  if (need_bool_ret && abi.ret.as_ty != TY_BOOL) return 0;
+  return 1;
+}
+
+static int cplan_poly_binop_op_clean(Compiler *c, int id, int recv, const char *op, int is_ord) {
+  if (an_native_defines_method(c, op) || cplan_builtin_reopened_defines(c, op))
+    return 0;
+  if (call_target(c, id, -1, op, CT_TOP, NULL) >= 0)
+    return 0;
+  if (cplan_nil_lookup(c, id, op).mi >= 0)
+    return 0;
+  if (nt_kind(c->nt, id) == NK_CallNode &&
+      (cplan_poly_cmeth(c, id).n > 0 || cplan_poly_cls_values(c, id).n > 0))
+    return 0;
+  for (int ci = 0; ci < c->nclasses; ci++) {
+    const ClassInfo *cls = &c->classes[ci];
+    if (cplan_undefined(c, ci, 0, op) || cplan_undefined(c, ci, CT_CMETHOD, op))
+      return 0;
+    if (call_target(c, id, ci, op, CT_CMETHOD, NULL) >= 0)
+      return 0;
+    if (comp_class_is_module(c, cls)) continue;
+    int has_inst = (call_target(c, id, ci, op, 0, NULL) >= 0 ||
+                    call_attr_target(c, id, ci, op, 0, NULL));
+    if (!has_inst) {
+      for (int i = 0; i < cls->naliases; i++) {
+        if (cls->alias_new[i] && sp_streq(cls->alias_new[i], op)) { has_inst = 1; break; }
+      }
+    }
+    if (!has_inst) continue;
+    if (class_is_builtin_reopen(c, ci)) return 0;
+    if (!cls->instantiated) continue;
+    if (recv >= 0 && cls_fact_excludes(c, recv, ci)) continue;
+    if (!cplan_poly_binop_user_hook_ok(c, id, ci, op, is_ord)) return 0;
+  }
+  return 1;
+}
+
 int cplan_poly_binop_plain(Compiler *c, int id, const char *op) {
   if (!c || id < 0 || !op) return 0;
-  if (program_has_blank_slate(c) || an_program_builds_methods(c) ||
-      c->has_arysub || sp_feature_required("set") || sp_feature_required("ostruct"))
+  if (program_has_blank_slate(c) || sp_feature_required("ostruct"))
     return 0;
-  if (cplan_name_altered_any(c, op) ||
-      cplan_name_altered_any(c, "coerce") ||
+  if ((sp_streq(op, "<<") || sp_streq(op, ">>")) &&
+      an_program_builds_methods(c) && cplan_name_altered_any(c, "to_proc"))
+    return 0;
+  if (cplan_name_altered_any(c, "coerce") ||
       cplan_name_altered_any(c, "method_missing"))
     return 0;
+  int recv = (nt_kind(c->nt, id) == NK_CallNode) ? nt_ref(c->nt, id, "receiver") : -1;
   int is_ord = (sp_streq(op, "<") || sp_streq(op, "<=") ||
                 sp_streq(op, ">") || sp_streq(op, ">="));
+  if (!cplan_poly_binop_op_clean(c, id, recv, op, is_ord))
+    return 0;
   if (is_ord) {
     /* Module#< / <= / > / >= returns nil for unrelated classes/modules, whereas
        sp_poly_lt..ge return sp_bool (collapsing nil to false). Decline if the
-       site is non-Bool or either operand may hold a Class/Module value. */
+       site is non-Bool or both operands may hold a Class/Module value. */
     if (repr_of(c, id).as_ty != TY_BOOL) return 0;
     if (nt_kind(c->nt, id) == NK_CallNode) {
-      int recv = nt_ref(c->nt, id, "receiver");
       int ac = 0;
       const int *av = call_args(c->nt, id, &ac);
-      if (cplan_node_may_be_class_val(c, recv) || (ac >= 1 && cplan_node_may_be_class_val(c, av[0])))
+      if (cplan_node_may_be_class_val(c, recv) && ac >= 1 && cplan_node_may_be_class_val(c, av[0]))
         return 0;
     }
-    if (cplan_name_altered_any(c, "<=>")) return 0;
+    if (an_native_defines_method(c, "<=>") || cplan_builtin_reopened_defines(c, "<=>") ||
+        call_target(c, id, -1, "<=>", CT_TOP, NULL) >= 0)
+      return 0;
+    for (int ci = 0; ci < c->nclasses; ci++) {
+      const ClassInfo *cls = &c->classes[ci];
+      if (cplan_undefined(c, ci, 0, "<=>") || cplan_undefined(c, ci, CT_CMETHOD, "<=>"))
+        return 0;
+      if (comp_class_is_module(c, cls)) continue;
+      if (call_target(c, id, ci, "<=>", 0, NULL) < 0 && !call_attr_target(c, id, ci, "<=>", 0, NULL))
+        continue;
+      if (class_is_builtin_reopen(c, ci)) return 0;
+      if (!cls->instantiated) continue;
+      if (recv >= 0 && cls_fact_excludes(c, recv, ci)) continue;
+      /* Safe if `ci` defines `op` itself and is already dispatched via sp_user_binop_dispatch. */
+      if (!cplan_poly_binop_user_hook_ok(c, id, ci, op, 1)) return 0;
+    }
   }
   else {
     if (cplan_name_altered_any(c, "to_int") ||
