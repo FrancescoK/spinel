@@ -2557,6 +2557,7 @@ static int sp_exc_run_report(const char *cls, sp_ExcReport *report) {
 }
 
 SP_NORETURN SP_COLD void sp_raise_cls(const char *cls, const char *msg) {
+  sp_lir_nogc_clear();
 #if defined(SP_EXC_ABORT) && !defined(SP_EXC_ABORT_REPORT)
   /* --exceptions=abort: nothing can rescue, so no exception object,
      hierarchy, backtrace or at_exit run. Report "Class: message" and trap

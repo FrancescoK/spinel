@@ -3356,6 +3356,32 @@ const char *builtin_next_class_answering(int *i, const char *m) {
   }
   return NULL;
 }
+/* Does ANY class or module in CRuby's method tables (instance or singleton,
+   core or stdlib, including Socket/Addrinfo/BigDecimal/IO::Buffer/etc.) or in
+   the stdlib arity tables declare a method named `m`? */
+int builtin_any_table_has_name(const char *m) {
+  static SpStrSet all_names;
+  static int ready = 0;
+  if (!m || !m[0]) return 0;
+  if (!ready) {
+    enum { N = sizeof BUILTIN_METHOD_TABLES / sizeof BUILTIN_METHOD_TABLES[0] };
+    for (size_t i = 0; i < N; i++) {
+      const BuiltinMethodTable *t = &BUILTIN_METHOD_TABLES[i];
+      for (int j = 0; j < t->ninst; j++)
+        if (t->inst[j]) sp_strset_add_ref(&all_names, t->inst[j], 4096);
+      for (int j = 0; j < t->nsing; j++)
+        if (t->sing[j]) sp_strset_add_ref(&all_names, t->sing[j], 4096);
+    }
+    for (size_t i = 0; sp_builtin_lib_arity_spec_tbl[i].cls; i++)
+      if (sp_builtin_lib_arity_spec_tbl[i].m)
+        sp_strset_add_ref(&all_names, sp_builtin_lib_arity_spec_tbl[i].m, 4096);
+    for (size_t i = 0; sp_builtin_lib_cmeth_arity_spec_tbl[i].cls; i++)
+      if (sp_builtin_lib_cmeth_arity_spec_tbl[i].m)
+        sp_strset_add_ref(&all_names, sp_builtin_lib_cmeth_arity_spec_tbl[i].m, 4096);
+    ready = 1;
+  }
+  return sp_strset_has(&all_names, m);
+}
 static int self_fact_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 /* See builtin_names.h. Kernel's module functions and Object's surface
    answer on every self; the facts' Object, BasicObject and Kernel methods

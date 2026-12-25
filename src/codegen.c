@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include "codegen_internal.h"
 #include "order_plan.h"
+#include "lir.h"
 #include "call_plan.h"
 #include "method_table_check.h"
 #include "implied_calls.h"
@@ -7824,7 +7825,7 @@ static void method_signature(Compiler *c, Scope *s, Buf *b, MethodSignature form
   const char *ihint = cplan_fn_compared(c, (int)(s - c->scopes)) ? ""
                     : form == ROOT_CONTEXT_ENTRY ? "inline SP_ALWAYS_INLINE "
                     : s->is_ext_entry ? ""   /* exported: no inline linkage */
-                    : method_noinline_sjlj(c, s) ? "SP_NOINLINE "
+                    : (method_noinline_sjlj(c, s) || (g_opt_lir && scope_has_begin(c, (int)(s - c->scopes)))) ? "SP_NOINLINE "
                     : method_inline_force(c, s) ? "inline SP_ALWAYS_INLINE "
                     : (!method_inline_trimmed(c, s) && method_inline_hint(c, s) ? "inline " : "");
   ScopeAbi abi = repr_scope_abi(c, (int)(s - c->scopes));
@@ -10789,7 +10790,7 @@ static void restore_function_handlers(EnsureCtx *saved) {
   free(saved);
 }
 
-static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
+static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir_dump) {
   { char grp[UNIT_TAG_MAX];
     /* the unit is named after the function, past its sp_ */
     unit_begin_in(b, mc_method(c, s) + 3, method_unit_group(c, s, grp, sizeof grp)); }
@@ -10986,7 +10987,9 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   g_cdefer_v = NULL; g_cdefer_n = g_cdefer_cap = 0;
   g_cdefer_scope = cdefer_method_ok(c, s) ? s : NULL;
   g_cdefer_owner = g_cdefer_scope;
+  size_t decls_off = b->len;
   emit_scope_decls(c, s, b);
+  size_t decls_end = b->len;
   g_cdefer_scope = NULL;
   /* a method's entry is a safe point for pending finalizers (sp_gc.h) */
   if (g_cgp.uses_finalizers) buf_puts(b, "    SP_FIN_POLL();\n");
@@ -11078,7 +11081,68 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     if (pl && pl->rbs_box && pl->type == TY_POLY)
       buf_printf(b, "    sp_rbs_need_box(lv_%s, %d);\n", rename_local(s->pnames[pi]), pl->rbs_box);
   }
-  if (is_void) {
+  int lir_done = 0;
+  if (g_opt_lir || g_dump_lir || g_lir_trace) {
+    const char *lir_reason = pr_frame ? "pr-frame" : NULL;
+    LirFunc *lfn = lir_reason ? NULL : lir_lower_method(c, s, &lir_reason);
+    if (lfn) {
+      lir_compute_gc_roots(lfn);
+      if (g_dump_lir && lir_dump) lir_dump_func(c, lfn, lir_dump);
+      if (g_opt_lir) {
+        if (lfn->local_needs_root && b->p && decls_end <= b->len) {
+          /* If the prologue itself can trigger GC before LIR bb0 (cell allocation,
+             RBS box decl, finalizer poll, or cycle-entry signal trap poll), keep
+             all parameter roots intact across the prologue. */
+          int prologue_may_gc = g_cgp.uses_finalizers ||
+                                (g_cgp.uses_traps && sig_polls() && poll_scope_on_cycle(c, (int)(s - c->scopes)));
+          for (int li = 0; !prologue_may_gc && li < s->nlocals; li++) {
+            if (s->locals[li].is_cell || s->locals[li].rbs_box) prologue_may_gc = 1;
+          }
+          static const char *const RK[] = {
+            "SP_GC_ROOT(", "SP_GC_ROOT_RBVAL(", "SP_GC_ROOT_STR(", "SP_GC_ROOT_SRANGE(", NULL
+          };
+          for (int li = 0; li < lfn->nlocals && li < s->nlocals; li++) {
+            if (lfn->local_needs_root[li] || s->locals[li].is_cell ||
+                (prologue_may_gc && s->locals[li].is_param))
+              continue;
+            const char *rn = lfn->local_c_names ? lfn->local_c_names[li] : NULL;
+            if (!rn || !rn[0]) continue;
+            for (int rki = 0; RK[rki]; rki++) {
+              char pat[288];
+              int pn = snprintf(pat, sizeof pat, "    %s%s);\n", RK[rki], rn);
+              if (pn <= 0 || (size_t)pn >= sizeof pat) continue;
+              for (size_t pos = decls_off; pos + (size_t)pn <= decls_end; pos++) {
+                if (memcmp(b->p + pos, pat, (size_t)pn) == 0) {
+                  memmove(b->p + pos, b->p + pos + pn, b->len - (pos + (size_t)pn) + 1);
+                  b->len -= (size_t)pn;
+                  decls_end -= (size_t)pn;
+                  break;
+                }
+              }
+            }
+          }
+          int any_pr = 0;
+          for (size_t pos = gc_save_off; pos + 10 <= b->len; pos++) {
+            if (memcmp(b->p + pos, "SP_GC_ROOT", 10) == 0) { any_pr = 1; break; }
+          }
+          lfn->has_prologue_roots = (unsigned char)any_pr;
+        }
+        lir_emit_c(c, lfn, b);
+        lir_done = 1;
+      }
+      lir_func_free(lfn);
+    }
+    if (g_lir_trace) {
+      fprintf(stderr, "method %s entry=%s backend=%s reason=%s\n",
+              s->name ? s->name : "?", mc_method(c, s),
+              lir_done ? "lir" : (lir_reason ? "legacy" : "shadow"),
+              lir_reason ? lir_reason : "-");
+    }
+  }
+  if (lir_done) {
+    /* LIR emitted the complete body and return(s). */
+  }
+  else if (is_void) {
     emit_stmts(c, s->body, b, 1);
     if (pr_frame) { buf_puts(b, "    }\n  _pr_done: ;\n  sp_proc_ret_head = _h.prev;\n"); }
   }
@@ -34501,14 +34565,14 @@ static void emit_program_constructors(Compiler *c, Buf *body) {
    parameter types from unrelated calls (#7280). Give it a raising stub
    without charging the program a refusal. For --defer-refusals, keep the
    diagnostics but count only refusals not handled in place by a statement. */
-static void emit_method_unit(Compiler *c, int s, int loop_callee, Buf *body) {
+static void emit_method_unit(Compiler *c, int s, int loop_callee, Buf *body, Buf *lir_dump) {
   int first = g_diag.n, deferred = g_unsup.stmt_deferrals;
   int orphan = scope_is_orphan_method(c, s);
   size_t start = body->len;
   if (orphan) g_unsup.quiet = 1;
   if (c->scopes[s].env_host && env_emitted_scope(c, c->scopes[s].def_node, s)) emit_env_decl(c, &c->scopes[s]);
   emit_cm_civ_picks(c, s, 0, body);
-  EMIT_COLLECT_UNIT(emit_method(c, &c->scopes[s], body, loop_callee));
+  EMIT_COLLECT_UNIT(emit_method(c, &c->scopes[s], body, loop_callee, lir_dump));
   emit_cm_civ_picks(c, s, 1, body);
   g_unsup.quiet = 0;
   if (g_diag.n == first) {
@@ -34527,7 +34591,7 @@ static void emit_method_unit(Compiler *c, int s, int loop_callee, Buf *body) {
   emit_deferred_raise_method(c, &c->scopes[s], msg, body);
 }
 
-static double emit_program_methods(Compiler *c, Buf *body, double tcg) {
+static double emit_program_methods(Compiler *c, Buf *body, double tcg, Buf *lir_dump) {
   unsigned char *loop_callees = root_context_loop_callees(c);
   int cg_prev_s = -1, cg_methods = 0;
   double cg_prev_t = 0;
@@ -34545,7 +34609,7 @@ static double emit_program_methods(Compiler *c, Buf *body, double tcg) {
       if (cg_prev_s >= 0) cg_slow_note(cg_prev_s, now - cg_prev_t);
       cg_prev_s = s; cg_prev_t = now;
     }
-    if (scope_is_emitted(c, s)) emit_method_unit(c, s, loop_callees && loop_callees[s], body);
+    if (scope_is_emitted(c, s)) emit_method_unit(c, s, loop_callees && loop_callees[s], body, lir_dump);
   }
   elab_hold(c, 0);
   free(loop_callees);
@@ -34733,6 +34797,8 @@ static void emit_main_close(Buf *body) {
   buf_puts(body, "int main(int argc,char**argv){\n"
                  "  _sp_main_argc = argc; _sp_main_argv = argv;\n"
                  "  sp_proctitle_init(argc, argv);\n");
+  if (g_check_lir_effects)
+    buf_puts(body, "  sp_lir_nogc_enable();\n");
   /* an unoptimised build's frames are several times an -O2 one's, so the
      same Ruby depth costs several times the bytes; SPINEL_MAIN_STACK in the
      environment still wins over this */
@@ -34742,7 +34808,7 @@ static void emit_main_close(Buf *body) {
                  "  return _sp_main_rc;\n}\n");
 }
 
-static void emit_program_entry(Compiler *c, Buf *body) {
+static void emit_program_entry(Compiler *c, Buf *body, Buf *lir_dump) {
   unit_begin_in(body, "main", "main");
   size_t main_open = 0;
   if (g_ext_init_name) emit_ext_open(c, body);
@@ -34768,12 +34834,34 @@ static void emit_program_entry(Compiler *c, Buf *body) {
     emit_ext_statements(c, stmts, count, body);
     buf_puts(body, "}\n");
   } else {
-    size_t *cuts = sp_xcalloc((size_t)count + 1, sizeof *cuts);
-    size_t start = body->len;
-    volatile int ncuts = 0;
-    EMIT_COLLECT_UNIT(ncuts = emit_top_stmts(c, tb, body, 1, cuts));
-    main_body_split(c, body, main_open, &frame, decl_start, ends, nlocals, start, cuts, ncuts);
-    free(cuts);
+    int top_lir_done = 0;
+    if (g_opt_lir || g_dump_lir || g_lir_trace) {
+      const char *top_reason = NULL;
+      if (dedit_on(c) || g_anc_dyn_nev > 0) top_reason = "toplevel-dyn-meta";
+      LirFunc *tlfn = top_reason ? NULL : lir_lower_toplevel(c, &c->scopes[0], tb, &top_reason);
+      if (tlfn) {
+        lir_compute_gc_roots(tlfn);
+        if (g_dump_lir) lir_dump_func(c, tlfn, lir_dump);
+        if (g_opt_lir) {
+          lir_emit_c(c, tlfn, body);
+          top_lir_done = 1;
+        }
+        lir_func_free(tlfn);
+      }
+      if (g_lir_trace) {
+        fprintf(stderr, "toplevel <main> entry=_sp_main_body backend=%s reason=%s\n",
+                top_lir_done ? "lir" : (top_reason ? "legacy" : "shadow"),
+                top_reason ? top_reason : "-");
+      }
+    }
+    if (!top_lir_done) {
+      size_t *cuts = sp_xcalloc((size_t)count + 1, sizeof *cuts);
+      size_t start = body->len;
+      volatile int ncuts = 0;
+      EMIT_COLLECT_UNIT(ncuts = emit_top_stmts(c, tb, body, 1, cuts));
+      main_body_split(c, body, main_open, &frame, decl_start, ends, nlocals, start, cuts, ncuts);
+      free(cuts);
+    }
     emit_main_close(body);
   }
   free(ends);
@@ -35191,6 +35279,8 @@ char *codegen_program(const NodeTable *nt) {
   /* --dump-order: the record, printed the same way */
   char *order_text = g_dump_order ? order_dump(c) : NULL;
   if (g_check_traits) exit(ty_traits_check(c) ? 1 : 0);
+  if (g_check_lir_verify) exit((lir_verify_self_test() + bop_check_contracts()) ? 1 : 0);
+  Buf lir_dump = {0};
 
   prepare_program_emission(c);
   report_program_analysis(c);
@@ -35217,10 +35307,10 @@ char *codegen_program(const NodeTable *nt) {
   Buf body = {0};   /* the setjmp recovery points are all in callees */
   emit_program_constructors(c, &body);
   tcg = cg_phase(tcg, "cg_classes");
-  tcg = emit_program_methods(c, &body, tcg);
+  tcg = emit_program_methods(c, &body, tcg, &lir_dump);
   emit_program_dispatch(c, &body);
   tcg = cg_phase(tcg, "cg_dispatch");
-  emit_program_entry(c, &body);
+  emit_program_entry(c, &body, &lir_dump);
   tcg = cg_phase(tcg, "cg_main");
 
   assemble_program(c, &b, &body, &header);
@@ -35245,11 +35335,14 @@ char *codegen_program(const NodeTable *nt) {
     comp_free(c);
     return sp_xstrdup("");
   }
-  if (repr_text || order_text) {
+  if (repr_text || order_text || g_dump_lir) {
     if (repr_text) fputs(repr_text, stdout);
     if (order_text) fputs(order_text, stdout);
+    if (g_dump_lir && lir_dump.p) fputs(lir_dump.p, stdout);
+    free(lir_dump.p);
     exit(0);
   }
+  free(lir_dump.p);
   if (g_plan_check) ucall_report(c);
   sp_timing_end(tcg, "cg_finish", "");
   cg_slow_report(c);

@@ -2567,10 +2567,14 @@ void emit_kind_push(Compiler *c, Buf *b, const char *k, int t, const char *text)
   emit_typed_elem_hold(c, -1, array_kind_ty(k), text, b);
   buf_puts(b, ")");
 }
-/* Render only the physical store. Callers supply stable operands in Ruby
-   order, including a String handle or a box for a checked store. */
+/* Render only the physical store. Both callers supply stable operands
+   in Ruby order, including a String handle or a box for a checked store. */
 void emit_array_push_call(Buf *b, ArrayPushPlan p, const char *recv, const char *value) {
-  const char *k = p.array == TY_POLY_ARRAY ? "Poly" : array_kind(p.array);
+  if (ty_is_ptr_array(p.array) && p.input == AP_CHECK) {
+    fprintf(stderr, "spinel: ptr_array push does not support AP_CHECK\n");
+    abort();
+  }
+  const char *k = p.array == TY_POLY_ARRAY ? "Poly" : ty_is_ptr_array(p.array) ? "Ptr" : array_kind(p.array);
   int opt = p.input == AP_OPTIONAL ||
             ((p.input == AP_CHECK || p.input == AP_UNRESOLVED) && ty_is_int_or_float(p.element));
   emit_elem_entry(b, 0, p.array, k, "push", opt ? "_nilable" : "");
@@ -4297,7 +4301,7 @@ void emit_const_flag_set(const LocalVar *lv, const char *key, Buf *b, int indent
 /* The name CRuby shows for the constant node id reads: a path as written, a
    bare name qualified by the class it is written in. A collision-qualified
    key (Outer__Inner) shows its leaf. */
-const char *const_read_name(Compiler *c, int id, SpName *out) {
+const char *const_read_name_in(Compiler *c, int id, int class_body_id, SpName *out) {
   const NodeTable *nt = c->nt;
   const char *segs[16]; int n = 0;
   for (int k = id; k >= 0 && n < 16; k = nt_kind(nt, k) == NK_ConstantPathNode ? nt_ref(nt, k, "parent") : -1) {
@@ -4316,15 +4320,18 @@ const char *const_read_name(Compiler *c, int id, SpName *out) {
   }
   else if (n == 1 && nt_kind(nt, id) != NK_ConstantPathNode) {
     Scope *s = comp_scope_of(c, id);
-    int cls = s && s->class_id >= 0 ? s->class_id : g_cg.self.class_body_id;
+    int cls = s && s->class_id >= 0 ? s->class_id : class_body_id;
     if (cls >= 0 && cls < c->nclasses && class_ruby_name(c, cls)) sp_namef(out, "%s::", class_ruby_name(c, cls));
   }
   for (int i = n - 1; i >= 0; i--) sp_namecat(out, "%s%s", segs[i], i ? "::" : "");
   return sp_name_str(out);
 }
+const char *const_read_name(Compiler *c, int id, SpName *out) {
+  return const_read_name_in(c, id, g_cg.self.class_body_id, out);
+}
 /* The receiver of constant path node id when it is a value (a class held in
    a variable, a call): -1 for a constant or no receiver. */
-static int const_value_recv(Compiler *c, int id) {
+int const_value_recv(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   int par = nt_kind(nt, id) == NK_ConstantPathNode ? nt_ref(nt, id, "parent") : -1;
   if (par < 0 || nt_kind_is_constant(nt_kind(nt, par))) return -1;
@@ -6395,7 +6402,7 @@ void fzl_publish(int mark) {
      Keep its counts and remove its uses from the enclosing undo log. */
   fzl_nuses = mark;
 }
-static const char *fzl_reference(int id) {
+const char *fzl_reference(int id) {
   SP_VEC_ENSURE(fzl_uses, fzl_cuses, fzl_nuses + 1, 256);
   fzl_uses[fzl_nuses++] = id;
   g_fzl[id].refs++;

@@ -153,7 +153,8 @@ Repr repr_array_operand(Compiler *c, int node);
 
 /* One physical append after dispatch. The operation may grow the Array
    and raise on a frozen receiver. Keep receiver and payload alive through
-   the store. A Ruby send returns that same receiver. */
+   the store. A Ruby send returns that same receiver. Literal construction
+   performs the store without sending a method. */
 typedef enum {
   AP_BOX,        /* heterogeneous Array: store an sp_RbVal */
   AP_HOLD,       /* scalar or String handle */
@@ -166,7 +167,19 @@ typedef struct {
   TyKind element;
   ArrayPushInput input;
 } ArrayPushPlan;
-ArrayPushPlan repr_array_push(TyKind array, Repr value);
+static inline ArrayPushPlan repr_array_push(TyKind array, Repr value) {
+  TyKind t = value.as_ty, elem = ty_array_elem(array);
+  ArrayPushInput how;
+  if (array == TY_POLY_ARRAY) how = AP_BOX;
+  else if (ty_is_ptr_array(array))
+    how = (value.kind == RK_PTR && (t == elem || ty_is_nil_or_void(t))) ? AP_HOLD : AP_CHECK;
+  else if (value.kind == RK_BOXED || ty_is_array(t) || ty_is_obj_array(t) ||
+           ty_is_hash(t) || ty_is_object(t)) how = AP_CHECK;
+  else if (value.untyped || t == TY_UNKNOWN) how = AP_UNRESOLVED;
+  else if (ty_is_int_or_float(elem) && (ty_is_nil_or_void(t) || value.kind == RK_OPT)) how = AP_OPTIONAL;
+  else how = AP_HOLD;
+  return (ArrayPushPlan){ array, elem, how };
+}
 /* Native storage without a specific holder, e.g. a synthesized field. */
 static inline Repr repr_storage(const Compiler *c, TyKind type) {
   return repr_rendered(c, type, repr_storage_is_handle(type));
@@ -231,6 +244,7 @@ typedef struct {
   unsigned has_rest:1;       /* signature declares `*rest` (or anonymous `*`) */
   unsigned has_kwrest:1;     /* signature declares `**kwrest` (or `**nil` / `...`) */
   unsigned plain_positional:1; /* plain required positional params only */
+  unsigned positional_opt:1;   /* plain required + optional positional params only (nreq + nopt == nparams) */
 } ScopeParams;
 
 typedef struct {
@@ -240,8 +254,10 @@ typedef struct {
   ScopeParams params;        /* settled parameter-shape summary */
   unsigned takes_self:1;     /* instance method taking `self` parameter */
   unsigned takes_self_cls:1; /* class method taking `sp_Class _sp_cls` */
+  unsigned has_synth_self:1; /* scalar-rewritten method whose param 0 is synthetic `__self` */
   unsigned has_blk_param:1;  /* escaping `&blk` passed as `sp_Proc *const` */
   unsigned ret_void:1;       /* C function returns `void` */
+  unsigned plain_positional:1; /* fixed required positional parameters only (no rest/kw/opt/blk/fwd) */
 } ScopeAbi;
 
 /* Pure parameter-shape summary for method scope `si` (analysis- and codegen-safe). */

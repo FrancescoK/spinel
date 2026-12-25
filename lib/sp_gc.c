@@ -1694,6 +1694,10 @@ static void sp_fd_retired_sweep(void) {
 
 static void sp_gc_collect_body(void);
 void sp_gc_collect(void){
+  if (SP_EXPECT(sp_lir_nogc_depth > 0, 0)) {
+    fprintf(stderr, "spinel: LIR NO_GC effect violation: sp_gc_collect inside non-collecting instruction (depth=%d)\n", sp_lir_nogc_depth);
+    abort();
+  }
   sp_sig_fault_unsafe++;
   sp_gc_collect_body();
   sp_sig_fault_unsafe--;

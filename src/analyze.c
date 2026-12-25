@@ -41651,8 +41651,8 @@ int mark_nullable_params_of_args(Compiler *c, const int *av, int an, int mi) {
     int a = layout_plain_arg(c, m, av, &L, k);
     LocalVar *p = a >= 0 && m->pnames[k] ? scope_local(m, m->pnames[k]) : NULL;
     if (!p) continue;
-    /* an object parameter handed nil, or handed one that was (#5088) */
-    if (ty_is_object(p->type) && !p->obj_nilable && obj_nil_arg(c, a)) { p->obj_nilable = 1; changed = 1; }
+    /* an object or nil-tracked builtin parameter handed nil, or handed one that was (#5088) */
+    if ((ty_is_object(p->type) || nil_fact_tracked(p->type)) && !p->obj_nilable && obj_nil_arg(c, a)) { p->obj_nilable = 1; changed = 1; }
     /* ...or a box, which may hold nil, for a parameter an RBS signature
        types as the class: the boundary check lets nil through, and a call
        on the parameter raises CRuby's NoMethodError for it, where it read
@@ -41702,7 +41702,7 @@ int mark_nullable_params_of_args(Compiler *c, const int *av, int an, int mi) {
     const char *pk = m->pnames[k];
     LocalVar *p = pk ? scope_local(m, pk) : NULL;
     if (!p || !callee_param_is_declared_kwarg(c, m, pk)) continue;
-    if (ty_is_object(p->type)) {
+    if (ty_is_object(p->type) || nil_fact_tracked(p->type)) {
       if (!p->obj_nilable && obj_nil_arg(c, ie_kwhash_value(c, kwh, lv_wname(p)))) { p->obj_nilable = 1; changed = 1; }
       continue;
     }

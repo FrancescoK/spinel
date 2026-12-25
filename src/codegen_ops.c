@@ -128,10 +128,11 @@ static int op_operand_is_plain_read(Compiler *c, int id) {
 }
 
 /* Expand a zero-arg BuiltinOp row satisfying bop_is_zero_template() for a
-   pre-rendered receiver expression. want_handle=0 emits the row's native
-   return face (unwrapped; still sp_String * when bop_returns_handle(row) is
-   true); want_handle=1 promotes a bytes-face TY_STRING result to sp_String *
-   via sp_strface_h_bytes(). */
+   pre-rendered receiver expression. Both legacy emit_op_template (want_handle=0)
+   and LIR emit_lir_call_op (want_handle=1, promoting bytes-face TY_STRING
+   results via sp_strface_h_bytes()) share this renderer; placeholders and
+   NO_GC effect contracts are verified by bop_check_templates() and
+   bop_check_contracts(). */
 void bop_emit_zero_template(const BuiltinOp *row, const char *recv_bytes,
                             const char *recv_handle, int want_handle, Buf *b) {
 #ifndef NDEBUG

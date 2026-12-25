@@ -156,6 +156,8 @@ typedef struct {
 int builtin_method_arity(const char *cls, const char *m, int *out);
 int builtin_method_known(const char *cls, const char *m);
 int builtin_method_known_any(const char *m);
+int builtin_instance_name_known(const char *m);
+int builtin_any_table_has_name(const char *m);
 int builtin_method_fixed_any(const char *m);
 const char *builtin_method_params(const char *owner, const char *m, int *in_c);
 int builtin_class_arity_spec(const char *cls, const char *m, int *min, int *max,
