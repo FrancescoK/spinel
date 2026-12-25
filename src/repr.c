@@ -2268,22 +2268,28 @@ ScopeParams repr_scope_params(const Compiler *c, int si) {
     const int *rq = nt_arr(c->nt, pn, "requireds", &sp.nreq);
     const int *op = nt_arr(c->nt, pn, "optionals", &sp.nopt);
     nt_arr(c->nt, pn, "posts", &sp.npost);
-    nt_arr(c->nt, pn, "keywords", &sp.nkw);
+    const int *kw = nt_arr(c->nt, pn, "keywords", &sp.nkw);
     sp.has_rest = nt_ref(c->nt, pn, "rest") >= 0;
     sp.has_kwrest = nt_ref(c->nt, pn, "keyword_rest") >= 0;
     has_block_node = nt_ref(c->nt, pn, "block") >= 0;
-    if (sp.npost == 0 && sp.nkw == 0 &&
-        !sp.has_rest && !sp.has_kwrest && !has_block_node) {
+    if (sp.npost == 0 && !sp.has_rest && !sp.has_kwrest && !has_block_node) {
       for (int i = 0; i < sp.nreq; i++)
         if (nt_kind(c->nt, rq[i]) != NK_RequiredParameterNode) { has_destruct = 1; break; }
       for (int i = 0; i < sp.nopt && !has_destruct; i++)
         if (nt_kind(c->nt, op[i]) != NK_OptionalParameterNode) { has_destruct = 1; break; }
+      for (int i = 0; i < sp.nkw && !has_destruct; i++) {
+        NodeKind kk = nt_kind(c->nt, kw[i]);
+        if (kk != NK_RequiredKeywordParameterNode && kk != NK_OptionalKeywordParameterNode) {
+          has_destruct = 1; break;
+        }
+      }
     }
   }
-  sp.positional_opt = (unsigned)(s->def_node >= 0 && s->rest_idx < 0 && s->kwrest_idx < 0 &&
-                                 sp.npost == 0 && sp.nkw == 0 &&
-                                 !sp.has_rest && !sp.has_kwrest && !has_block_node &&
-                                 !has_destruct && sp.nreq + sp.nopt == s->nparams);
+  sp.positional_kw = (unsigned)(s->def_node >= 0 && s->rest_idx < 0 && s->kwrest_idx < 0 &&
+                                sp.npost == 0 && !sp.has_rest && !sp.has_kwrest &&
+                                !has_block_node && !has_destruct &&
+                                sp.nreq + sp.nopt + sp.nkw == s->nparams);
+  sp.positional_opt = (unsigned)(sp.positional_kw && sp.nkw == 0);
   sp.plain_positional = (unsigned)(sp.positional_opt && sp.nopt == 0);
   return sp;
 }

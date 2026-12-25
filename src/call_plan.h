@@ -4510,8 +4510,10 @@ int cplan_poly_case_int_plain(Compiler *c, int id);
    dispatch directly to `sp_poly_<op>(a, b)` (no core/reopened/cmethod/top-level
    override, undef, coerce, to_int/to_str/to_ary, method_missing, blank slate,
    or container subclass; any reachable plain user class defining `op` is
-   verified covered by `sp_user_binop_dispatch` via `cplan_op_hook`). */
-int cplan_poly_binop_plain(Compiler *c, int id, const char *op);
+   verified covered by `sp_user_binop_dispatch` via `cplan_op_hook`). When
+   `cond_pos` is 1, only Ruby truthiness is observed so Module#<..>= returning
+   nil vs false is indistinguishable. */
+int cplan_poly_binop_plain(Compiler *c, int id, const char *op, int cond_pos);
 
 /* Layer 1 oracle: 1 iff boxed `to_s` at call `id` can dispatch directly to
    `sp_poly_as_strbuf(sp_poly_to_s_box(a))` (no user/core override or undef). */

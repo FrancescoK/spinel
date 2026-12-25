@@ -4293,4 +4293,191 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v610rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v610rbin], &:read)
   puts "v610_rev_guard_gc2_match=#{v610rout == v610rgc2}"
   puts v610rout
+
+  # v6.11: direct keyword + defaulted keyword calls, TY_BOOL &/|/^ (+ opw),
+  # constant integer-range + integer-literal case (scalar/opt/boxed), and
+  # condition-position Class-ord handling.
+  v611_fixture = <<~'RUBY'
+    class V611Flags
+      attr_accessor :f
+      def initialize(f = 0)
+        @f = f
+      end
+      def flag_z = (@f & 0x80) != 0
+      def flag_n = (@f & 0x40) != 0
+      def update(z: flag_z, n: flag_n, h: false, c: true)
+        v = 0
+        v |= 0x80 if z
+        v |= 0x40 if n
+        v |= 0x20 if h
+        v |= 0x10 if c
+        @f = v
+      end
+      def apply_rlca(cycles:)
+        update(z: false, n: false, h: false, c: true)
+        cycles
+      end
+      def apply_keep_zn
+        update(h: true, c: false)
+      end
+      def log_kw(a, b = (log_step(:def_b); 10), x: (log_step(:def_x); 100), y: (log_step(:def_y); 200))
+        @log << [:body, a, b, x, y]
+        a + b + x + y
+      end
+      def set_log(l) = (@log = l)
+      def log_step(tag) = (@log << tag)
+    end
+
+    def v611_kw_order(fl, log)
+      fl.set_log(log)
+      fl.log_kw((log << :pos0; 1), y: (log << :kw_y; 20))
+    end
+
+    def v611_kw_nil_recv(flag, log)
+      fl = flag ? V611Flags.new(0x80) : nil
+      fl.update(c: (log << :arg_c; false))
+    end
+
+    class V611BoolBox
+      def initialize(v) = (@v = v)
+      def ops(a, b)
+        r = [a & b, a | b, a ^ b]
+        @v &= a
+        @v |= b
+        @v ^= a
+        [r, @v]
+      end
+    end
+
+    def v611_case_int_rng(x)
+      case x
+      when 3 then :exact3
+      when 0..5 then :r0_5
+      when 10...15 then :r10_15
+      when -5..-1 then :neg
+      when 20 then :twenty
+      when 30, 31 then :thirty
+      else :miss
+      end
+    end
+
+    def v611_case_opt_rng(arr, i)
+      case arr[i]
+      when 0..5 then :r
+      when 20 then :i
+      else :miss
+      end
+    end
+
+    def v611_case_poly_rng(x)
+      case x
+      when 0..5 then :r0_5
+      when 10...15 then :r10_15
+      when 20 then :twenty
+      else :miss
+      end
+    end
+
+    def v611_cond_ord(a, b)
+      if a < b
+        :lt
+      else
+        :ge
+      end
+    end
+
+    def v611_val_ord(a, b)
+      a < b
+    end
+
+    def v611_assign_in_cond(a, b)
+      if (r = (a < b))
+        [:t, r]
+      else
+        [:f, r]
+      end
+    end
+
+    # Ensure Class values are live in boxed slots.
+    cls_bag = [String, Integer, Object, 1]
+
+    fl = V611Flags.new(0xc0)
+    p [:v611_kw1, fl.apply_keep_zn, fl.f, fl.apply_rlca(cycles: 4), fl.f]
+    klog = []
+    p [:v611_kw2, v611_kw_order(fl, klog), klog]
+    nlog = []
+    nerr = begin; v611_kw_nil_recv(false, nlog); rescue NoMethodError => e; e.name; end
+    p [:v611_kw_nil, v611_kw_nil_recv(true, []), nerr, nlog]
+
+    bb = V611BoolBox.new(true)
+    p [:v611_bool, bb.ops(true, false), bb.ops(false, true), bb.ops(true, true), bb.ops(false, false)]
+
+    p [:v611_crng_i, v611_case_int_rng(3), v611_case_int_rng(0), v611_case_int_rng(5),
+       v611_case_int_rng(10), v611_case_int_rng(14), v611_case_int_rng(15),
+       v611_case_int_rng(-3), v611_case_int_rng(20), v611_case_int_rng(31), v611_case_int_rng(99)]
+    p [:v611_crng_o, v611_case_opt_rng([2, 20, 99], 0), v611_case_opt_rng([2, 20, 99], 1),
+       v611_case_opt_rng([2, 20, 99], 2), v611_case_opt_rng([2, 20, 99], 99)]
+    p [:v611_crng_p, v611_case_poly_rng(2), v611_case_poly_rng(2.5), v611_case_poly_rng(14.9),
+       v611_case_poly_rng(15.0), v611_case_poly_rng(20), v611_case_poly_rng(20.0),
+       v611_case_poly_rng(nil), v611_case_poly_rng("x")]
+
+    te = begin; v611_cond_ord(cls_bag[0], cls_bag[3]); rescue TypeError; :te; end
+    p [:v611_ord, v611_cond_ord(1, 2), v611_cond_ord(3, 2),
+       v611_cond_ord(cls_bag[0], cls_bag[2]), v611_cond_ord(cls_bag[0], cls_bag[1]), te,
+       v611_val_ord(String, Object), v611_val_ord(String, Integer),
+       v611_assign_in_cond(String, Object), v611_assign_in_cond(String, Integer)]
+  RUBY
+  v611src = File.join(dir, "v611_slice.rb")
+  v611bin = File.join(dir, "v611_slice")
+  File.write(v611src, v611_fixture)
+  v611trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v611src, "-o", v611bin, err: [:child, :out]], &:read)
+  v611_all_lir = %w[update apply_rlca apply_keep_zn v611_kw_order v611_kw_nil_recv
+                    ops v611_case_int_rng v611_case_opt_rng v611_case_poly_rng v611_cond_ord].all? do |m|
+    v611trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && %w[v611_val_ord v611_assign_in_cond].all? do |m|
+    v611trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v611_all_lir=#{v611_all_lir}"
+  v611out = IO.popen([v611bin], &:read)
+  v611gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v611bin], &:read)
+  puts "v611_gc2_match=#{v611out == v611gc2}"
+  puts v611out
+
+  # v6.11 negative guards: dep keyword default, **kwrest/splat, reopened TrueClass#&, reopened Range#===
+  v611_guard_fixture = <<~'RUBY'
+    class TrueClass
+      def &(o) = :custom_and
+    end
+    def v611_g_dep_kw(a:, b: a + 1) = a * 10 + b
+    def v611_g_call_dep(x) = v611_g_dep_kw(a: x)
+    def v611_g_kwrest(a: 1, **kw) = [a, kw[:b]]
+    def v611_g_call_kwrest = v611_g_kwrest(a: 2, b: 9)
+    def v611_g_bool_and(a, b) = (a & b)
+    class V611SelfDef
+      def self.baz(x: self) = x
+      def self.check(x: is_a?(V611SelfDef)) = x
+      def run_baz = V611SelfDef.baz
+      def run_check = V611SelfDef.check
+    end
+    p [:v611_guard, v611_g_call_dep(4), v611_g_call_kwrest,
+       v611_g_bool_and(true, false), v611_g_bool_and(false, true),
+       V611SelfDef.baz(x: 1), V611SelfDef.new.run_baz == V611SelfDef,
+       V611SelfDef.check(x: true), V611SelfDef.new.run_check]
+  RUBY
+  v611gsrc = File.join(dir, "v611_guard.rb")
+  v611gbin = File.join(dir, "v611_guard")
+  File.write(v611gsrc, v611_guard_fixture)
+  v611gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v611gsrc, "-o", v611gbin, err: [:child, :out]], &:read)
+  v611rsrc = File.join(dir, "v611_rng_guard.rb")
+  v611rc = File.join(dir, "v611_rng_guard.c")
+  File.write(v611rsrc, "class Range; def ===(o) = (o == first + 100); end\ndef v611_g_rng_case(x); case x; when 1..5 then :hit; else :miss; end; end\np v611_g_rng_case(101)\n")
+  v611rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v611rsrc, "-o", v611rc, err: [:child, :out]], &:read)
+  v611_guards_ok = %w[v611_g_call_dep v611_g_call_kwrest v611_g_bool_and run_baz run_check].all? do |m|
+    v611gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && v611rtrace.lines.any? { |l| l.include?("method v611_g_rng_case ") && l.include?("backend=legacy") }
+  puts "v611_guards_ok=#{v611_guards_ok}"
+  v611gout = IO.popen([v611gbin], &:read)
+  v611ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v611gbin], &:read)
+  puts "v611_guard_gc2_match=#{v611gout == v611ggc2}"
+  puts v611gout
 end

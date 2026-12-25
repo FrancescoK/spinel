@@ -457,3 +457,16 @@ v610_case_guard_gc2_match=true
 v610_rev_guards_ok=true
 v610_rev_guard_gc2_match=true
 [:v610_rev_guard, 1, 999, 5, true, true, false, :hit, :hit]
+v611_all_lir=true
+v611_gc2_match=true
+[:v611_kw1, 224, 224, 4, 16]
+[:v611_kw2, 131, [:pos0, :kw_y, :def_b, :def_x, [:body, 1, 10, 100, 20]]]
+[:v611_kw_nil, 128, :update, [:arg_c]]
+[:v611_bool, [[false, true, true], false], [[false, true, true], true], [[true, true, false], false], [[false, false, false], false]]
+[:v611_crng_i, :exact3, :r0_5, :r0_5, :r10_15, :r10_15, :miss, :neg, :twenty, :thirty, :miss]
+[:v611_crng_o, :r, :i, :miss, :miss]
+[:v611_crng_p, :r0_5, :r0_5, :r10_15, :miss, :twenty, :twenty, :miss, :miss]
+[:v611_ord, :lt, :ge, :lt, :ge, :te, true, nil, [:t, true], [:f, nil]]
+v611_guards_ok=true
+v611_guard_gc2_match=true
+[:v611_guard, 45, [2, 9], :custom_and, false, 1, true, true, false]

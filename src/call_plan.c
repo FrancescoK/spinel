@@ -39417,7 +39417,7 @@ static int cplan_poly_binop_op_clean(Compiler *c, int id, int recv, const char *
   return 1;
 }
 
-int cplan_poly_binop_plain(Compiler *c, int id, const char *op) {
+int cplan_poly_binop_plain(Compiler *c, int id, const char *op, int cond_pos) {
   if (!c || id < 0 || !op) return 0;
   if (program_has_blank_slate(c) || sp_feature_required("ostruct"))
     return 0;
@@ -39435,9 +39435,10 @@ int cplan_poly_binop_plain(Compiler *c, int id, const char *op) {
   if (is_ord) {
     /* Module#< / <= / > / >= returns nil for unrelated classes/modules, whereas
        sp_poly_lt..ge return sp_bool (collapsing nil to false). Decline if the
-       site is non-Bool or both operands may hold a Class/Module value. */
+       site is non-Bool or (outside truthiness-only condition position) both
+       operands may hold a Class/Module value. */
     if (repr_of(c, id).as_ty != TY_BOOL) return 0;
-    if (nt_kind(c->nt, id) == NK_CallNode) {
+    if (!cond_pos && nt_kind(c->nt, id) == NK_CallNode) {
       int ac = 0;
       const int *av = call_args(c->nt, id, &ac);
       if (cplan_node_may_be_class_val(c, recv) && ac >= 1 && cplan_node_may_be_class_val(c, av[0]))

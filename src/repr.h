@@ -245,6 +245,7 @@ typedef struct {
   unsigned has_kwrest:1;     /* signature declares `**kwrest` (or `**nil` / `...`) */
   unsigned plain_positional:1; /* plain required positional params only */
   unsigned positional_opt:1;   /* plain required + optional positional params only (nreq + nopt == nparams) */
+  unsigned positional_kw:1;    /* plain required + optional positional + required/optional keyword params only */
 } ScopeParams;
 
 typedef struct {

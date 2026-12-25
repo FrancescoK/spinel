@@ -1049,6 +1049,7 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
                  row->prim == BP_ARR_SLICE_BANG2 ||
                  row->prim == BP_ARR_EQ || row->prim == BP_ARR_NE ||
                  row->prim == BP_HASH_DELETE || row->prim == BP_POW ||
+                 row->prim == BP_RANGE_COVER_POLY ||
                  row->prim == BP_EQ || row->prim == BP_NE ||
                  is_poly_arith || is_poly_ord);
   int opt_b = (row->prim == BP_ARR_JOIN);
@@ -1402,6 +1403,13 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
           dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_INT_ARRAY)
         return "bad range.to_a call_op";
       return NULL;
+    case BP_RANGE_COVER_POLY:
+      if (!dv || !bv || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.kind != RK_STRUCT || av->repr.as_ty != TY_RANGE ||
+          bv->repr.kind != RK_BOXED ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "bad range.cover_poly call_op";
+      return NULL;
     case BP_POW:
       if (!dv || !bv || av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR ||
           dv->repr.kind != RK_SCALAR || av->repr.big || bv->repr.big || dv->repr.big)
@@ -1554,9 +1562,14 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         }
       }
       else if (is_bit) {
-        if (av->repr.as_ty != TY_INT || av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR ||
-            dv->repr.as_ty != TY_INT || dv->repr.kind != RK_SCALAR)
-          return "bitwise binop requires scalar int operands and dst";
+        int is_bool_bit = (in->u.binop == LBIN_BAND || in->u.binop == LBIN_BOR || in->u.binop == LBIN_BXOR) &&
+                          av->repr.as_ty == TY_BOOL && av->repr.kind == RK_SCALAR &&
+                          bv->repr.kind == RK_SCALAR &&
+                          dv->repr.as_ty == TY_BOOL && dv->repr.kind == RK_SCALAR;
+        if (!is_bool_bit &&
+            (av->repr.as_ty != TY_INT || av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR ||
+             dv->repr.as_ty != TY_INT || dv->repr.kind != RK_SCALAR))
+          return "bitwise binop requires scalar int (or bool &/|/^) operands and dst";
       }
       else {
         if ((av->repr.as_ty != TY_INT && av->repr.as_ty != TY_FLOAT) ||
@@ -3101,7 +3114,9 @@ int lir_inst_is_pure_inline_op(const LirFunc *fn, const LirInst *in) {
       }
       if (av->repr.as_ty == TY_FLOAT && bv->repr.as_ty == TY_FLOAT)
         return bop != LBIN_MOD;
-      if (av->repr.as_ty == TY_BOOL || av->repr.as_ty == TY_SYMBOL)
+      if (av->repr.as_ty == TY_BOOL)
+        return bop == LBIN_EQ || bop == LBIN_NE || bop == LBIN_BAND || bop == LBIN_BOR || bop == LBIN_BXOR;
+      if (av->repr.as_ty == TY_SYMBOL)
         return bop == LBIN_EQ || bop == LBIN_NE;
       return 0;
     }
@@ -3239,9 +3254,10 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
               row->prim == BP_ARR_CLEAR || row->prim == BP_ARR_ROTATE_BANG ||
               row->prim == BP_ARR_REVERSE_BANG ||
               row->prim == BP_ARR_FILL || row->prim == BP_ARR_CONCAT ||
-              row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_HASH_DELETE || !fn->vals[in->a].non_null) ma = 1;
+              row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_HASH_DELETE ||
+              row->prim == BP_RANGE_COVER_POLY || !fn->vals[in->a].non_null) ma = 1;
           if (row && (row->prim == BP_ARR_FILL || row->prim == BP_ARR_CONCAT ||
-                      row->prim == BP_ARR_SLICE_BANG2) && in->b >= 0) mb = 1;
+                      row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_RANGE_COVER_POLY) && in->b >= 0) mb = 1;
           else if (row && (row->prim == BP_STR_PLUS || row->prim == BP_STR_INCLUDE ||
                            row->prim == BP_STR_START_WITH || row->prim == BP_STR_END_WITH ||
                            row->prim == BP_STR_SPLIT || row->prim == BP_STR_INDEX ||
@@ -5445,6 +5461,51 @@ static int lir_self_test_part3(void) {
       fails++;
     }
     lir_func_free(fpc);
+
+    /* #33: Bool &/|/^ binops and BP_RANGE_COVER_POLY verifier checks */
+    LirFunc *fbr = lir_func_new(NULL, v68abi, 0);
+    int bbr = lir_new_block(fbr);
+    Repr t_rng = { .kind = RK_STRUCT, .ty = TY_RANGE, .as_ty = TY_RANGE };
+    int vb1 = lir_new_val(fbr, t_bool);
+    int vb2 = lir_new_val(fbr, t_bool);
+    int vband = lir_new_val(fbr, t_bool);
+    int vbi1 = lir_new_val(fbr, t_int);
+    int vbi2 = lir_new_val(fbr, t_int);
+    int vbrng = lir_new_val(fbr, t_rng);
+    int vbbx = lir_new_val(fbr, t_poly);
+    int vbcov = lir_new_val(fbr, t_bool);
+    int vbret = lir_new_val(fbr, t_int);
+    lir_emit(fbr, bbr, LIR_CONST_BOOL, vb1, 0)->u.i = 1;
+    lir_emit(fbr, bbr, LIR_CONST_BOOL, vb2, 0)->u.i = 0;
+    LirInst *ibb = lir_emit(fbr, bbr, LIR_BINOP, vband, 0);
+    ibb->u.binop = LBIN_BAND; ibb->a = vb1; ibb->b = vb2;
+    lir_emit(fbr, bbr, LIR_CONST_INT, vbi1, 0)->u.i = 0;
+    lir_emit(fbr, bbr, LIR_CONST_INT, vbi2, 0)->u.i = 10;
+    LirInst *irn2 = lir_emit(fbr, bbr, LIR_RANGE_NEW, vbrng, 0);
+    irn2->a = vbi1; irn2->b = vbi2; irn2->u.i = 0;
+    lir_emit(fbr, bbr, LIR_CONST_NIL, vbbx, 0);
+    BuiltinOp r_rcov = { TY_RANGE, "===", 1, 1, BF_ANY, TY_BOOL, BOPE_NONE, NULL, BOP_K(TY_POLY), 0, 0, .prim = BP_RANGE_COVER_POLY, .eff_flags = BOP_EFF_PROTECT_ARG0 };
+    LirInst *irc = lir_emit(fbr, bbr, LIR_CALL_OP, vbcov, 0);
+    irc->u.bop.row = &r_rcov; irc->a = vbrng; irc->b = vbbx;
+    lir_emit(fbr, bbr, LIR_CONST_INT, vbret, 0)->u.i = 0;
+    fbr->blocks[bbr].term.kind = LIR_TERM_RET;
+    fbr->blocks[bbr].term.ret_val = vbret;
+    if (lir_verify(fbr) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#33a valid bool bitop + range.cover_poly rejected: %s)\n", lir_verify(fbr));
+      fails++;
+    }
+    ibb->u.binop = LBIN_SHL;
+    if (!lir_verify(fbr)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#33b accepted bool << bool)\n");
+      fails++;
+    }
+    ibb->u.binop = LBIN_BAND;
+    irc->b = vbi1;
+    if (!lir_verify(fbr)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#33c accepted non-boxed arg in BP_RANGE_COVER_POLY)\n");
+      fails++;
+    }
+    lir_func_free(fbr);
   }
   return fails;
 }

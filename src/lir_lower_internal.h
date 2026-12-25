@@ -54,6 +54,7 @@ typedef struct {
   int override_self_val;
   int in_default_expr;
   int class_body_id;  /* -1 at top-level/methods; >= 0 inside a pure class/module body */
+  int cond_node_id;   /* AST node ID whose value is only tested for truthiness, or -1 */
   Repr iter_hint;
   LirLoop loops[LIR_MAX_LOOP_DEPTH];
   int loop_depth;

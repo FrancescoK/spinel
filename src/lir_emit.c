@@ -608,6 +608,10 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
     case BP_RANGE_TO_A:
       buf_printf(b, "%s = sp_range_to_ia(%s);\n", rd, ra);
       return;
+    case BP_RANGE_COVER_POLY:
+      g_cgp.tu_poly_values = 1;
+      buf_printf(b, "%s = sp_range_cover_poly(&%s, %s);\n", rd, ra, rb);
+      return;
     case BP_POW:
       if (av->repr.as_ty == TY_INT && fn->vals[in->b].repr.as_ty == TY_INT)
         buf_printf(b, "%s = sp_int_pow(%s, %s);\n", rd, ra, rb);

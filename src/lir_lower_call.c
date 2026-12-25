@@ -4,13 +4,16 @@
 
 /* ---- Direct Calls, Nil Dispatch & Layer 1 BuiltinOp Lowering ---- */
 
-int lir_scope_callable_plain(Compiler *c, int mi, int allow_nil_self, int allow_self_cls) {
+static int lir_scope_callable_plain_ex(Compiler *c, int mi, int allow_nil_self,
+                                       int allow_self_cls, int allow_kw) {
   if (mi < 0 || mi >= c->nscopes || !scope_is_emitted(c, mi)) return 0;
   Scope *cal = &c->scopes[mi];
   ScopeAbi cabi = repr_scope_abi(c, mi);
+  int params_ok = cabi.plain_positional || cabi.params.positional_opt ||
+                  (allow_kw && cabi.params.positional_kw);
   if (cal->yields || cal->is_proc_form || cal->is_lowered_yield ||
       cal->is_ext_entry || cal->entry != ENTRY_NONE || cal->ret_rbs_cont ||
-      cal->env_host || !(cabi.plain_positional || cabi.params.positional_opt) ||
+      cal->env_host || !params_ok ||
       (cabi.takes_self_cls && !allow_self_cls) || cabi.has_blk_param || scope_reads_callee(c, mi))
     return 0;
   if (cabi.takes_self) {
@@ -22,6 +25,10 @@ int lir_scope_callable_plain(Compiler *c, int mi, int allow_nil_self, int allow_
     }
   }
   return 1;
+}
+
+int lir_scope_callable_plain(Compiler *c, int mi, int allow_nil_self, int allow_self_cls) {
+  return lir_scope_callable_plain_ex(c, mi, allow_nil_self, allow_self_cls, 0);
 }
 
 
@@ -80,89 +87,225 @@ static int lower_plain_call_args_ex(LirBuild *b, Scope *cal, ScopeAbi cabi, int 
                                     int is_setter, int *orig_rhs, int **out_args) {
   *out_args = NULL;
   int total = cal->nparams;
-  if (total <= 0) return 1;
-  int nopt_nodes = 0;
-  const int *opt_nodes = NULL;
-  if (ac < total) {
-    if (!cabi.params.positional_opt || ac < cabi.params.nreq || ac > total ||
+  int kwh = (ac > 0 && nt_kind(b->nt, av[ac - 1]) == NK_KeywordHashNode) ? av[ac - 1] : -1;
+  int pos_argc = kwh >= 0 ? ac - 1 : ac;
+  if (total <= 0) {
+    if (pos_argc != 0 || kwh >= 0) { lir_fail(b, "callee-abi"); return 0; }
+    return 1;
+  }
+  int kw_base = cabi.params.nreq + cabi.params.nopt;
+  int nkw_params = cabi.params.nkw;
+  if (kwh >= 0 && (!cabi.params.positional_kw || nkw_params <= 0 ||
+                   cabi.takes_self_cls || cabi.has_synth_self || cal->def_node < 0)) {
+    lir_fail(b, "call-arg-shape");
+    return 0;
+  }
+  int nopt_nodes = 0, nkw_nodes = 0;
+  const int *opt_nodes = NULL, *kw_nodes = NULL;
+  if (pos_argc < kw_base || nkw_params > 0) {
+    if (!cabi.params.positional_kw || pos_argc < cabi.params.nreq || pos_argc > kw_base ||
         cabi.takes_self_cls || cabi.has_synth_self || cal->def_node < 0) {
       lir_fail(b, "callee-abi");
       return 0;
     }
     int ps = nt_ref(b->nt, cal->def_node, "parameters");
     opt_nodes = ps >= 0 ? nt_arr(b->nt, ps, "optionals", &nopt_nodes) : NULL;
-    if (!opt_nodes || nopt_nodes != cabi.params.nopt || cabi.params.nreq + nopt_nodes != total) {
+    kw_nodes = ps >= 0 ? nt_arr(b->nt, ps, "keywords", &nkw_nodes) : NULL;
+    if (nopt_nodes != cabi.params.nopt || nkw_nodes != nkw_params ||
+        cabi.params.nreq + nopt_nodes + nkw_nodes != total) {
       lir_fail(b, "callee-abi");
       return 0;
     }
   }
+  else if (pos_argc != total) {
+    lir_fail(b, "callee-abi");
+    return 0;
+  }
+
+  /* Validate keyword hash elements and map source order -> callee param index. */
+  int kwh_n = 0;
+  const int *kwh_elems = kwh >= 0 ? nt_arr(b->nt, kwh, "elements", &kwh_n) : NULL;
+  int *kw_order = kwh_n > 0 ? sp_xmalloc(sizeof(int) * (size_t)kwh_n) : NULL;
+  int *kw_val_node = nkw_params > 0 ? sp_xmalloc(sizeof(int) * (size_t)nkw_params) : NULL;
+  for (int ki = 0; ki < nkw_params; ki++) kw_val_node[ki] = -1;
+  for (int e = 0; e < kwh_n; e++) {
+    if (nt_kind(b->nt, kwh_elems[e]) != NK_AssocNode) {
+      free(kw_order); free(kw_val_node);
+      lir_fail(b, "call-arg-shape");
+      return 0;
+    }
+    int kn_id = nt_ref(b->nt, kwh_elems[e], "key");
+    int vn_id = nt_ref(b->nt, kwh_elems[e], "value");
+    if (kn_id < 0 || vn_id < 0 || nt_kind(b->nt, kn_id) != NK_SymbolNode) {
+      free(kw_order); free(kw_val_node);
+      lir_fail(b, "call-arg-shape");
+      return 0;
+    }
+    const char *ks = nt_str(b->nt, kn_id, "value");
+    int kl = nt_str_len(b->nt, kn_id, "value");
+    int match = -1;
+    if (ks) {
+      for (int ki = 0; ki < nkw_params; ki++) {
+        const char *pn = cal->pnames[kw_base + ki];
+        if (pn && (int)strlen(pn) == kl && memcmp(pn, ks, (size_t)kl) == 0) {
+          match = ki;
+          break;
+        }
+      }
+    }
+    if (match < 0 || kw_val_node[match] >= 0) {
+      free(kw_order); free(kw_val_node);
+      lir_fail(b, "call-arg-shape");
+      return 0;
+    }
+    kw_val_node[match] = vn_id;
+    kw_order[e] = kw_base + match;
+  }
+  int need_any_default = (pos_argc < kw_base);
+  for (int ki = 0; ki < nkw_params; ki++) {
+    if (kw_val_node[ki] < 0) {
+      if (nt_kind(b->nt, kw_nodes[ki]) != NK_OptionalKeywordParameterNode) {
+        free(kw_order); free(kw_val_node);
+        lir_fail(b, "callee-abi");
+        return 0;
+      }
+      need_any_default = 1;
+    }
+  }
+
   int *arg_vals = sp_xmalloc(sizeof(int) * (size_t)total);
   int *arg_nodes = sp_xmalloc(sizeof(int) * (size_t)total);
   Repr *param_reprs = sp_xmalloc(sizeof(Repr) * (size_t)total);
-  int sj[16], sn = 0;
+  int *param_strict_kd = sp_xmalloc(sizeof(int) * (size_t)total);
   for (int i = 0; i < total; i++) {
+    arg_vals[i] = -1;
+    arg_nodes[i] = -1;
     LocalVar *plv = cal->pnames[i] ? scope_local(cal, cal->pnames[i]) : NULL;
-    if (!plv) { free(arg_nodes); free(param_reprs); free(arg_vals); lir_fail(b, "param-slot"); return 0; }
+    if (!plv) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      lir_fail(b, "param-slot");
+      return 0;
+    }
     Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
-    if (!lir_supported_repr(b->c, pr)) { free(arg_nodes); free(param_reprs); free(arg_vals); lir_fail(b, "param-repr"); return 0; }
+    if (!lir_supported_repr(b->c, pr)) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      lir_fail(b, "param-repr");
+      return 0;
+    }
     param_reprs[i] = pr;
-    int sp_kd = param_strict(b->c, cal->idx, i, NULL, NULL);
-    int v = -1;
-    if (i < ac) {
-      arg_nodes[i] = av[i];
-      v = sp_kd ? lower_val(b, av[i]) : lower_val_hint(b, av[i], pr);
+    param_strict_kd[i] = param_strict(b->c, cal->idx, i, NULL, NULL);
+  }
+
+  /* 1. Evaluate all caller-supplied positional args left-to-right. */
+  for (int i = 0; i < pos_argc; i++) {
+    arg_nodes[i] = av[i];
+    int v = param_strict_kd[i] ? lower_val(b, av[i]) : lower_val_hint(b, av[i], param_reprs[i]);
+    if (b->failed || lir_terminated(b)) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      return 0;
     }
-    else {
-      if (i == ac && cabi.takes_self && cabi.self_kind == SA_SELF_PTR) {
-        if (rv < 0 || (!b->fn->vals[rv].non_null && (!written_nm || call_id < 0))) {
-          free(arg_nodes); free(param_reprs); free(arg_vals);
-          lir_fail(b, "opt-default-nil-recv");
-          return 0;
-        }
-        if (!b->fn->vals[rv].non_null) {
-          /* Caller-supplied args (0..ac-1) have evaluated in Ruby source order;
-             nil-check receiver before evaluating callee default expressions. */
-          int is_nil = lower_is_nil(b, rv, call_id);
-          if (b->failed) { free(arg_nodes); free(param_reprs); free(arg_vals); return 0; }
-          int nil_bb = lir_add_block(b);
-          int ok_bb = lir_add_block(b);
-          lir_set_branch(b, is_nil, nil_bb, ok_bb, call_id);
-          b->cur_bb = nil_bb;
-          int nval = lower_const_nil_as(b, repr_storage(b->c, TY_POLY), call_id);
-          LirTerm *nt = &b->fn->blocks[b->cur_bb].term;
-          nt->kind = LIR_TERM_RAISE_NOMETHOD;
-          nt->ret_val = nval;
-          nt->exc_cls = written_nm;
-          nt->node = call_id;
-          b->cur_bb = ok_bb;
-        }
-      }
-      int def_n = nt_ref(b->nt, opt_nodes[i - cabi.params.nreq], "value");
-      if (def_n < 0) { free(arg_nodes); free(param_reprs); free(arg_vals); lir_fail(b, "opt-default"); return 0; }
-      arg_nodes[i] = def_n;
-      Scope *sv_scope = b->scope;
-      int sv_self = b->override_self_val;
-      int sv_def = b->in_default_expr;
-      int sv_cbi = b->class_body_id;
-      b->scope = cal;
-      b->override_self_val = cabi.takes_self ? rv : -1;
-      b->in_default_expr = 1;
-      b->class_body_id = -1;
-      v = sp_kd ? lower_val(b, def_n) : lower_val_hint(b, def_n, pr);
-      b->scope = sv_scope;
-      b->override_self_val = sv_self;
-      b->in_default_expr = sv_def;
-      b->class_body_id = sv_cbi;
-    }
-    if (b->failed || lir_terminated(b)) { free(arg_nodes); free(param_reprs); free(arg_vals); return 0; }
     if (is_setter && i == 0 && orig_rhs) *orig_rhs = v;
-    Repr vr = b->fn->vals[v].repr;
-    if (sp_kd && (vr.kind == RK_OPT || vr.kind == RK_BOXED || vr.as_ty == TY_NIL)) {
-      if (sn >= 16) { free(arg_nodes); free(param_reprs); free(arg_vals); lir_fail(b, "strict-arity"); return 0; }
-      sj[sn++] = i;
+    arg_vals[i] = v;
+  }
+
+  /* 2. Evaluate all caller-supplied keyword args in exact source order. */
+  for (int e = 0; e < kwh_n; e++) {
+    int pi = kw_order[e];
+    int vn = kw_val_node[pi - kw_base];
+    arg_nodes[pi] = vn;
+    int v = param_strict_kd[pi] ? lower_val(b, vn) : lower_val_hint(b, vn, param_reprs[pi]);
+    if (b->failed || lir_terminated(b)) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      return 0;
+    }
+    arg_vals[pi] = v;
+  }
+
+  /* 3. If any callee default must run on a nullable receiver, nil-check receiver
+        once AFTER all caller-supplied arguments and BEFORE any default expression. */
+  if (need_any_default && cabi.takes_self && cabi.self_kind == SA_SELF_PTR) {
+    if (rv < 0 || (!b->fn->vals[rv].non_null && (!written_nm || call_id < 0))) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      lir_fail(b, "opt-default-nil-recv");
+      return 0;
+    }
+    if (!b->fn->vals[rv].non_null) {
+      int is_nil = lower_is_nil(b, rv, call_id);
+      if (b->failed) {
+        free(kw_order); free(kw_val_node); free(param_strict_kd);
+        free(arg_nodes); free(param_reprs); free(arg_vals);
+        return 0;
+      }
+      int nil_bb = lir_add_block(b);
+      int ok_bb = lir_add_block(b);
+      lir_set_branch(b, is_nil, nil_bb, ok_bb, call_id);
+      b->cur_bb = nil_bb;
+      int nval = lower_const_nil_as(b, repr_storage(b->c, TY_POLY), call_id);
+      LirTerm *nt = &b->fn->blocks[b->cur_bb].term;
+      nt->kind = LIR_TERM_RAISE_NOMETHOD;
+      nt->ret_val = nval;
+      nt->exc_cls = written_nm;
+      nt->node = call_id;
+      b->cur_bb = ok_bb;
+    }
+  }
+
+  /* 4. Evaluate omitted optional positional and optional keyword defaults in
+        exact callee parameter declaration order. */
+  for (int i = 0; i < total; i++) {
+    if (arg_vals[i] >= 0) continue;
+    int def_n = (i < kw_base)
+      ? nt_ref(b->nt, opt_nodes[i - cabi.params.nreq], "value")
+      : nt_ref(b->nt, kw_nodes[i - kw_base], "value");
+    if (def_n < 0) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      lir_fail(b, "opt-default");
+      return 0;
+    }
+    arg_nodes[i] = def_n;
+    Scope *sv_scope = b->scope;
+    int sv_self = b->override_self_val;
+    int sv_def = b->in_default_expr;
+    int sv_cbi = b->class_body_id;
+    b->scope = cal;
+    b->override_self_val = cabi.takes_self ? rv : -1;
+    b->in_default_expr = 1;
+    b->class_body_id = -1;
+    int v = param_strict_kd[i] ? lower_val(b, def_n) : lower_val_hint(b, def_n, param_reprs[i]);
+    b->scope = sv_scope;
+    b->override_self_val = sv_self;
+    b->in_default_expr = sv_def;
+    b->class_body_id = sv_cbi;
+    if (b->failed || lir_terminated(b)) {
+      free(kw_order); free(kw_val_node); free(param_strict_kd);
+      free(arg_nodes); free(param_reprs); free(arg_vals);
+      return 0;
     }
     arg_vals[i] = v;
   }
+
+  free(kw_order);
+  free(kw_val_node);
+
+  int sj[16], sn = 0;
+  for (int i = 0; i < total; i++) {
+    Repr vr = b->fn->vals[arg_vals[i]].repr;
+    if (param_strict_kd[i] && (vr.kind == RK_OPT || vr.kind == RK_BOXED || vr.as_ty == TY_NIL)) {
+      if (sn >= 16) {
+        free(param_strict_kd); free(arg_nodes); free(param_reprs); free(arg_vals);
+        lir_fail(b, "strict-arity");
+        return 0;
+      }
+      sj[sn++] = i;
+    }
+  }
+  free(param_strict_kd);
   /* Unwrap strict parameters AFTER all arguments have evaluated in source order,
      and in the callee's first-use order (param_strict's ord). */
   for (int a = 1; a < sn; a++) {
@@ -1333,6 +1476,7 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
 }
 
 int lower_super(LirBuild *b, int id, int want_val) {
+  if (b->in_default_expr) return lir_fail(b, "opt-default-super");
   if (nt_ref(b->nt, id, "block") >= 0) return lir_fail(b, "super-block");
   if (nt_int(b->nt, id, "upl_id", 0) > 0) return lir_fail(b, "warn-uplevel");
   if (dedit_site_pending(b->c, id) || cplan_refuse(b->c, id).dispatch == CP_REFUSE)
@@ -1582,8 +1726,13 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       nt_int(b->nt, id, "dyn_arm", 0) || dedit_site_pending(b->c, id) ||
       cplan_refuse(b->c, id).dispatch == CP_REFUSE)
     return lir_fail(b, "call-context");
+  int has_kwh = 0;
   for (int i = 0; i < ac; i++) {
     NodeKind ak = nt_kind(b->nt, av[i]);
+    if (ak == NK_KeywordHashNode && i == ac - 1) {
+      has_kwh = 1;
+      continue;
+    }
     if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode ||
         ak == NK_ForwardingArgumentsNode)
       return lir_fail(b, "call-arg-shape");
@@ -1719,10 +1868,13 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
            class_reopen_own_cmethod(b->c, cp.mi)))
         return lir_fail(b, "callee-abi");
     }
-    int arity_ok = (cal->nparams == ac) ||
-                   (cabi.params.positional_opt && ac >= cabi.params.nreq && ac <= cal->nparams &&
+    int pos_ac = has_kwh ? ac - 1 : ac;
+    int arity_ok = (!has_kwh && cabi.params.nkw == 0 && cal->nparams == ac) ||
+                   (cabi.params.positional_kw &&
+                    pos_ac >= cabi.params.nreq && pos_ac <= cabi.params.nreq + cabi.params.nopt &&
+                    (!has_kwh || cabi.params.nkw > 0) &&
                     !cabi.takes_self_cls && !cabi.has_synth_self);
-    if (!lir_scope_callable_plain(b->c, cp.mi, 0, call_cls_id >= 0) || !arity_ok)
+    if (!lir_scope_callable_plain_ex(b->c, cp.mi, 0, call_cls_id >= 0, 1) || !arity_ok)
       return lir_fail(b, "callee-abi");
     int rvis = SP_VIS_PUBLIC;
     if (cplan_root_closed(b->c, id, &rvis) >= 0) return lir_fail(b, "root-closed");
@@ -1750,7 +1902,7 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         rv = lower_obj_cast(b, rv, cal->class_id, id);
     }
 
-    int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
+    int is_setter = (ac == 1 && !has_kwh && call_is_setter_assign(b->nt, id));
     int orig_rhs = -1;
     int *arg_vals = NULL;
     if (!lower_plain_call_args_ex(b, cal, cabi, rv, id, written_nm, av, ac, is_setter, &orig_rhs, &arg_vals)) return -1;
@@ -1776,6 +1928,7 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     if (is_setter) return want_val ? orig_rhs : -1;
     return d;
   }
+  if (has_kwh) return lir_fail(b, "call-arg-shape");
   if (cp.dispatch == CP_SWITCH || cp.dispatch == CP_PER_ARM) {
     /* Boxed binary operator where Layer 1 cplan_poly_binop_plain / cplan_poly_eq_plain
        proves every reachable plain user class arm is dispatched by sp_user_binop_dispatch. */
@@ -1787,7 +1940,7 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       if (prow && prow->prim != BP_NONE &&
           ((prow->prim == BP_EQ || prow->prim == BP_NE)
              ? cplan_poly_eq_plain(b->c, id, prow->prim == BP_NE)
-             : cplan_poly_binop_plain(b->c, id, prow->name))) {
+             : cplan_poly_binop_plain(b->c, id, prow->name, id == b->cond_node_id))) {
         int av0 = lower_val(b, av[0]);
         if (b->failed || lir_terminated(b)) return -1;
         return lower_poly_binop(b, id, prow, written_nm, rv, av0);
@@ -2025,11 +2178,17 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     }
   }
 
-  if (rv < 0 && recv_n < 0 && b->fn->abi.takes_self && nm) {
-    Repr sr; int nn = 0;
-    if (b->fn->abi.self_kind == SA_SELF_NIL || lir_self_repr(b->c, b->scope, b->fn->abi, &sr, &nn)) {
-      rv = lir_lower_self(b, id);
-      if (b->failed) return -1;
+  if (rv < 0 && recv_n < 0 && nm) {
+    if (b->in_default_expr) {
+      if (b->override_self_val >= 0) rv = b->override_self_val;
+      else return lir_fail(b, "opt-default-self");
+    }
+    else if (b->fn->abi.takes_self) {
+      Repr sr; int nn = 0;
+      if (b->fn->abi.self_kind == SA_SELF_NIL || lir_self_repr(b->c, b->scope, b->fn->abi, &sr, &nn)) {
+        rv = lir_lower_self(b, id);
+        if (b->failed) return -1;
+      }
     }
   }
   if (rv < 0 || !nm) {

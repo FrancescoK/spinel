@@ -1427,6 +1427,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_RANGE, "clone", 1, 1, BF_ANY, TY_RANGE, BOPE_RANGE_CLONE, NULL, 0, 0, BOPF_KEYWORDS, 1 },
   { TY_RANGE, "freeze", 0, 0, BF_ANY, TY_RANGE, BOPE_RANGE_FREEZE, NULL, 0, 0, 0, 1 },
   { TY_RANGE, "to_a",   0, 0, BF_NONE, TY_INT_ARRAY, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_RANGE_TO_A },
+  { TY_RANGE, "===",    1, 1, BF_ANY,  TY_BOOL, BOPE_NONE, NULL, BOP_K(TY_POLY), 0, 0, .prim = BP_RANGE_COVER_POLY, .eff_flags = BOP_EFF_PROTECT_ARG0 },
 
   /* a Range of Times: its ends and membership compare the Times; anything that iterates raises CRuby's TypeError */
   { TY_TIME_RANGE, "begin", 0, 0, BF_ANY, TY_POLY, BOPE_TEMPLATE, "sp_trange_begin_v($r)", 0 },
@@ -2754,6 +2755,9 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT, ">=", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_NUMERIC, 0, BOPF_NO_RAISE, .prim = BP_GE, .eff_flags = BOP_EFF_NO_GC },
   { TY_BOOL, "==", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_SCALAR5, 0, BOPF_NO_RAISE_NILOK, .prim = BP_EQ, .eff_flags = BOP_EFF_NO_GC },
   { TY_BOOL, "!=", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_SCALAR5, 0, BOPF_NO_RAISE_NILOK, .prim = BP_NE, .eff_flags = BOP_EFF_NO_GC },
+  { TY_BOOL, "&",  1, 1, BF_ANY, TY_BOOL,    BOPE_NONE, NULL, BOP_K(TY_BOOL), 0, BOPF_NO_RAISE, .prim = BP_BAND, .eff_flags = BOP_EFF_NO_GC },
+  { TY_BOOL, "|",  1, 1, BF_ANY, TY_BOOL,    BOPE_NONE, NULL, BOP_K(TY_BOOL), 0, BOPF_NO_RAISE, .prim = BP_BOR,  .eff_flags = BOP_EFF_NO_GC },
+  { TY_BOOL, "^",  1, 1, BF_ANY, TY_BOOL,    BOPE_NONE, NULL, BOP_K(TY_BOOL), 0, BOPF_NO_RAISE, .prim = BP_BXOR, .eff_flags = BOP_EFF_NO_GC },
   { TY_SYMBOL, "==", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_SCALAR5, 0, BOPF_NO_RAISE_NILOK, .prim = BP_EQ, .eff_flags = BOP_EFF_NO_GC },
   { TY_SYMBOL, "!=", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_SCALAR5, 0, BOPF_NO_RAISE_NILOK, .prim = BP_NE, .eff_flags = BOP_EFF_NO_GC },
   { TY_NIL, "==", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, BOPK_SCALAR5, 0, BOPF_NO_RAISE_NILOK, .prim = BP_EQ, .eff_flags = BOP_EFF_NO_GC },
