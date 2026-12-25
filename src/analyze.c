@@ -37165,7 +37165,10 @@ int make_yield_proc_forms(Compiler *c) {
        unspliced (a boxed receiver's dispatch arm) passes its block on to
        the version current at the call, as the spliced entry does */
     int own_entry = src->entry == ENTRY_DISPATCH && pf_entry_plain_params(nt, src->def_node);
-    if (named != s && !own_entry && !init_version && !top_bound && !entry_arm && !case_eqq && !obj_version) {
+    /* (and a version a later def replaces, which a call bound by its version runs: a boxed receiver's arm passes it the
+       block as a proc, and the clone of the name is another version's; an initialize's are init_version's) */
+    int bound_version = src->replaced && other_caller && src->class_id >= 0 && !is_initialize_name(src->name);
+    if (named != s && !own_entry && !init_version && !top_bound && !entry_arm && !case_eqq && !obj_version && !bound_version) {
       src->pf_by_name = 1;
       continue;
     }

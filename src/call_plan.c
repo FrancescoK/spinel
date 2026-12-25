@@ -34725,6 +34725,21 @@ static void ver_need_hooks(Compiler *c, VerNeeds *o) {
       VerNeed w = { VER_ENTRY_CHAIN, k, 0, mi, 0, cn, 0, VF_NONE };
       if (!ver_need_has(c, o, w)) ver_need_add(o, w);
     }
+  /* (and the #to_a the shared switch of a boxed splat calls, cplan_to_a_hook: where each instance has one, and a
+     later version than the one its class starts with) */
+  for (int k = 0; k < c->nclasses; k++) {
+    if (comp_class_is_module(c, &c->classes[k]) || is_builtin_reopen(c->classes[k].name)) continue;
+    ElabVersion av[VER_MAX_ARMS];
+    int nv = hook_versions(c, k, "to_a", av, VER_MAX_ARMS), plain = nv >= 2 && nv <= VER_MAX_ARMS && !av[nv - 1].v->early;
+    for (int j = 0; plain && j < nv; j++) plain = av[j].v->kind != LR_UNDEF && av[j].v->kind != LR_REMOVE;
+    if (!plain || !elab_instance_has(c, k, "to_a")) continue;
+    unsigned fl = CT_METHODS | CT_SHARED;
+    MethodLookup ml = { .def_class = -1 };
+    int mi = ct_lookup(c, -1, k, "to_a", &fl, &ml);
+    if (mi < 0 || c->scopes[mi].mixin_guarded || !ct_versioned(c, mi, "to_a")) continue;
+    VerNeed w = { VER_ENTRY_CHAIN, k, 0, mi, 0, "to_a", 0, VF_NONE };
+    if (!ver_need_has(c, o, w)) ver_need_add(o, w);
+  }
   mtab_leave(c);
 }
 
@@ -38919,6 +38934,8 @@ CplanClassHook cplan_to_a_hook(Compiler *c, int host, int op, int cid, char *err
     mtab_enter(c);
     raw_mi = call_target(c, -1, cid, "to_a", CT_METHODS | CT_SHARED, &ml);
     mtab_leave(c);
+    int e = raw_mi >= 0 ? cplan_hook_entry(c, cid, "to_a", 0) : -1;   /* (the version that stands when the switch runs) */
+    if (e >= 0) raw_mi = e, ml.def_class = cid;
   }
   int mi = raw_mi;
   { int pfi = mi >= 0 ? scope_proc_form_of(c, mi) : -1; if (pfi >= 0) mi = pfi; }
