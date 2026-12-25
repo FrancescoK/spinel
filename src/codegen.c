@@ -1644,7 +1644,12 @@ static void emit_obj_conv_call_inline(Compiler *c, int node, TyKind t, int def, 
     free(hide.p);
     if (may_nil && !to_int) buf_printf(b, "_t%d ? ", tr);
     if (unbox && may_nil) buf_puts(b, unbox);
-    { char self[32]; snprintf(self, sizeof self, "_t%d", tr); emit_conv_call(c, mi_c, self, 0, b); }
+    {
+      char self[32]; snprintf(self, sizeof self, "_t%d", tr);
+      Buf bs = {0};
+      emit_conv_call(c, mi_c, emit_arm_self_boxed(c, ty_object_class(t), def, self, 0, &bs) ? bs.p : self, 0, b);
+      free(bs.p);
+    }
     if (unbox && may_nil) buf_puts(b, tail);
     if (may_nil && !to_int) buf_printf(b, " : %s", nil_ans);
     buf_puts(b, "; })");
@@ -1659,8 +1664,10 @@ static void emit_obj_conv_call_inline(Compiler *c, int node, TyKind t, int def, 
     buf_puts(&self, "(");
     emit_expr(c, node, &self);
     buf_puts(&self, ")");
-    emit_conv_call(c, mi_c, self.p, !by_value, b);
-    free(self.p);
+    Buf bs = {0};
+    int bx = emit_arm_self_boxed(c, ty_object_class(t), def, self.p, 0, &bs);
+    emit_conv_call(c, mi_c, bx ? bs.p : self.p, !by_value && !bx, b);
+    free(self.p); free(bs.p);
   }
   if (unbox) buf_puts(b, tail);
 }
@@ -2876,8 +2883,10 @@ void emit_str_cmp_conv(Compiler *c, int node, int tmp, Buf *b) {
   Scope *m = &c->scopes[mi];
   Buf call = {0};
   char self[160];
-  snprintf(self, sizeof self, "(sp_%s *)_t%d.v.p", c->classes[lookup.def_class].c_name, tmp);
-  emit_conv_call(c, mi, self, 1, &call);
+  int bx = repr_self_boxed(c, mi);
+  if (bx) snprintf(self, sizeof self, "_t%d", tmp);
+  else snprintf(self, sizeof self, "(sp_%s *)_t%d.v.p", c->classes[lookup.def_class].c_name, tmp);
+  emit_conv_call(c, mi, self, !bx, &call);
   buf_printf(b, "(_t%d.tag == SP_TAG_OBJ ? ", tmp);
   if (repr_method_ret_is_handle(m)) buf_printf(b, "sp_String_cstr_nil(%s)", call.p);
   else {
@@ -15230,10 +15239,11 @@ int emit_delegate_undef_arm(Compiler *c, int id, int recv, int argc, const int *
 }
 
 /* Is a display method class owner defines, run for an instance of class cid, a reopened Array's or Hash's for an
-   instance of the program's subclass of it? Such a method takes self boxed (infer_builtin_self), where any other
-   inherited one takes the instance as its ancestor's struct. */
+   instance of the program's subclass of it, or Object's for a class with none of its own yet? Such a method takes self
+   boxed (infer_builtin_self), where any other inherited one takes the instance as its ancestor's struct. */
 static int display_self_boxed(Compiler *c, int owner, int cid) {
-  return owner >= 0 && owner != cid && c->classes[cid].ary_root > 0 && class_is_builtin_class_reopen(c, owner) &&
+  return owner >= 0 && owner != cid && (c->classes[cid].ary_root > 0 || owner == comp_core_class(c, CORE_OBJECT)) &&
+         class_is_builtin_class_reopen(c, owner) &&
          infer_builtin_self(c, owner) == TY_POLY;
 }
 const char *obj_str_cname(Compiler *c, int site, int cid, int want_inspect) {
@@ -15369,7 +15379,8 @@ static int emit_obj_display_of(Compiler *c, int cid, int mi, int owner, DisplayU
     free(at.p);
   }
   else if (mi >= 0 && display_self_boxed(c, owner, cid)) {
-    emit_boxed_text(c, self_ty, self, &call);
+    if (armed && !class_is_exc_subclass(c, cid)) buf_printf(&call, "sp_box_nullable_obj_dyn((void *)%s, 0)", self);
+    else emit_boxed_text(c, self_ty, self, &call);
     buf_printf(&call, "%s)", blk);
   }
   else {
@@ -21340,8 +21351,12 @@ void emit_exc_reopen_arm(Compiler *c, int id, int mi, const char *self, Scope *s
   Scope *m = &c->scopes[mi];
   Buf call = {0}, pre = {0};
   CgPre saved = cg_pre_enter(&pre, 0);
-  ArmDflt arm = arm_dflt_enter(self, m);
-  buf_printf(&call, "%s((sp_Exception *)%s", mc_method(c, m), self);
+  /* (a method of Object, whose version the exception runs, takes self boxed) */
+  int bs = repr_self_kind_for(c, m->class_id, mi) == SA_SELF_BOXED;
+  Buf xself = {0};
+  if (bs) emit_boxed_text(c, TY_EXCEPTION, self, &xself);
+  ArmDflt arm = arm_dflt_enter(bs ? xself.p : self, m);
+  buf_printf(&call, "%s(%s%s", mc_method(c, m), bs ? "" : "(sp_Exception *)", bs ? xself.p : self);
   if (super_from) emit_super_args(c, id, super_from, mi, ", ", &call);
   else emit_args_filled(c, mi, nt_ref(c->nt, id, "arguments"), ", ", &call);
   arm_dflt_leave(arm);
@@ -21359,7 +21374,7 @@ void emit_exc_reopen_arm(Compiler *c, int id, int mi, const char *self, Scope *s
   else if (read_bytes) buf_printf(b, "sp_strbuf_read(%s)", call.p);
   else buf_puts(b, call.p);
   if (pre.len) buf_puts(b, "; })");
-  free(pre.p); free(call.p);
+  free(pre.p); free(call.p); free(xself.p);
 }
 
 /* emit_super's target from the super's plan (call_plan.c), or -1. The plan
@@ -21815,20 +21830,23 @@ static void emit_struct_super_spread(Compiler *c, ClassInfo *cls, const int *arg
    super into Object's (boxed-self) method hands on. */
 void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b) {
   if (s->is_cmethod) { emit_boxed_text(c, TY_CLASS, g_cg.self.self, b); return; }
-  int cls = s->class_id;
-  switch (repr_self_kind_for(c, cls, (int)(s - c->scopes))) {
-    case SA_SELF_STRBUF:    emit_boxed_repr(c, repr_rendered(c, TY_STRING, 1), g_cg.self.self, b); break;
-    case SA_SELF_STR_BYTES: emit_boxed_text(c, TY_STRING, g_cg.self.self, b); break;
-    case SA_SELF_INT:       emit_boxed_text(c, TY_INT, g_cg.self.self, b); break;
-    case SA_SELF_FLOAT:     emit_boxed_text(c, TY_FLOAT, g_cg.self.self, b); break;
-    case SA_SELF_SYM:       emit_boxed_text(c, TY_SYMBOL, g_cg.self.self, b); break;
+  emit_class_self_boxed(c, s->class_id, (int)(s - c->scopes), g_cg.self.self, b);
+}
+/* The same for the self `self` of class cls's instance method mi (-1: any that takes it as they all do) */
+void emit_class_self_boxed(Compiler *c, int cls, int mi, const char *self, Buf *b) {
+  switch (repr_self_kind_for(c, cls, mi)) {
+    case SA_SELF_STRBUF:    emit_boxed_repr(c, repr_rendered(c, TY_STRING, 1), self, b); break;
+    case SA_SELF_STR_BYTES: emit_boxed_text(c, TY_STRING, self, b); break;
+    case SA_SELF_INT:       emit_boxed_text(c, TY_INT, self, b); break;
+    case SA_SELF_FLOAT:     emit_boxed_text(c, TY_FLOAT, self, b); break;
+    case SA_SELF_SYM:       emit_boxed_text(c, TY_SYMBOL, self, b); break;
     case SA_SELF_NIL:       buf_puts(b, "sp_box_nil()"); break;
-    case SA_SELF_BOOL:      emit_boxed_text(c, TY_BOOL, g_cg.self.self, b); break;
-    case SA_SELF_BOXED:     buf_puts(b, g_cg.self.self); break;
-    case SA_SELF_RANGE:     emit_boxed_text(c, TY_RANGE, g_cg.self.self, b); break;
-    case SA_SELF_TIME:      emit_boxed_text(c, TY_TIME, g_cg.self.self, b); break;
-    case SA_SELF_REGEX:     emit_boxed_text(c, TY_REGEX, g_cg.self.self, b); break;
-    default:                emit_boxed_text(c, ty_object(cls), g_cg.self.self, b); break;
+    case SA_SELF_BOOL:      emit_boxed_text(c, TY_BOOL, self, b); break;
+    case SA_SELF_BOXED:     buf_puts(b, self); break;
+    case SA_SELF_RANGE:     emit_boxed_text(c, TY_RANGE, self, b); break;
+    case SA_SELF_TIME:      emit_boxed_text(c, TY_TIME, self, b); break;
+    case SA_SELF_REGEX:     emit_boxed_text(c, TY_REGEX, self, b); break;
+    default:                emit_boxed_text(c, class_is_builtin_class_reopen(c, cls) ? infer_builtin_self(c, cls) : ty_object(cls), self, b); break;
   }
 }
 
@@ -23170,9 +23188,17 @@ static void emit_super_instance_target(Compiler *c, int id, Scope *s, int mi, Bu
        which a program class deriving from it reaches by super --
        activesupport's HashWithIndifferentAccess#reverse_merge -- and which
        have no struct to cast self to. */
-    emit_reopen_self_boxed(c, s, b);
+    Buf sb = {0};
+    emit_reopen_self_boxed(c, s, &sb);
+    buf_puts(b, sb.p);
+    /* (and its defaults read self so) */
+    ArmDflt arm = arm_dflt_enter(sb.p, &c->scopes[mi]);
+    emit_super_call_tail(c, id, s, mi, 1, b);
+    arm_dflt_leave(arm);
+    free(sb.p);
+    return;
   }
-  else if (class_is_exc_reopen(c, defcls))
+  if (class_is_exc_reopen(c, defcls))
     buf_printf(b, "(sp_Exception *)%s", g_cg.self.self);
   else if (repr_self_handle(c, mi) || repr_self_handle(c, (int)(s - c->scopes)))
     emit_reopen_self_arg(c, id, mi, b);

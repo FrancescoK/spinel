@@ -3266,10 +3266,14 @@ int emit_call_object_override_arms(Compiler *c, int id, Buf *b, const NodeTable 
           buf_printf(b, "); SP_GC_ROOT(_t%d); ", nht);
         }
         buf_printf(b, "%s(", mc_method(c, nm2));
-        if (!nval) buf_printf(b, "(sp_%s *)", c->classes[ml.def_class].c_name);
-        buf_puts(b, "(");
-        if (nht) buf_printf(b, "_t%d", nht); else emit_expr(c, nr2, b);
-        buf_puts(b, ")");
+        Buf nself = {0}, nbox = {0};
+        if (nht) buf_printf(&nself, "_t%d", nht); else emit_expr(c, nr2, &nself);
+        if (emit_arm_self_boxed(c, ty_object_class(repr_of(c, nr2).as_ty), ml.def_class, nself.p, 0, &nbox)) buf_puts(b, nbox.p);
+        else {
+          if (!nval) buf_printf(b, "(sp_%s *)", c->classes[ml.def_class].c_name);
+          buf_printf(b, "(%s)", nself.p);
+        }
+        free(nself.p); free(nbox.p);
         if (!plain) emit_args_filled(c, nmi2, na2, ", ", b);
         else if (nc2 == 1) {
           buf_puts(b, ", ");

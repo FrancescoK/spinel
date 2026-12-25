@@ -36491,20 +36491,30 @@ static char *pf_top_receiver_versions(Compiler *c, int n0) {
   /* (the names a top-level def yields under, any version of them: a call
      asks the plan only for one of those) */
   ANameHash yielding; memset(&yielding, 0, sizeof yielding);
+  /* (Object's own too: a class's calls ahead of its own def of the name run Object's, which no name finds there) */
+  int oc = comp_core_class(c, CORE_OBJECT);
+  ANameHash of_object; memset(&of_object, 0, sizeof of_object);
   for (int s = 1; s < n0; s++) {
     const Scope *sc = &c->scopes[s];
-    if (sc->class_id < 0 && !sc->is_cmethod && sc->yields && sc->name) anh_add(&yielding, sc->name);
+    if (sc->is_cmethod || !sc->yields || !sc->name) continue;
+    if (sc->class_id < 0) anh_add(&yielding, sc->name);
+    else if (sc->class_id == oc) anh_add(&of_object, sc->name);
   }
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     const char *name = nt_str(nt, id, "name");
     int recv = nt_ref(nt, id, "receiver");
     if (!name || recv < 0 || nt_kind(nt, recv) == NK_SelfNode) continue;
+    if (anh_has(&of_object, name) && ty_is_object(infer_type(c, recv))) {
+      const CallPlan p = cplan_user_fresh(c, id);
+      if (p.mi >= 0 && p.mi < n0 && p.via == UC_REOPEN && c->scopes[p.mi].class_id == oc) mark[p.mi] = 1;
+    }
     int tm = call_target(c, -1, -1, name, CT_TOP, NULL);
     if (tm < 0 || !c->scopes[tm].name || !anh_has(&yielding, c->scopes[tm].name)) continue;
     const CallPlan p = cplan_user_fresh(c, id);
     if (p.mi >= 0 && p.mi < n0 && cplan_root_reopen_call(c, id, &p) && c->scopes[p.mi].class_id < 0) mark[p.mi] = 1;
   }
   anh_free(&yielding);
+  anh_free(&of_object);
   return mark;
 }
 /* The yielding versions an arm of a version entry calls, marked in a table
@@ -37165,7 +37175,7 @@ int make_yield_proc_forms(Compiler *c) {
                     (s < n0 && entry_arms[s]);
     /* (whether a caller other than the unspliced call of blk_captured may run the clone) */
     int other_caller = src->class_id < 0 || shadow_clone || exc_init || exc_reopen || display || conv || exc_text || hook ||
-                       case_eqq || init_version || entry_arm ||
+                       case_eqq || init_version || entry_arm || top_bound ||
                        pf_wanted(c, bsym ? bsym : comp_scope_user_name(src), src) || pf_alias_wanted(c, src) ||
                        pf_in_class_dispatch(c, src) || (src->ctor_cycle && ctor_graph_init(c, s)) ||
                        pf_cmethod_super_wanted(c, s);

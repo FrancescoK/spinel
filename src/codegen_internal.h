@@ -1026,6 +1026,8 @@ int cmethod_needs_specialization(Compiler *c, int mi, int ci, int def_cls, int *
 enum { CM_SELF_LIST = 2 };   /* (cmethod_takes_self_cls: for a bare list or query of the instance methods alone) */
 /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
 void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
+int emit_arm_self_boxed(Compiler *c, int cid, int defcls, const char *selfptr, int vptr, Buf *b);
+void emit_class_self_boxed(Compiler *c, int cls, int mi, const char *self, Buf *b);
 /* A receiver value already known at the call site, independent of the static owner. */
 const char *emit_cmethod_class_value_arg(Compiler *c, int mi, const char *value, Buf *b);
 const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);

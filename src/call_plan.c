@@ -4391,6 +4391,13 @@ static void cplan_resolve_call(Compiler *c, int id, CallPlan *p, int flags) {
         return;
       }
     }
+    /* (Object's method that yields, ahead of the class's own def: called as on any receiver, through its proc form,
+       which takes self boxed) */
+    int oc = mi >= 0 && c->scopes[mi].yields ? comp_core_class(c, CORE_OBJECT) : -1;
+    if (oc >= 0 && oc != cid && c->scopes[mi].class_id == oc) {
+      cplan_set(p, mi, oc, UC_REOPEN, CP_DIRECT);
+      return;
+    }
     if (mi >= 0) {
       cplan_set(p, mi, cid, UC_INST, cplan_dispatch_form(c, id, cid, name, 1));
       p->chain = 1;
@@ -15165,6 +15172,10 @@ static void ct_landing_classes(Compiler *c, int id, CtLanding at, const char *nm
     if (self_cls >= 0) {
       ct_class_and_descendants(c, id, nm, self_cls, 0, fn, arg);
       ct_class_and_descendants(c, id, nm, self_cls, CT_CMETHOD, fn, arg);
+      /* (self in a method every object has, Object's or Kernel's, is a value of any class) */
+      if (self_cls == oc || self_cls == comp_core_class(c, CORE_KERNEL) || self_cls == comp_core_class(c, CORE_BASIC_OBJECT) ||
+          (oc >= 0 && is_descendant(c, oc, self_cls)))
+        ct_landing_classes(c, id, (CtLanding){ CTL_ANY, -1, at.except, at.inst_only }, nm, fn, arg);
     }
     int iec = ie_class_of(c, id), pk[64], npk = ie_poly_classes_at(c, id, pk, 64);
     if (iec >= 0) ct_class_and_descendants(c, id, nm, iec, 0, fn, arg);

@@ -6099,7 +6099,7 @@ static void emit_pm_keys_call(Compiler *c, int mi, int pat, const char *self, Bu
 /* Shared by case/in and the predicate form. Keep the arity error inside
    the same receiver and qualifier guards as the actual call. On error
    produce an unreachable Hash pointer for the pattern's result slot. */
-static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, int by_value, Buf *b) {
+static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, TyKind pt, Buf *b) {
   char msg[512];
   if (pm_keys_arity_error(c, mi, msg, sizeof msg)) {
     buf_puts(b, "({ ");
@@ -6108,8 +6108,11 @@ static int emit_pm_typed_keys_call(Compiler *c, int pat, int mi, int dc, int t, 
     return 0;
   }
   Buf self = {0};
-  if (!by_value) buf_printf(&self, "(sp_%s *)", c->classes[dc].c_name);
-  buf_printf(&self, "_t%d", t);
+  char tv[24];
+  snprintf(tv, sizeof tv, "_t%d", t);
+  if (emit_arm_self_boxed(c, ty_object_class(pt), dc, tv, 0, &self)) {}
+  else if (comp_ty_value_obj(c, pt)) buf_puts(&self, tv);
+  else buf_printf(&self, "(sp_%s *)%s", c->classes[dc].c_name, tv);
   emit_pm_keys_call(c, mi, pat, self.p, b);
   free(self.p);
   return 1;
@@ -6814,7 +6817,7 @@ static int emit_pm_cond_value(Compiler *c, PmCx *px, int pat, int t, TyKind pt, 
       int dm = comp_deconstruct_keys_method(c, pat, ty_object_class(pt), &ddef);
       if (dm >= 0 && ddef >= 0 && c->scopes[dm].ret != TY_UNKNOWN) {
         Buf call = {0};
-        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, comp_ty_value_obj(c, pt), &call);
+        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, pt, &call);
         TyKind drt = ok ? c->scopes[dm].ret : TY_SYM_POLY_HASH;
         int dt = ++g_tmp;
         Buf *ds = g_pm_hash_sink ? g_pm_hash_sink : g_pre;
@@ -8208,7 +8211,7 @@ void emit_case_match(Compiler *c, int id, Buf *b, int indent, int tail, int valu
       int dm = comp_deconstruct_keys_method(c, pat, ty_object_class(pt), &ddef);
       if (dm >= 0) {
         Buf dkc = {0};
-        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, isv, &dkc);
+        int ok = emit_pm_typed_keys_call(c, pat, dm, ddef, t, pt, &dkc);
         TyKind rrt = ok ? (TyKind)c->scopes[dm].ret : TY_SYM_POLY_HASH;
         int boxed = ok && repr_of_ret(c, &c->scopes[dm]).as_ty == TY_POLY;
         TyKind drt = boxed ? TY_POLY : ty_is_hash(rrt) ? rrt : TY_SYM_POLY_HASH;
@@ -9269,7 +9272,12 @@ static int emit_when_user_eq(Compiler *c, int cond, int t, TyKind pt, TyKind ety
   if (via_eq) buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.v.p == (void *)_t%d) || ", ts, ts, ta);
   /* (the answer is tested as `if` tests it: an object or nil, `x.size > 2 ? x : nil`, when it is not nil) */
   Buf call; memset(&call, 0, sizeof call);
-  buf_printf(&call, "%s(_t%d, ", mc_method(c, ws), ta);
+  char aref[24];
+  snprintf(aref, sizeof aref, "_t%d", ta);
+  Buf aself = {0};
+  int abx = emit_arm_self_boxed(c, ty_object_class(repr_of(c, cond).as_ty), wdef, aref, 0, &aself);
+  buf_printf(&call, "%s(%s, ", mc_method(c, ws), abx ? aself.p : aref);
+  free(aself.p);
   emit_case_subject_arg(c, cond, ws, pt, sref, bref, oint_subj ? oref : NULL, &call);
   emit_eqq_call_tail(c, weq, &call);
   emit_eqq_answer_cond(c, ws, call.p, b);

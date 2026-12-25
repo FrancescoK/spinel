@@ -15776,6 +15776,28 @@ static int reopen_takes_boxed_self(Compiler *c, int cid) {
   return cn && (sp_streq(cn, "Object") || sp_streq(cn, "Array") ||
                 sp_streq(cn, "Hash") || sp_streq(cn, "Numeric"));
 }
+/* Is selfptr the pointer a value type's initialize holds self through (g_self_deref "->"), where method m takes the
+   value: only an initialize does (a version entry's arm of one: scope_takes_self_by_value) */
+static int arm_self_vptr(Compiler *c, int cid, const Scope *m, const char *selfptr) {
+  return comp_ty_value_obj(c, ty_object(cid)) && g_cg.self.self && sp_streq(selfptr, g_cg.self.self) &&
+         g_cg.self.self_deref && sp_streq(g_cg.self.self_deref, "->") && scope_takes_self_by_value(c, m);
+}
+/* Self of class cid, boxed for a method of class defcls that takes it so (Object's, Numeric's, Array's or Hash's
+   reopening), into b; 0 where defcls's take no boxed self, or selfptr holds it boxed already. An Array or Hash
+   subclass's instance is a typed pointer to its own struct, and a program class's instance one to its own, a value
+   type's the value (vptr: a pointer to it); a String's or another builtin's reopening holds self as the builtin's value. */
+int emit_arm_self_boxed(Compiler *c, int cid, int defcls, const char *selfptr, int vptr, Buf *b) {
+  if (cid < 0 || !reopen_takes_boxed_self(c, defcls)) return 0;
+  if (c->classes[cid].ary_root <= 0 && (cid == defcls || reopen_takes_boxed_self(c, cid))) return 0;
+  if (class_is_exc_reopen(c, cid)) emit_obj_self_box(c, cid, selfptr, b);
+  else if (class_is_builtin_class_reopen(c, cid)) emit_class_self_boxed(c, cid, -1, selfptr, b);
+  else {
+    char v[SP_NAMES_BUF];
+    snprintf(v, sizeof v, vptr ? "(*%s)" : "%s", selfptr);
+    emit_boxed_text(c, ty_object(cid), v, b);
+  }
+  return 1;
+}
 
 static void emit_dispatch_in(Compiler *c, int cid, const char *name,
                              const char *selfptr, int argsNode, int blk_node, Buf *b);
@@ -16291,6 +16313,8 @@ else {
           dself = dself_b.p;
         }
       }
+      /* (a method that takes self boxed reads it so in its defaults too) */
+      if (pm && emit_arm_self_boxed(c, cid, pm->class_id, selfptr, arm_self_vptr(c, cid, pm, selfptr), &dself_b)) dself = dself_b.p;
       if (pm && pm->kwrest_idx >= 0 && k == pm->kwrest_idx) {
         /* `**kwrest` callee param: collect the call's unbound keywords --
            the caller's expressions, so with no parameter renames */
@@ -16498,6 +16522,9 @@ else {
     }
     /* the clone answers boxed, whatever this call's type: its value goes
        through the conversion a switch arm's takes (emit_disp_arm_assign) */
+    /* (into a slot that keeps its nil, where the call is read with one) */
+    if (pf_d >= 0 && !ret_is_void && oint_kind(ret) && g_nd.call_id >= 0 && repr_opt_producer(c, g_nd.call_id))
+      slot = repr_dispatch_slot(c, g_nd.call_id, ret, 0);
     Buf pf_call; memset(&pf_call, 0, sizeof pf_call);
     Buf *direct_b = b;
     /* a plain Integer or Float answer into a slot that holds the oint (the
@@ -16522,24 +16549,11 @@ else {
       /* only a value type's initialize holds self through a pointer
          (g_self_deref "->"): its methods take the object, but an initialize
          (a version entry's arm of one) the pointer (scope_takes_self_by_value) */
-      int vptr = comp_ty_value_obj(c, ty_object(cid)) && g_cg.self.self && sp_streq(selfptr, g_cg.self.self) &&
-                 g_cg.self.self_deref && sp_streq(g_cg.self.self_deref, "->") && scope_takes_self_by_value(c, callee);
-      /* An Array or Hash subclass instance is a typed pointer to its own
-         struct, and the reopening's method takes the builtin it starts
-         with, boxed: the version entry of a method the subclass and the
-         reopening both define arms a bare call to the reopening's
-         version, and the pointer passed as it was did not compile. Boxed
-         as every boxed use of the instance is (arysub_box_id). */
-      /* So is a program class's instance reaching a method a reopened
-         Numeric or Object defines (`class Money < Numeric` calling abs). */
-      if (!vptr && cid >= 0 && reopen_takes_boxed_self(c, defcls) &&
-          (c->classes[cid].ary_root > 0 ||
-           (cid != defcls && !reopen_takes_boxed_self(c, cid) && !comp_ty_value_obj(c, ty_object(cid)) &&
-            !is_builtin_reopen(c->classes[cid].name)))) {
-        buf_printf(b, "%s(", mc_method(c, callee));
-        emit_boxed_text(c, ty_object(cid), selfptr, b);
-      }
+      int vptr = arm_self_vptr(c, cid, callee, selfptr);
+      Buf xself = {0};
+      if (emit_arm_self_boxed(c, cid, defcls, selfptr, vptr, &xself)) buf_printf(b, "%s(%s", mc_method(c, callee), xself.p);
       else buf_printf(b, vptr ? "%s((*%s)" : "%s(%s", mc_method(c, callee), selfptr);
+      free(xself.p);
     }
     else
       buf_printf(b, "%s((sp_%s *)%s", mc_method(c, callee), arm_self_cname(c, defcls), selfptr);

@@ -4025,6 +4025,9 @@ int comp_method_version(Compiler *c, int class_id, const char *name, int is_cm, 
   /* an instance chain ends at Object, whose methods the top level defines */
   if (mi < 0 && class_id >= 0 && !is_cm && (mi = sm_version(c, -1, name, 0, def_node)) < 0)
     mi = sm_version_renamed(c, -1, 0, def_node);
+  /* (or a `class Object` body does) */
+  int oc = mi < 0 && class_id >= 0 && !is_cm ? comp_core_class(c, CORE_OBJECT) : -1;
+  if (oc >= 0 && oc != class_id && ((mi = sm_version(c, oc, name, 0, def_node)) >= 0 || (mi = sm_version_renamed(c, oc, 0, def_node)) >= 0)) dc = oc;
   if (mi >= 0) { IMEMO_DEP_SCOPE(mi); if (def_class) *def_class = dc; }
   return mi;
 }

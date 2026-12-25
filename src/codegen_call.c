@@ -15467,9 +15467,11 @@ static int emit_eq_boxed_arm(Compiler *c, int id, int recv, int arg, TyKind rt,
     }
     buf_puts(b, "(!");
     if (!uretb) buf_puts(b, "sp_poly_truthy(");
-    buf_printf(b, "%s((sp_%s *)(", mc_method(c, um), c->classes[ueq_def].c_name);
-    if (ueh) emit_expr(c, recv, b); else buf_printf(b, "_t%d", uet);
-    buf_puts(b, "), ");
+    Buf us = {0}, ub = {0};
+    if (ueh) emit_expr(c, recv, &us); else buf_printf(&us, "_t%d", uet);
+    if (emit_arm_self_boxed(c, ty_object_class(rt), ueq_def, us.p, 0, &ub)) buf_printf(b, "%s(%s, ", mc_method(c, um), ub.p);
+    else buf_printf(b, "%s((sp_%s *)(%s), ", mc_method(c, um), c->classes[ueq_def].c_name, us.p);
+    free(us.p); free(ub.p);
     if (upt == TY_POLY) emit_boxed(c, arg, b);
     else emit_expr(c, arg, b);
     buf_puts(b, ")");

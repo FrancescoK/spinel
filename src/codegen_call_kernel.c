@@ -198,7 +198,12 @@ static int emit_kconv_obj_nil(Compiler *c, int arg, int ci, const char *m1, cons
   const char *cn = c->classes[d].c_name;
   int t = ++g_tmp;
   buf_printf(b, "({ sp_%s *_t%d = (sp_%s *)(", cn, t, cn); emit_expr(c, arg, b);
-  buf_printf(b, "); SP_GC_ROOT(_t%d); _t%d ? %s(_t%d%s) : %s; })", t, t, mc_method(c, &c->scopes[mi]), t, kconv_blk_arg(c, mi), nil_c);
+  char tv[24];
+  snprintf(tv, sizeof tv, "_t%d", t);
+  Buf bs = {0};
+  int bx = emit_arm_self_boxed(c, ci, d, tv, 0, &bs);
+  buf_printf(b, "); SP_GC_ROOT(%s); %s ? %s(%s%s) : %s; })", tv, tv, mc_method(c, &c->scopes[mi]), bx ? bs.p : tv, kconv_blk_arg(c, mi), nil_c);
+  free(bs.p);
   return 1;
 }
 
@@ -667,17 +672,23 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
         buf_puts(b, "sp_kernel_array("); emit_boxed(c, av[0], b); buf_puts(b, ")");
         return 1;
       }
+      Buf as = {0}, abox = {0};
       if (expr_is_held_ref(c, av[0])) {
-        buf_printf(b, "%s((sp_%s *)(", mc_method(c, &c->scopes[ami]), c->classes[adef].c_name);
-        emit_expr(c, av[0], b); buf_printf(b, ")%s)", kconv_blk_arg(c, ami));
+        emit_expr(c, av[0], &as);
+        if (emit_arm_self_boxed(c, acid, adef, as.p, 0, &abox)) buf_printf(b, "%s(%s", mc_method(c, &c->scopes[ami]), abox.p);
+        else buf_printf(b, "%s((sp_%s *)(%s)", mc_method(c, &c->scopes[ami]), c->classes[adef].c_name, as.p);
+        buf_printf(b, "%s)", kconv_blk_arg(c, ami));
       }
       else {
         /* rooted, as Kernel#String roots its #to_str receiver */
-        int tao = ++g_tmp;
-        buf_printf(b, "({ sp_%s *_t%d = (sp_%s *)(", c->classes[adef].c_name, tao, c->classes[adef].c_name);
+        char tv[24];
+        snprintf(tv, sizeof tv, "_t%d", ++g_tmp);
+        buf_printf(b, "({ sp_%s *%s = (sp_%s *)(", c->classes[adef].c_name, tv, c->classes[adef].c_name);
         emit_expr(c, av[0], b);
-        buf_printf(b, "); SP_GC_ROOT(_t%d); %s(_t%d%s); })", tao, mc_method(c, &c->scopes[ami]), tao, kconv_blk_arg(c, ami));
+        int bx = emit_arm_self_boxed(c, acid, adef, tv, 0, &abox);
+        buf_printf(b, "); SP_GC_ROOT(%s); %s(%s%s); })", tv, mc_method(c, &c->scopes[ami]), bx ? abox.p : tv, kconv_blk_arg(c, ami));
       }
+      free(as.p); free(abox.p);
     }
     /* (a yield typed by the program block, inlined with a block that answers nil: the call keeps its kind) */
     else if (at == TY_NIL && ty_is_array(repr_as_ty(c, id)) && repr_as_ty(c, id) != TY_POLY_ARRAY) {
@@ -746,8 +757,11 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
       }
       if (sp_streq(c->scopes[hmi].name, "to_hash")) buf_printf(b, "sp_%s_to_hash(", c->classes[hdef].c_name);
       else { buf_puts(b, mc_method(c, &c->scopes[hmi])); buf_puts(b, "("); }
-      buf_printf(b, "(sp_%s *)(", c->classes[hdef].c_name);
-      emit_expr(c, av[0], b); buf_puts(b, "))");
+      Buf hs = {0}, hbox = {0};
+      emit_expr(c, av[0], &hs);
+      if (emit_arm_self_boxed(c, hci, hdef, hs.p, 0, &hbox)) buf_printf(b, "%s)", hbox.p);
+      else buf_printf(b, "(sp_%s *)(%s))", c->classes[hdef].c_name, hs.p);
+      free(hs.p); free(hbox.p);
     }
     else if (at == TY_NIL || empty_arr_lit) {
       /* result type is TY_POLY_POLY_HASH: emit the raw hash pointer */

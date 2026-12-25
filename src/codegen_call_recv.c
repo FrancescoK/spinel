@@ -629,11 +629,13 @@ static void emit_values_at_boxed(const char *an, const char *pe, const char *vg,
 
 /* The direct call of the container conversion obj_container_conv found:
    the compiled #to_ary / #to_hash of the defining class on the operand. */
-static void emit_obj_conv_call_mi(Compiler *c, int def, int mi, int by_value, const char *recv, Buf *b) {
+static void emit_obj_conv_call_mi(Compiler *c, int cid, int def, int mi, int by_value, const char *recv, Buf *b) {
   Buf self; memset(&self, 0, sizeof self);
-  if (by_value) buf_printf(&self, "(%s)", recv);
+  int bx = emit_arm_self_boxed(c, cid, def, recv, 0, &self);
+  if (bx) {}
+  else if (by_value) buf_printf(&self, "(%s)", recv);
   else buf_printf(&self, "(sp_%s *)(%s)", c->classes[def].c_name, recv);
-  emit_conv_call(c, mi, self.p, !by_value, b);
+  emit_conv_call(c, mi, self.p, !by_value && !bx, b);
   free(self.p);
 }
 
@@ -645,7 +647,7 @@ static void emit_obj_conv_call(Compiler *c, int op, int def, const char *conv, i
     buf_puts(b, "(sp_raise_cls(\"TypeError\", \"no implicit conversion\"), NULL)");
     return;
   }
-  emit_obj_conv_call_mi(c, def, mi, by_value, recv, b);
+  emit_obj_conv_call_mi(c, cid, def, mi, by_value, recv, b);
 }
 
 void emit_obj_container_conv(Compiler *c, int node, int def, const char *conv, Buf *b) {
@@ -7243,7 +7245,7 @@ static int emit_hash_merge_misfit(Compiler *c, int id, TyKind rt, Buf *b) {
       if (byv) snprintf(rv, sizeof rv, "*(sp_%s *)_t%d.v.p", c->classes[def].c_name, t0 + i);
       else snprintf(rv, sizeof rv, "_t%d.v.p", t0 + i);
       Buf cb = {0, 0, 0};
-      emit_obj_conv_call_mi(c, def, hmi, byv, rv, &cb);
+      emit_obj_conv_call_mi(c, ty_object_class(at), def, hmi, byv, rv, &cb);
       buf_printf(b, "_t%d = ", t0 + i);
       emit_boxed_text(c, c->scopes[hmi].ret, cb.p ? cb.p : "NULL", b);
       buf_puts(b, "; ");
@@ -7668,7 +7670,7 @@ static int emit_hash_merge_general(Compiler *c, int id, int recv, int arg, TyKin
       char av[24]; snprintf(av, sizeof av, "_t%d", ta);
       Buf obj = {0, 0, 0}, cv = {0, 0, 0};
       emit_unbox_text(c, at, av, &obj);
-      emit_obj_conv_call_mi(c, def, hmi, comp_ty_value_obj(c, at), obj.p, &cv);
+      emit_obj_conv_call_mi(c, ty_object_class(at), def, hmi, comp_ty_value_obj(c, at), obj.p, &cv);
       buf_printf(b, "(_t%d.tag == SP_TAG_NIL ? sp_poly_hash_merge_arg(_t%d) : ", ta, ta);
       emit_boxed_text(c, mk, cv.p, b); buf_puts(b, ")");
       free(obj.p); free(cv.p);
