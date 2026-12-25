@@ -6623,7 +6623,8 @@ static int ct_pin_for(const Compiler *c, int id, const char *name) {
   return own && sp_streq(own, name) ? pin : -1;
 }
 /* ...the one of them for a receiver of class cls, where the call has a pin per class (a boxed receiver's Method
-   wrapper, bam_pin_class_arms): the pin to a method of a class cls is at or below, none for a class no pin is of */
+   wrapper, bam_pin_class_arms): the pin to a method of the nearest class cls is at or below, none for a class no pin
+   is of */
 static int ct_pin_for_cls(Compiler *c, int id, const char *name, int cls) {
   const struct VerPin *p = ct_pin_find(c, id);
   if (!p) return -1;
@@ -6634,9 +6635,12 @@ static int ct_pin_for_cls(Compiler *c, int id, const char *name, int cls) {
   const struct VerPin *lo = p, *hi = p, *end = c->ver_pins + c->nver_pins;
   while (lo > c->ver_pins && lo[-1].node == id) lo--;
   while (hi + 1 < end && hi[1].node == id) hi++;
-  for (const struct VerPin *q = lo; q <= hi; q++)
-    if (q->scope >= 0 && c->scopes[q->scope].class_id >= 0 && is_descendant(c, cls, c->scopes[q->scope].class_id)) return q->scope;
-  return -1;
+  int best = -1;
+  for (const struct VerPin *q = lo; q <= hi; q++) {
+    int pc = q->scope >= 0 ? c->scopes[q->scope].class_id : -1;
+    if (pc >= 0 && is_descendant(c, cls, pc) && (best < 0 || is_descendant(c, pc, c->scopes[best].class_id))) best = q->scope;
+  }
+  return best;
 }
 /* ...a pin of call id, of name, to a method of a class below cls on the side flags ask (CT_CMETHOD), which a lookup
    on cls's chain does not find: a blank slate's Kernel guard calls a subclass's own method_missing where self is of
@@ -35795,6 +35799,10 @@ static int ver_maker_entries(Compiler *c, unsigned char *capt) {
         int mi = cplan_cmethod_target(c, id, k, bs, CT_CAPTURE);
         if (mi >= 0 && c->scopes[mi].entry != ENTRY_NONE) capt[mi] = 1;
       }
+      int na = 0;
+      CplanClassArm *arms = bs ? cplan_capture_class_arms(c, id, bs, &na) : NULL;
+      for (int i = 0; i < na; i++) if (arms[i].kind == CP_CARM_ENTRY) capt[arms[i].mi] = 1;
+      free(arms);
       /* A saved Method may hold a subclass override. Its super_method
          copies the parent's entry tests without calling the entry. */
       if (!parents_read) continue;

@@ -11525,22 +11525,43 @@ static int bam_class_new(Compiler *c, int id, int recv, const char *sym) {
 
 /* Pin the body call (and its block lane's, bcall) of a boxed receiver's Method wrapper, made at site for sym, to the
    def each class of the program meets at the capture where that def is a version of the name (a later def or a
-   prepend gives the class another): the Method keeps the body it was taken from, as one of a single class's does */
+   prepend gives the class another): the Method keeps the body it was taken from, as one of a single class's does. A
+   pin serves the classes below its def's too, so a class of those with a method nearer than it is pinned to its own
+   (ct_pin_for_cls takes the nearest) */
 static void bam_pin_class_arms(Compiler *c, int site, const char *sym, int call, int bcall) {
-  int na = 0;
+  int na = 0, np = 0;
   CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
-  for (int i = 0; i < na; i++) {
-    int mi = arms[i].mi, ci = mi >= 0 ? c->scopes[mi].class_id : -1;
-    if (arms[i].kind != CP_CARM_METHOD || ci < 0 || comp_class_is_module(c, &c->classes[ci]) ||
-        c->scopes[mi].is_cmethod || call_target(c, -1, arms[i].cls, sym, 0, NULL) == mi) continue;
-    int dup = 0;
-    for (int j = 0; j < i && !dup; j++) dup = arms[j].kind == CP_CARM_METHOD && arms[j].mi == mi;
-    if (dup) continue;
-    cplan_ver_pin(c, call, mi);
-    nt_node_set_int((NodeTable *)c->nt, call, "bam_cls_pins", 1);   /* (its pins are per class: ct_pin_for_cls) */
-    if (bcall >= 0) { cplan_ver_pin(c, bcall, mi); nt_node_set_int((NodeTable *)c->nt, bcall, "bam_cls_pins", 1); }
+  int *pin = na ? sp_xmalloc(sizeof *pin * (size_t)na) : NULL;
+  for (int nearer = 0; nearer < 2; nearer++) {
+    int above = np;
+    if (nearer && !above) break;
+    for (int i = 0; i < na; i++) {
+      int mi = arms[i].mi, ci = mi >= 0 ? c->scopes[mi].class_id : -1;
+      if (arms[i].kind != CP_CARM_METHOD || ci < 0 || comp_class_is_module(c, &c->classes[ci]) || c->scopes[mi].is_cmethod) continue;
+      int own = call_target(c, -1, arms[i].cls, sym, 0, NULL) == mi, need = nearer ? 0 : !own;
+      for (int j = 0; nearer && own && j < above && !need; j++) {
+        int pc = c->scopes[pin[j]].class_id;
+        need = pc != ci && is_descendant(c, ci, pc);
+      }
+      for (int j = 0; j < np && need; j++) need = pin[j] != mi;
+      if (!need) continue;
+      pin[np++] = mi;
+      cplan_ver_pin(c, call, mi);
+      nt_node_set_int((NodeTable *)c->nt, call, "bam_cls_pins", 1);   /* (its pins are per class: ct_pin_for_cls) */
+      if (bcall >= 0) { cplan_ver_pin(c, bcall, mi); nt_node_set_int((NodeTable *)c->nt, bcall, "bam_cls_pins", 1); }
+    }
   }
+  free(pin);
   free(arms);
+}
+
+/* `x.instance_of?(K)`, the test of a boxed capture's arm for class k (K): its reads of x are narrowed to k
+   (isa_guard_local), whatever is below k or mixed into it, as the arm binds a method k is known to have */
+static int bam_split_test(NodeTable *nt, int x, int k, const char *name) {
+  int t = te_call(nt, x, "instance_of?", te_args1(nt, te_class_test(nt, name)), -1);
+  nt_mark_builtin_call(nt, t);
+  nt_node_set_int(nt, t, "bam_split_cls", k + 1);
+  return t;
 }
 
 /* The receiver of a bound Method wrapper's body: `__bam_r`, or a boxed one's `__bam_r[0]` */
@@ -12464,7 +12485,7 @@ static int desugar_builtin_method_obj(Compiler *c) {
                     (rt == TY_EXCEPTION && is_gated_exception_accessor(sym));   /* (a class-gated accessor its class may lack) */
     /* A boxed local that may hold an instance of a class whose sym has
        versions (bam_versions_of), its Method only called or asked about
-       itself (bam_value_only_called): `(if x.is_a?(K) then x.method(:sym) ...
+       itself (bam_value_only_called): `(if x.instance_of?(K) then x.method(:sym) ...
        else x.method(:sym) end)`, each arm a capture on x narrowed to K,
        which holds the version in effect where it stands, and the else the
        wrapper below for every other value. */
@@ -12476,7 +12497,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
       int vk[16], nvk = 0;
       for (int i = 0; ks && i < nk && nvk < 16; i++) {
         int k = ks[i];
-        if (k < 0 || k >= c->nclasses || !c->classes[k].name || comp_class_is_module(c, &c->classes[k])) continue;
+        if (k < 0 || k >= c->nclasses || !c->classes[k].name || comp_class_is_module(c, &c->classes[k]) ||
+            c->classes[k].is_builtin_const || c->classes[k].is_native_class || c->classes[k].ary_root > 0) continue;
         if (any_prepend < 0) any_prepend = bam_program_prepends(nt);
         if (bam_versions_of(c, k, sym, any_prepend)) vk[nvk++] = k;
       }
@@ -12504,7 +12526,7 @@ static int desugar_builtin_method_obj(Compiler *c) {
           int arm = te_call(nt, rd2, "method", te_args1(nt, sy), -1);
           nt_node_set_int(nt, arm, "bam_typed_arm", 1);
           int ifn = nt_new_node(nt, "IfNode");
-          nt_node_set_ref(nt, ifn, "predicate", te_call(nt, rd, "is_a?", te_args1(nt, te_class_test(nt, c->classes[vk[i]].name)), -1));
+          nt_node_set_ref(nt, ifn, "predicate", bam_split_test(nt, rd, vk[i], c->classes[vk[i]].name));
           nt_node_set_ref(nt, ifn, "statements", bam_use == 2 ? bam_arm_stmts(nt, selv, i + 1, capv[i + 1], arm) : te_stmts1(nt, arm));
           nt_node_set_ref(nt, ifn, "subsequent", tail);
           if (i > 0) {

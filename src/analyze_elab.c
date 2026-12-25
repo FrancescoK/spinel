@@ -20382,6 +20382,9 @@ static void lr_rta_node(LrRta *t, int id) {
   int used = 0;   /* (the arguments that name what a send sends) */
   by = nm && is_send_family(nm) ? (ac ? call_sent_name(nt, id, &used) : "")
      : nm && (is_method_object_maker(nm) || is_enumerator_maker(nm)) ? (ac ? vis_arg_name(nt, av[0]) : "") : nm;
+  /* (a maker retargeted at a wrapper runs the method the program captured, which the wrapper calls) */
+  const char *held = nm && ac && is_method_object_maker(nm) && bam_wrapper_symbol(nt, av[0]) ? nt_str(nt, av[0], "bam_sym") : NULL;
+  if (held) lr_rta_call(t, held, RQ_INST | RQ_CLASS);
   /* (a send whose name is one of a few literals, `send(f ? :a : :b)`, is a send of each: sent_literal_names) */
   const char *lits[8];
   int nlit = !by && nm && is_send_family(nm) && used > 0 && used <= ac ? lr_sent_names(nt, av[used - 1], lits, 8) : -1;
