@@ -170,6 +170,7 @@ typedef enum {
   LIR_ARRAY_SET,    /* a[b] = c_op */
   LIR_ARRAY_SPLICE, /* a[b, c_op] = args[0] (IntArray/PolyArray 3-arg poly splice) */
   LIR_ARRAY_PUSH,   /* physical one-value append a << b (u.nil_msg selector, NULL for literal init) */
+  LIR_ARRAY_WIDEN,  /* fresh prim typed Array -> TY_POLY_ARRAY (preserves NULL) */
   LIR_HASH_ALLOC,   /* allocate empty typed or poly Hash (u.ty) */
   LIR_HASH_GET,     /* a[b] (u.get.opt=1 -> RK_OPT for Int/Float) */
   LIR_HASH_SET,     /* a[b] = c_op (u.skip_frozen requires fresh LIR_HASH_ALLOC receiver) */
@@ -272,6 +273,7 @@ typedef struct {
       const BuiltinOp *row;  /* Layer 1 BuiltinOp row (prim, eff_flags, arg, name) */
       const char *nil_msg;   /* written selector for nil receiver diagnostics */
       unsigned char opt;     /* 1 => RK_OPT element result (arr.first/last) */
+      unsigned char lit;     /* 1 => plain Array literal compare order (arr.min/max) */
     } bop;                                                            /* CALL_OP */
     int ctor_id;          /* OBJ_NEW: index into fn->ctors[] */
     struct { int field_id; const char *nil_msg; } field; /* OBJ_FIELD_GET, OBJ_FIELD_SET */

@@ -487,3 +487,18 @@ v612_guard_gc2_match=true
 v612_rev_guards_ok=true
 v612_rev_gc2_match=true
 [:v612_rev, [7], [7], [7], 20, [7], [7]]
+v613_all_lir=true
+v613_gc2_match=true
+[:v613_const, 2, nil]
+[:v613_widen, [5, 5, "x"], [1.5, 1.5, :ok], ["z", "z", 9], [7, 7, :end], nil, [true, [5, 5, "x"]], [true, [6, 6]], [4, 4, "s"], [3, 3, "s"], [0]]
+[:v613_interp, ["val=42!", "val=hi!", "val=!", "val=sym!", "val=U(7)!"]]
+[:v613_fetch, 10, nil, 99, 1, nil, 88, 5, 42, 10, 55, 10, [:eval], :fetch, [:d]]
+[:v613_minmax, [1, 3], [nil, nil], [0.5, 2.5], [nil, nil], ["a", "c"], [nil, nil], [500, 500], [1023, 1200], "comparison of NilClass with 1 failed", "comparison of Integer with nil failed"]
+[:v613_ainc, true, false, [true, true, false, false], true, false, true, false, true, false, true, :member?]
+[:v613_rinc, true, true, false, true, false, [true, true, false, false, false]]
+v613_guards_ok=true
+v613_guard_gc2_match=true
+[:v613_guard, 91, 1, true, [1, 2, "y"]]
+v613_rev_guards_ok=true
+v613_rev_gc2_match=true
+[:v613_rev, "got=v1", "got=v2", nil]

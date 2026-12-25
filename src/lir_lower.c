@@ -277,6 +277,16 @@ int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
       return d;
     }
   }
+  if (have.kind == RK_PTR && want.kind == RK_PTR &&
+      repr_coerce_text_form(b->c, node, have.as_ty, want.as_ty, CO_HOLD) == CF_ARRAY_WIDEN) {
+    Repr dst_r = want;
+    if (!b->fn->vals[vid].non_null && have.may_nil) dst_r.may_nil = 1;
+    int d = lir_new_val(b->fn, dst_r);
+    b->fn->vals[d].non_null = b->fn->vals[vid].non_null;
+    LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_WIDEN, d, node);
+    in->a = vid;
+    return d;
+  }
   return lir_fail(b, "coerce");
 }
 
@@ -816,18 +826,20 @@ static int lower_slot_read(LirBuild *b, int id) {
   return d;
 }
 
-static int lower_slot_write(LirBuild *b, int id, int val) {
+static int lower_slot_write(LirBuild *b, int id, int val, int val_node) {
   if (b->in_default_expr) return lir_fail(b, "opt-default-write");
   Repr sr;
   int sid = lir_snapshot_slot(b, id, &sr);
   if (sid < 0) return lir_fail(b, "slot-write");
   if (b->fn->slots[sid].kind == HK_IVAR && b->fn->abi.self_kind == SA_SELF_VOBJ)
     return lir_fail(b, "vobj-ivar-write");
-  int cv = lower_coerce(b, val, sr, id);
+  int cv = lower_coerce(b, val, sr, val_node >= 0 ? val_node : id);
   if (b->failed) return -1;
   LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, id);
   in->u.slot_id = sid;
   in->a = cv;
+  if (lir_is_array_widened(b->fn, val, cv))
+    return cv;
   return val;
 }
 
@@ -2175,7 +2187,7 @@ static int lower_interp_string(LirBuild *b, int id) {
           free(pvals); free(pmode); return lir_fail(b, "interp-enc-dyn");
         }
         if (vr.kind == RK_BOXED) {
-          if (comp_name_answered_any_side(b->c, "to_s") || program_has_blank_slate(b->c)) {
+          if (!cplan_boxed_display_plain(b->c, p)) {
             free(pvals); free(pmode); return lir_fail(b, "interp-poly-to-s");
           }
         }
@@ -2569,7 +2581,7 @@ static int lower_multi_write_expr(LirBuild *b, int id, int want_val) {
       }
     }
     else {
-      lower_slot_write(b, lefts[i], rvals[i]);
+      lower_slot_write(b, lefts[i], rvals[i], -1);
       if (b->failed) { free(ct_recvs); free(rvals); return -1; }
     }
   }
@@ -2815,7 +2827,7 @@ static int lower_return_expr(LirBuild *b, int id) {
       if (nt_kind(b->nt, av[0]) == NK_SplatNode) return lir_fail(b, "return-splat");
       rv = lower_val_hint(b, av[0], ret_r);
       if (b->failed || lir_terminated(b)) return -1;
-      rv = lower_coerce(b, rv, ret_r, id);
+      rv = lower_coerce(b, rv, ret_r, av[0]);
     }
     else {
       for (int i = 0; i < ac; i++) {
@@ -3156,7 +3168,7 @@ int lower_expr(LirBuild *b, int id, int want_val) {
       HolderRef hh;
       int v = holder_of_node(b->c, id, &hh) ? lower_val_hint(b, vn, lir_val_repr(hh.r)) : lower_val(b, vn);
       if (b->failed || lir_terminated(b)) return -1;
-      return lower_slot_write(b, id, v);
+      return lower_slot_write(b, id, v, vn);
     }
     case NK_ConstantWriteNode: {
       if (!b->fn->is_toplevel) return lir_fail_d(b, "syntax", "ConstantWriteNode");
@@ -3173,11 +3185,13 @@ int lower_expr(LirBuild *b, int id, int want_val) {
           (b->fn->vals[v].repr.kind == RK_OPT || b->fn->vals[v].repr.as_ty == TY_NIL ||
            b->fn->vals[v].repr.kind == RK_BOXED))
         return lir_fail(b, "const-write-nil");
-      int sv = lower_coerce(b, v, sr, id);
+      int sv = lower_coerce(b, v, sr, vn);
       if (b->failed) return -1;
       LirInst *st = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, id);
       st->u.slot_id = sid;
       st->a = sv;
+      if (want_val && lir_is_array_widened(b->fn, v, sv))
+        return sv;
       return want_val ? v : -1;
     }
     case NK_DefNode:
@@ -3230,7 +3244,7 @@ int lower_expr(LirBuild *b, int id, int want_val) {
       if (b->failed || lir_terminated(b)) return -1;
       int res = lower_opw_binop(b, id, cur, rhs, op, "opw-binop", "opw-override", "opw-nil");
       if (b->failed) return -1;
-      return lower_slot_write(b, id, res);
+      return lower_slot_write(b, id, res, -1);
     }
     case NK_LocalVariableOrWriteNode:
     case NK_LocalVariableAndWriteNode:
@@ -3257,10 +3271,11 @@ int lower_expr(LirBuild *b, int id, int want_val) {
       lir_edge_set(&br->else_edge, merge_bb, want_val ? &cur : NULL, want_val ? 1 : 0);
 
       b->cur_bb = write_bb;
-      int rhs = lower_val_hint(b, nt_ref(b->nt, id, "value"), sr);
+      int rhs_n = nt_ref(b->nt, id, "value");
+      int rhs = lower_val_hint(b, rhs_n, sr);
       if (b->failed) return -1;
       if (!lir_terminated(b)) {
-        int wr = lower_slot_write(b, id, rhs);
+        int wr = lower_slot_write(b, id, rhs, rhs_n);
         if (b->failed) return -1;
         if (want_val && b->fn->vals[wr].repr.as_ty == TY_INT && sr.as_ty == TY_FLOAT)
           return lir_fail(b, "orw-num");

@@ -4749,4 +4749,322 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v612rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v612rbin], &:read)
   puts "v612_rev_gc2_match=#{v612rout == v612rgc2}"
   puts v612rout
+
+  # v6.13: required-file/class frozen Hash constants (cplan_hash_no_default_block),
+  # fresh typed-Array -> PolyArray widening (LIR_ARRAY_WIDEN via repr_array_widen_fn),
+  # boxed interpolation with user to_s (cplan_boxed_display_plain),
+  # 2-arg Hash#fetch via CFG (BP_HASH_FETCH), Array#min/max (BP_ARR_MIN/MAX),
+  # Array#include?/member? (BP_ARR_INCLUDE), and Range#include?/member? (BP_RANGE_INCLUDE).
+  v613_req_fixture = <<~'RUBY'
+    # frozen_string_literal: true
+    module V613Mod
+      class Reg
+        MODES = { hblank: 0, vblank: 1, oam: 2, draw: 3 }.freeze
+        def mode_of(k) = MODES[k]
+      end
+    end
+  RUBY
+  File.write(File.join(dir, "v613_req.rb"), v613_req_fixture)
+
+  v613_fixture = <<~'RUBY'
+    # frozen_string_literal: true
+    require_relative "v613_req"
+
+    class V613QueueLike
+      def freeze = raise(TypeError, "cannot freeze")
+    end
+
+    class V613UserStr
+      def initialize(tag) = (@tag = tag)
+      def to_s = "U(#{@tag})"
+    end
+
+    class V613Ram
+      attr_reader :ia, :fa, :sa, :na
+      def initialize(n, flag)
+        @ia = Array.new(n, 0)
+        @ia << "mix"
+        @fa = Array.new(2, 1.5)
+        @fa << :ok
+        @sa = Array.new(2, "z")
+        @sa << 9
+        if flag
+          @na = Array.new(2, 7)
+        else
+          @na = nil
+        end
+        @na << :end if @na
+      end
+      def widen_ident
+        a = (@ia = Array.new(2, 5))
+        a << "x"
+        a
+      end
+    end
+
+    class V613AttrRam
+      attr_accessor :pa
+      def initialize = (@pa = ["init", 1])
+    end
+
+    def v613_widen_attr(r)
+      r.pa = Array.new(2, 6)
+    end
+    def v613_widen_local(n)
+      x = Array.new(n, 4)
+      x << "s"
+      x
+    end
+    def v613_widen_ret(flag)
+      return Array.new(2, 3) if flag
+      Array.new(1, 0)
+    end
+
+    def v613_interp(x) = "val=#{x}!"
+
+    class V613FetchOpt
+      def initialize(k)
+        @k = k if k
+      end
+      def lookup(h, d) = h.fetch(@k, d)
+    end
+
+    def v613_fetch_int(h, k, d) = h.fetch(k, d)
+    def v613_fetch_sym(h, k, d) = h.fetch(k, d)
+    def v613_fetch_dproc(h, k, d) = h.fetch(k, d)
+    def v613_fetch_eager(h, k, log)
+      h.fetch(k, (log << :eval; 99))
+    end
+    def v613_fetch_nil_recv(flag, log)
+      h = { 1 => 10 } if flag
+      h.fetch(1, (log << :d; 0))
+    end
+
+    def v613_arr_minmax_int(a) = [a.min, a.max]
+    def v613_arr_minmax_flt(a) = [a.min, a.max]
+    def v613_arr_minmax_str(a) = [a.min, a.max]
+    def v613_arr_minmax_poly(x) = [[1023, x].min, [8, x].max]
+    def v613_arr_minmax_lit_nil(flag)
+      v = flag ? 1 : nil
+      [1, v].max
+    end
+    def v613_arr_minmax_var_nil(a) = a.max
+
+    def v613_arr_inc_int(a, x) = a.include?(x)
+    def v613_arr_inc_int_box(a, x) = a.include?(x)
+    def v613_arr_inc_flt(a, x) = a.include?(x)
+    def v613_arr_inc_str(a, x) = a.include?(x)
+    def v613_arr_inc_poly(a, x) = a.include?(x)
+    def v613_arr_mem_nil(flag, x)
+      a = [1, 2] if flag
+      a.member?(x)
+    end
+
+    def v613_rng_inc_int(lo, hi, x) = (lo..hi).include?(x)
+    def v613_rng_inc_excl(lo, hi, x) = (lo...hi).member?(x)
+    def v613_rng_inc_box(lo, hi, x) = (lo..hi).include?(x)
+
+    _dh = Hash.new { 777 }
+    _q = V613QueueLike.new
+
+    r = V613Mod::Reg.new
+    p [:v613_const, r.mode_of(:oam), r.mode_of(:miss)]
+
+    r1 = V613Ram.new(2, true)
+    r2 = V613Ram.new(1, false)
+    wi = r1.widen_ident
+    ar = V613AttrRam.new
+    wa = v613_widen_attr(ar)
+    wr = v613_widen_ret(true)
+    wr << "s"
+    p [:v613_widen, r1.ia, r1.fa, r1.sa, r1.na, r2.na, [wi.equal?(r1.ia), wi],
+       [wa.equal?(ar.pa), wa], v613_widen_local(2), wr, v613_widen_ret(false)]
+
+    vals = [42, "hi", nil, :sym, V613UserStr.new(7)]
+    p [:v613_interp, vals.map { |v| v613_interp(v) }]
+
+    hi = { 1 => 10, 2 => nil }
+    hs = { a: 1, b: nil }
+    hd = Hash.new { 777 }
+    hd[:a] = 5
+    log1 = []
+    log2 = []
+    f_nil_err = begin; v613_fetch_nil_recv(false, log2); rescue NoMethodError => e; e.name; end
+    p [:v613_fetch,
+       v613_fetch_int(hi, 1, 99), v613_fetch_int(hi, 2, 99), v613_fetch_int(hi, 3, 99),
+       v613_fetch_sym(hs, :a, 88), v613_fetch_sym(hs, :b, 88), v613_fetch_sym(hs, :c, 88),
+       v613_fetch_dproc(hd, :a, 42), v613_fetch_dproc(hd, :z, 42),
+       V613FetchOpt.new(1).lookup(hi, 55), V613FetchOpt.new(nil).lookup(hi, 55),
+       v613_fetch_eager(hi, 1, log1), log1, f_nil_err, log2]
+
+    e_lit = begin; v613_arr_minmax_lit_nil(false); rescue ArgumentError => e; e.message; end
+    a_nil = [1, nil]
+    e_var = begin; v613_arr_minmax_var_nil(a_nil); rescue ArgumentError => e; e.message; end
+    p [:v613_minmax,
+       v613_arr_minmax_int([3, 1, 2]), v613_arr_minmax_int([]),
+       v613_arr_minmax_flt([2.5, 0.5, 1.5]), v613_arr_minmax_flt([]),
+       v613_arr_minmax_str(["b", "a", "c"]), v613_arr_minmax_str([]),
+       v613_arr_minmax_poly([500, 1200][0]), v613_arr_minmax_poly([500, 1200][1]),
+       e_lit, e_var]
+
+    bxs = [2, 2.0, "2", nil]
+    m_err = begin; v613_arr_mem_nil(false, 1); rescue NoMethodError => e; e.name; end
+    p [:v613_ainc,
+       v613_arr_inc_int([1, 2, 3], 2), v613_arr_inc_int([1, 2, 3], 4),
+       bxs.map { |x| v613_arr_inc_int_box([1, 2, 3], x) },
+       v613_arr_inc_flt([1.0, 2.5], 2.5), v613_arr_inc_flt([1.0, 2.5], 3.0),
+       v613_arr_inc_str(["a", "b"], "b"), v613_arr_inc_str(["a", "b"], "c"),
+       v613_arr_inc_poly([1, "a", :s], :s), v613_arr_inc_poly([1, "a", :s], :z),
+       v613_arr_mem_nil(true, 2), m_err]
+
+    rbxs = [3, 2.5, 5.5, "3", nil]
+    p [:v613_rinc,
+       v613_rng_inc_int(1, 5, 3), v613_rng_inc_int(1, 5, 5), v613_rng_inc_int(1, 5, 6),
+       v613_rng_inc_excl(1, 5, 4), v613_rng_inc_excl(1, 5, 5),
+       rbxs.map { |x| v613_rng_inc_box(1, 5, x) }]
+  RUBY
+  v613src = File.join(dir, "v613_slice.rb")
+  v613bin = File.join(dir, "v613_slice")
+  File.write(v613src, v613_fixture)
+  v613trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v613src, "-o", v613bin, err: [:child, :out]], &:read)
+  v613_all_lir = %w[mode_of widen_ident v613_widen_attr v613_widen_local v613_widen_ret v613_interp lookup
+                    v613_fetch_int v613_fetch_sym v613_fetch_dproc v613_fetch_eager v613_fetch_nil_recv
+                    v613_arr_minmax_int v613_arr_minmax_flt v613_arr_minmax_str
+                    v613_arr_minmax_poly v613_arr_minmax_lit_nil v613_arr_minmax_var_nil
+                    v613_arr_inc_int v613_arr_inc_int_box v613_arr_inc_flt
+                    v613_arr_inc_str v613_arr_inc_poly v613_arr_mem_nil
+                    v613_rng_inc_int v613_rng_inc_excl v613_rng_inc_box].all? do |m|
+    v613trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && v613trace.lines.any? { |l| l.include?("entry=sp_V613Ram_initialize ") && l.include?("backend=lir") }
+  puts "v613_all_lir=#{v613_all_lir}"
+  v613out = IO.popen([v613bin], &:read)
+  v613gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v613bin], &:read)
+  puts "v613_gc2_match=#{v613out == v613gc2}"
+  puts v613out
+
+  # v6.13 negative guards: reopened Hash#freeze, second ConstantPathWriteNode,
+  # ConstantPathOrWriteNode, non-fresh aliased Array widen, reopened Integer#to_s/==/<=>.
+  v613_guard_fixture = <<~'RUBY'
+    module V613G
+      H1 = { a: 1 }.freeze
+      H2 = { a: 1 }.freeze
+    end
+    V613G::H1 = Hash.new { 91 }
+    V613G::H2 ||= Hash.new { 92 }
+
+    class V613AliasArr
+      attr_reader :pa
+      def initialize
+        @pa = ["init"]
+      end
+      def store_aliased(x)
+        @pa = x
+        @pa
+      end
+    end
+
+    def v613_g_h1(k) = V613G::H1[k]
+    def v613_g_h2(k) = V613G::H2[k]
+
+    _dh = Hash.new { 0 }
+    aa = V613AliasArr.new
+    src = [1, 2]
+    aa.store_aliased(src)
+    src << "y"
+    p [:v613_guard, v613_g_h1(:miss), v613_g_h2(:a), src.equal?(aa.pa), aa.pa]
+  RUBY
+  v613gsrc = File.join(dir, "v613_guard.rb")
+  v613gbin = File.join(dir, "v613_guard")
+  File.write(v613gsrc, v613_guard_fixture)
+  v613gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v613gsrc, "-o", v613gbin, err: [:child, :out]], &:read)
+
+  v613_guard_c_fixture = <<~'RUBY'
+    class Hash
+      def freeze = self
+    end
+    class Integer
+      def to_s = "I"
+      def ==(o) = true
+      def <=>(o) = 0
+    end
+    V613_FZH = { a: 1 }.freeze
+    def v613_gc_fzh(k) = V613_FZH[k]
+    def v613_gc_interp(x) = "v=#{x}"
+    def v613_gc_ainc(a, x) = a.include?(x)
+    def v613_gc_amin(a) = a.min
+    def v613_gc_rinc(x) = (1..5).include?(x)
+    _dh = Hash.new { 0 }
+    p [v613_gc_fzh(:a), v613_gc_interp([1, "a"][0]), v613_gc_ainc([1, 2], 1),
+       v613_gc_amin([1, 2]), v613_gc_rinc(3)]
+  RUBY
+  v613gcsrc = File.join(dir, "v613_guard_c.rb")
+  v613gcc = File.join(dir, "v613_guard_c.c")
+  File.write(v613gcsrc, v613_guard_c_fixture)
+  v613gctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v613gcsrc, "-o", v613gcc, err: [:child, :out]], &:read)
+
+  v613_guards_ok = %w[v613_g_h1 v613_g_h2].all? do |m|
+    v613gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && %w[v613_gc_fzh v613_gc_interp v613_gc_ainc v613_gc_amin v613_gc_rinc].all? do |m|
+    v613gctrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v613_guards_ok=#{v613_guards_ok}"
+  v613gout = IO.popen([v613gbin], &:read)
+  v613ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v613gbin], &:read)
+  puts "v613_guard_gc2_match=#{v613gout == v613ggc2}"
+  puts v613gout
+
+  # v6.13 review regression guards: B1 (redefined def to_s site-specific arm),
+  # B2 (PolyPolyHash#fetch with stateful #hash/#eql?), B3 (Enumerable#freeze).
+  v613_rev_fixture = <<~'RUBY'
+    class V613RedefStr
+      def to_s = "v1"
+    end
+    def v613_r_redef_interp(x) = "got=#{x}"
+    r_v1 = v613_r_redef_interp([V613RedefStr.new, 1][0])
+    class V613RedefStr
+      def to_s = "v2"
+    end
+    r_v2 = v613_r_redef_interp([V613RedefStr.new, 1][0])
+
+    module Enumerable
+      def freeze = Hash.new { 99 }
+    end
+    V613_EFH = { a: 1 }.freeze
+    def v613_r_enum_freeze(k) = V613_EFH[k]
+
+    p [:v613_rev, r_v1, r_v2, v613_r_enum_freeze(:miss)]
+  RUBY
+  v613rsrc = File.join(dir, "v613_rev.rb")
+  v613rbin = File.join(dir, "v613_rev")
+  File.write(v613rsrc, v613_rev_fixture)
+  v613rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v613rsrc, "-o", v613rbin, err: [:child, :out]], &:read)
+
+  # Compile-only decline check for B2 (PolyPolyHash#fetch with user #hash/#eql?;
+  # legacy Spinel's own emit_hash_fetch_default_tail also double-probes, so check
+  # LIR refusal directly without embedding legacy-buggy output in .expected).
+  v613_rev_c_fixture = <<~'RUBY'
+    class V613Key
+      attr_reader :k
+      def initialize(k) = (@k = k)
+      def hash = @k.hash
+      def eql?(other) = other.is_a?(V613Key) && @k == other.k
+    end
+    def v613_r_poly_fetch(h, k) = h.fetch(k, 999)
+    kh = Hash.new { 777 }
+    kh[V613Key.new(1)] = 42
+    p v613_r_poly_fetch(kh, V613Key.new(1))
+  RUBY
+  v613rcsrc = File.join(dir, "v613_rev_c.rb")
+  v613rcc = File.join(dir, "v613_rev_c.c")
+  File.write(v613rcsrc, v613_rev_c_fixture)
+  v613rctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v613rcsrc, "-o", v613rcc, err: [:child, :out]], &:read)
+
+  v613_rev_guards_ok = %w[v613_r_redef_interp v613_r_enum_freeze].all? do |m|
+    v613rtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && v613rctrace.lines.any? { |l| l.include?("method v613_r_poly_fetch ") && l.include?("backend=legacy") && l.include?("hash-fetch-poly-eq") }
+  puts "v613_rev_guards_ok=#{v613_rev_guards_ok}"
+  v613rout = IO.popen([v613rbin], &:read)
+  v613rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v613rbin], &:read)
+  puts "v613_rev_gc2_match=#{v613rout == v613rgc2}"
+  puts v613rout
 end

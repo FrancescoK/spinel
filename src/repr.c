@@ -1816,6 +1816,12 @@ static int repr_hash_widen_ok(Compiler *c, int node, TyKind from, TyKind slot) {
 /* Can a typed Array widen into the general `PolyArray` slot? Like Hash
    widening, the runtime converter copies elements into a new Array, so only
    provably fresh (unaliased) Array values may convert here. */
+const char *repr_array_widen_fn(TyKind from) {
+  return from == TY_INT_ARRAY ? "sp_PolyArray_from_int_array"
+       : from == TY_FLOAT_ARRAY ? "sp_PolyArray_from_float_array"
+       : from == TY_STR_ARRAY ? "sp_PolyArray_from_str_array" : NULL;
+}
+
 static int repr_array_widen_ok(Compiler *c, int node, TyKind from, TyKind slot) {
   if (slot != TY_POLY_ARRAY ||
       !ty_is_prim_array(from))

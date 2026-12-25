@@ -39650,6 +39650,37 @@ static int cplan_node_may_be_class_val(Compiler *c, int node) {
   return cplan_node_may_be_class_val_d(c, node, 0);
 }
 
+static int cplan_hash_freeze_builtin(Compiler *c, int vn) {
+  if (cplan_user(c, vn).dispatch != CP_NONE) return 0;
+  if (call_target(c, vn, -1, "freeze", CT_TOP, NULL) >= 0 ||
+      an_scopes_named_top_def(c, "freeze") >= 0)
+    return 0;
+  static const int cores[] = { CORE_HASH, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT, -1 };
+  for (int i = 0; cores[i] >= 0; i++) {
+    int ci = comp_core_class(c, cores[i]);
+    if (ci < 0) continue;
+    if (call_target(c, vn, ci, "freeze", 0, NULL) >= 0 ||
+        cplan_undefined(c, ci, 0, "freeze") ||
+        cplan_has_method_missing(c, vn, ci, 0))
+      return 0;
+  }
+  return 1;
+}
+
+static int cplan_const_write_is_frozen_hash(Compiler *c, int w) {
+  NodeKind wk = nt_kind(c->nt, w);
+  if (wk != NK_ConstantWriteNode && wk != NK_ConstantPathWriteNode) return 0;
+  int vn = cplan_unwrap_parens(c->nt, nt_ref(c->nt, w, "value"));
+  if (vn < 0 || nt_kind(c->nt, vn) != NK_CallNode || nt_ref(c->nt, vn, "block") >= 0) return 0;
+  const char *fnm = nt_str(c->nt, vn, "name");
+  int fac = 0;
+  call_args(c->nt, vn, &fac);
+  if (!fnm || !sp_streq(fnm, "freeze") || fac != 0) return 0;
+  int hr = cplan_unwrap_parens(c->nt, nt_ref(c->nt, vn, "receiver"));
+  if (hr < 0 || nt_kind(c->nt, hr) != NK_HashNode) return 0;
+  return cplan_hash_freeze_builtin(c, vn);
+}
+
 int cplan_hash_no_default_block(Compiler *c, int recv_node) {
   if (!c) return 0;
   if (!prog_has_hash_default_block(c)) return 1;
@@ -39664,27 +39695,89 @@ int cplan_hash_no_default_block(Compiler *c, int recv_node) {
     return 0;
   const char *leaf = strrchr(h.lv->name, ':');
   leaf = (leaf && leaf > h.lv->name && leaf[-1] == ':') ? leaf + 1 : h.lv->name;
-  if (const_written_through_value(c, leaf) || !const_writes_hold_value(c, h.lv->name))
+  if (const_written_through_value(c, leaf) || const_has_other_path_writes(c, h.lv->name) ||
+      !const_writes_hold_value(c, h.lv->name))
     return 0;
-  if (cplan_name_altered_any(c, "freeze") || cplan_prog_has_meta_calls(c, 0))
+  if (cplan_prog_has_meta_calls(c, 0))
     return 0;
   int nwrites = 0;
   for (int w = const_writes_head(c, h.lv->name); w >= 0; w = const_writes_next(c, w)) {
-    if (++nwrites > 1) return 0;
-    if (comp_scope_of(c, w) != &c->scopes[0]) return 0;
-    if (cplan_node_inside_loop_or_block(c->nt, w, -1)) return 0;
-    NodeKind wk = nt_kind(c->nt, w);
-    if (wk != NK_ConstantWriteNode && wk != NK_ConstantPathWriteNode) return 0;
-    int vn = cplan_unwrap_parens(c->nt, nt_ref(c->nt, w, "value"));
-    if (vn < 0 || nt_kind(c->nt, vn) != NK_CallNode || nt_ref(c->nt, vn, "block") >= 0) return 0;
-    const char *fnm = nt_str(c->nt, vn, "name");
-    int fac = 0;
-    call_args(c->nt, vn, &fac);
-    if (!fnm || !sp_streq(fnm, "freeze") || fac != 0) return 0;
-    int hr = cplan_unwrap_parens(c->nt, nt_ref(c->nt, vn, "receiver"));
-    if (hr < 0 || nt_kind(c->nt, hr) != NK_HashNode) return 0;
+    if (!cplan_const_write_is_frozen_hash(c, w)) return 0;
+    nwrites++;
   }
-  return nwrites == 1;
+  for (int w = const_path_writes_head(c, h.lv->name); w >= 0; w = const_writes_next(c, w)) {
+    if (!cplan_const_write_is_frozen_hash(c, w)) return 0;
+    nwrites++;
+  }
+  return nwrites >= 1;
+}
+
+int cplan_boxed_display_plain(Compiler *c, int site) {
+  if (!c || site < 0) return 0;
+  /* Unwrap EmbeddedStatementsNode to its inner value expression so
+     cplan_boxed_implied_arms matches the operand recorded by implied_calls. */
+  if (nt_kind(c->nt, site) == NK_EmbeddedStatementsNode) {
+    int stmts = nt_ref(c->nt, site, "statements");
+    if (stmts < 0) return 0;
+    int bn = 0;
+    const int *body = nt_arr(c->nt, stmts, "body", &bn);
+    if (!body || bn <= 0) return 0;
+    site = body[bn - 1];
+    if (site < 0) return 0;
+  }
+  if (program_has_blank_slate(c)) return 0;
+  if (cplan_builtin_reopened_defines(c, "to_s") || an_native_defines_method(c, "to_s"))
+    return 0;
+  if (call_target(c, site, -1, "to_s", CT_TOP, NULL) >= 0 ||
+      an_scopes_named_top_def(c, "to_s") >= 0)
+    return 0;
+  if (cplan_nil_lookup(c, site, "to_s").mi >= 0) return 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (cplan_undefined(c, k, 0, "to_s") || cplan_undefined(c, k, CT_CMETHOD, "to_s"))
+      return 0;
+  }
+  int *ks = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1));
+  int *mis = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1));
+  int n = cplan_boxed_implied_arms(c, ic_operand_host(c, site), site, "to_s", ks, mis, c->nclasses + 1);
+  int ok = 1;
+  for (int i = 0; i < n; i++) {
+    int k = ks[i];
+    const ClassInfo *ci = &c->classes[k];
+    int owner = c->scopes[mis[i]].class_id;
+    int mi = cplan_display_method(c, k, mis[i], 0, &owner);
+    if (!ci->instantiated || ci->is_native_class || comp_class_is_module(c, ci) ||
+        comp_ty_value_obj(c, ty_object(k)) || mi < 0 ||
+        c->scopes[mi].yields || c->scopes[mi].nparams > 0)
+      continue;
+    ok = 0;
+    break;
+  }
+  free(ks);
+  free(mis);
+  return ok;
+}
+
+int cplan_array_lit_plain(Compiler *c, int recv) {
+  if (!c || recv < 0 || nt_kind(c->nt, recv) != NK_ArrayNode) return 0;
+  const NodeTable *nt = c->nt;
+  int en = 0;
+  const int *el = nt_arr(nt, recv, "elements", &en);
+  int all_static = 1;
+  for (int e = 0; el && e < en; e++) {
+    NodeKind ek = nt_kind(nt, el[e]);
+    if (ek == NK_SplatNode) return 0;
+    if (ek != NK_IntegerNode && ek != NK_FloatNode && ek != NK_RationalNode &&
+        ek != NK_ImaginaryNode && ek != NK_NilNode && ek != NK_TrueNode &&
+        ek != NK_FalseNode && ek != NK_SymbolNode &&
+        ek != NK_RegularExpressionNode && ek != NK_StringNode)
+      all_static = 0;
+  }
+  return en > 0 && !all_static;
+}
+
+int cplan_poly_hash_fetch_plain(Compiler *c) {
+  if (!c || program_has_blank_slate(c)) return 0;
+  return !cplan_name_altered_any(c, "hash") && !cplan_name_altered_any(c, "eql?");
 }
 
 int cplan_poly_tilde_plain(Compiler *c, int id) {

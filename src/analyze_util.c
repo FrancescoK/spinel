@@ -1722,6 +1722,20 @@ int const_path_writes_head(Compiler *c, const char *key) {
   int k = key ? anh_find(&cw->names, key) : -1;
   return k < 0 ? -1 : cw->head[2][k];
 }
+int const_has_other_path_writes(Compiler *c, const char *key) {
+  struct ConstWrites *cw = const_writes_of(c);
+  int k = key ? anh_find(&cw->names, key) : -1;
+  if (k < 0) return 0;
+  const int *par = nt_parents((NodeTable *)c->nt);
+  for (int t = cw->head[1][k]; t >= 0; t = cw->next[t]) {
+    int p = (par && t >= 0 && t < c->nt->count) ? par[t] : -1;
+    if (p < 0 || nt_kind(c->nt, p) != NK_ConstantPathWriteNode || nt_ref(c->nt, p, "target") != t)
+      return 1;
+    const char *pk = const_key_at(c, p);
+    if (!pk || !sp_streq(pk, key)) return 1;
+  }
+  return 0;
+}
 int const_writes_next(Compiler *c, int node) {
   return c->const_writes->next[node];
 }

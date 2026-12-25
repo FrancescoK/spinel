@@ -2402,7 +2402,7 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         in->b = store_v;
         in->u.field.field_id = fid;
         in->u.field.nil_msg = written_nm;
-        return want_val ? rhs : -1;
+        return want_val ? (lir_is_array_widened(b->fn, rhs, store_v) ? store_v : rhs) : -1;
       }
     }
 
@@ -2554,6 +2554,147 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
     return lir_fail_d(b, "builtin-row", db);
   }
   return lower_call_builtin_op(b, id, rv, rr, written_nm, row, av, ac, want_val, recv_n, recv_non_nil);
+}
+
+/* Lower 2-arg `hash.fetch(key, default)` (no block) via explicit CFG:
+   evaluate key & default left-to-right, nil-check receiver, handle nullable
+   Int/Float keys on typed Hashes (which miss directly), probe LIR_HASH_HAS_KEY,
+   and branch between LIR_HASH_GET (safe even with default_proc) and default. */
+static int lower_hash_fetch2_call(LirBuild *b, int id, int rv, const char *written_nm,
+                                  const int *av) {
+  Repr rr = b->fn->vals[rv].repr;
+  if (rr.as_ty == TY_POLY_POLY_HASH && !cplan_poly_hash_fetch_plain(b->c))
+    return lir_fail(b, "hash-fetch-poly-eq");
+  TyKind kt = ty_hash_key(rr.as_ty), vt = ty_hash_val(rr.as_ty);
+  int kv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  int dv = lower_val(b, av[1]);
+  if (b->failed || lir_terminated(b)) return -1;
+  Repr kr = b->fn->vals[kv].repr;
+  int opt_key = 0;
+  if (kt == TY_POLY) {
+    kv = lower_coerce(b, kv, repr_storage(b->c, TY_POLY), av[0]);
+    if (b->failed) return -1;
+  }
+  else if (lir_hash_key_ok(b->fn, kv, kt)) {
+    /* direct match */
+  }
+  else if ((kt == TY_INT || kt == TY_FLOAT) && kr.kind == RK_OPT && kr.as_ty == kt) {
+    opt_key = 1;
+  }
+  else {
+    return lir_fail(b, "hash-fetch-key");
+  }
+  Repr nr = lir_val_repr(repr_of(b->c, id));
+  if (!lir_supported_repr(b->c, nr)) return lir_fail(b, "hash-fetch-ret");
+  if (!b->fn->vals[rv].non_null) {
+    const BuiltinOp *srow = bop_find(BOP_ANY_HASH, "size", 0, 0);
+    if (!srow || srow->prim != BP_HASH_LEN) return lir_fail(b, "hash-fetch-nil");
+    emit_lir_call_op(b, id, srow, written_nm, rv, -1, repr_storage(b->c, TY_INT), 0);
+    if (b->failed) return -1;
+  }
+  int probe_bb = b->cur_bb;
+  int hit_bb = lir_add_block(b);
+  int miss_bb = lir_add_block(b);
+  int join_bb = lir_add_block(b);
+  int join_v = lir_block_add_param(b->fn, join_bb, nr);
+  if (opt_key) {
+    int knil = lower_is_nil(b, kv, av[0]);
+    probe_bb = lir_add_block(b);
+    LirTerm *br = &b->fn->blocks[b->cur_bb].term;
+    br->kind = LIR_TERM_BRANCH; br->cond = knil; br->node = id;
+    lir_edge_set(&br->edge, miss_bb, NULL, 0);
+    lir_edge_set(&br->else_edge, probe_bb, NULL, 0);
+    b->cur_bb = probe_bb;
+    kv = lower_coerce(b, kv, repr_storage(b->c, kt), av[0]);
+    if (b->failed) return -1;
+  }
+  int hk = lir_new_val_ty(b, TY_BOOL);
+  LirInst *hin = lir_emit(b->fn, b->cur_bb, LIR_HASH_HAS_KEY, hk, id);
+  hin->a = rv; hin->b = kv; hin->u.nil_msg = written_nm;
+  LirTerm *hbr = &b->fn->blocks[b->cur_bb].term;
+  hbr->kind = LIR_TERM_BRANCH; hbr->cond = hk; hbr->node = id;
+  lir_edge_set(&hbr->edge, hit_bb, NULL, 0);
+  lir_edge_set(&hbr->else_edge, miss_bb, NULL, 0);
+
+  b->cur_bb = hit_bb;
+  int h_opt = (vt == TY_INT || vt == TY_FLOAT) && (nr.kind == RK_OPT || nr.kind == RK_BOXED);
+  Repr hr = lir_bop_result_repr(b->c, id, vt, h_opt, 1);
+  int hv = lir_new_val(b->fn, hr);
+  LirInst *gin = lir_emit(b->fn, b->cur_bb, LIR_HASH_GET, hv, id);
+  gin->a = rv; gin->b = kv; gin->u.get.opt = (unsigned char)h_opt; gin->u.get.nil_msg = written_nm;
+  hv = lower_coerce(b, hv, nr, id);
+  if (b->failed) return -1;
+  lir_set_jmp1(b, join_bb, hv, id);
+
+  b->cur_bb = miss_bb;
+  int mv = lower_coerce(b, dv, nr, av[1]);
+  if (b->failed) return -1;
+  lir_set_jmp1(b, join_bb, mv, id);
+
+  b->cur_bb = join_bb;
+  return join_v;
+}
+
+static int lower_arr_extreme_call(LirBuild *b, int id, const BuiltinOp *row,
+                                  const char *written_nm, int rv, int recv_n,
+                                  Repr rr, int ac) {
+  if (ac != 0 || rr.kind != RK_PTR || ty_is_ptr_array(rr.as_ty) ||
+      nt_ref(b->nt, id, "block") >= 0)
+    return lir_fail(b, "arr-extreme-shape");
+  if (cplan_builtin_reopened_defines(b->c, "<=>"))
+    return lir_fail(b, "arr-extreme-cmp");
+  TyKind et = ty_array_elem(rr.as_ty);
+  int opt = (et == TY_INT || et == TY_FLOAT);
+  Repr ret_r = lir_bop_result_repr(b->c, id, et, opt, 1);
+  int d = emit_lir_call_op(b, id, row, written_nm, rv, -1, ret_r, opt);
+  if (d >= 0) {
+    LirBlock *bb = &b->fn->blocks[b->cur_bb];
+    bb->insts[bb->ninsts - 1].u.bop.lit = (unsigned char)cplan_array_lit_plain(b->c, recv_n);
+  }
+  return d;
+}
+
+static int lower_arr_include_call(LirBuild *b, int id, const BuiltinOp *row,
+                                  const char *written_nm, int rv, Repr rr,
+                                  const int *av, int ac) {
+  if (ac != 1 || rr.kind != RK_PTR || ty_is_ptr_array(rr.as_ty) ||
+      nt_ref(b->nt, id, "block") >= 0)
+    return lir_fail(b, "arr-include-shape");
+  if (cplan_builtin_reopened_defines(b->c, "=="))
+    return lir_fail(b, "arr-include-eq");
+  int bv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  Repr br = b->fn->vals[bv].repr;
+  TyKind at = rr.as_ty;
+  int typed_ok = ((at == TY_INT_ARRAY && br.as_ty == TY_INT &&
+                   (br.kind == RK_SCALAR || br.kind == RK_OPT) && !br.big) ||
+                  (at == TY_FLOAT_ARRAY && br.as_ty == TY_FLOAT &&
+                   (br.kind == RK_SCALAR || br.kind == RK_OPT)) ||
+                  (at == TY_STR_ARRAY && br.kind == RK_PTR && br.as_ty == TY_STRING));
+  if (!typed_ok) {
+    bv = lower_coerce(b, bv, repr_storage(b->c, TY_POLY), av[0]);
+    if (b->failed) return -1;
+  }
+  return emit_lir_call_op(b, id, row, written_nm, rv, bv, repr_storage(b->c, TY_BOOL), 0);
+}
+
+static int lower_range_include_call(LirBuild *b, int id, const BuiltinOp *row,
+                                    const char *written_nm, int rv, Repr rr,
+                                    const int *av, int ac) {
+  if (ac != 1 || rr.kind != RK_STRUCT || rr.as_ty != TY_RANGE ||
+      nt_ref(b->nt, id, "block") >= 0)
+    return lir_fail(b, "range-inc-shape");
+  if (cplan_builtin_reopened_defines(b->c, "<=>"))
+    return lir_fail(b, "range-inc-cmp");
+  int bv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  Repr br = b->fn->vals[bv].repr;
+  if (!(br.kind == RK_SCALAR && br.as_ty == TY_INT && !br.big)) {
+    bv = lower_coerce(b, bv, repr_storage(b->c, TY_POLY), av[0]);
+    if (b->failed) return -1;
+  }
+  return emit_lir_call_op(b, id, row, written_nm, rv, bv, repr_storage(b->c, TY_BOOL), 0);
 }
 
 static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const char *written_nm,
@@ -3207,6 +3348,11 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
         return lir_fail(b, "arr-eq-rhs");
       return emit_lir_call_op(b, id, row, written_nm, rv, rhs, repr_storage(b->c, TY_BOOL), 0);
     }
+    case BP_ARR_MIN:
+    case BP_ARR_MAX:
+      return lower_arr_extreme_call(b, id, row, written_nm, rv, recv_n, rr, ac);
+    case BP_ARR_INCLUDE:
+      return lower_arr_include_call(b, id, row, written_nm, rv, rr, av, ac);
 
     case BP_HASH_LEN:
       if (ac != 0 || rr.kind != RK_PTR) return lir_fail(b, "hash-len-shape");
@@ -3286,6 +3432,11 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
                                        (row->flags & (BOPF_MAY_NIL | BOPF_TAKEN_NIL)) != 0);
       return emit_lir_call_op(b, id, row, written_nm, rv, kv, ret_r, 0);
     }
+    case BP_HASH_FETCH:
+      if (ac != 2 || rr.kind != RK_PTR || !ty_is_hash(rr.as_ty) ||
+          nt_ref(b->nt, id, "block") >= 0)
+        return lir_fail(b, "hash-fetch-shape");
+      return lower_hash_fetch2_call(b, id, rv, written_nm, av);
     case BP_RANGE_TO_A: {
       if (ac != 0 || rr.kind != RK_STRUCT || rr.as_ty != TY_RANGE)
         return lir_fail(b, "range-toa-shape");
@@ -3296,6 +3447,8 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       if (d >= 0) b->fn->vals[d].non_null = 1;
       return d;
     }
+    case BP_RANGE_INCLUDE:
+      return lower_range_include_call(b, id, row, written_nm, rv, rr, av, ac);
     case BP_POW: {
       if (ac != 1 || g_promote_mode) return lir_fail(b, "pow-mode");
       if (rr.kind != RK_SCALAR || rr.big) return lir_fail(b, "pow-recv");

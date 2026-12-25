@@ -81,6 +81,12 @@ int lir_negate_bool(LirBuild *b, int cond, int node);
 int lir_merge_param(LirBuild *b, int id, int want_val, int merge_bb, Repr *out_r);
 void lir_jmp_merge(LirBuild *b, int merge_bb, int val, int want_val, Repr res_r, int node);
 int lower_coerce(LirBuild *b, int vid, Repr want, int node);
+static inline int lir_is_array_widened(const LirFunc *fn, int orig_v, int coerced_v) {
+  return coerced_v != orig_v && orig_v >= 0 && coerced_v >= 0 &&
+         fn->vals[coerced_v].repr.kind == RK_PTR &&
+         fn->vals[coerced_v].repr.as_ty == TY_POLY_ARRAY &&
+         ty_is_prim_array(fn->vals[orig_v].repr.as_ty);
+}
 int lower_truthy(LirBuild *b, int vid, int node);
 int lower_is_nil(LirBuild *b, int vid, int node);
 int lower_const_nil_as(LirBuild *b, Repr r, int node);

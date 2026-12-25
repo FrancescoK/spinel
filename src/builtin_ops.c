@@ -1429,6 +1429,8 @@ static const BuiltinOp bop_rows[] = {
   { TY_RANGE, "freeze", 0, 0, BF_ANY, TY_RANGE, BOPE_RANGE_FREEZE, NULL, 0, 0, 0, 1 },
   { TY_RANGE, "to_a",   0, 0, BF_NONE, TY_INT_ARRAY, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_RANGE_TO_A },
   { TY_RANGE, "===",    1, 1, BF_ANY,  TY_BOOL, BOPE_NONE, NULL, BOP_K(TY_POLY), 0, 0, .prim = BP_RANGE_COVER_POLY, .eff_flags = BOP_EFF_PROTECT_ARG0 },
+  { TY_RANGE, "include?", 1, 1, BF_ANY, TY_BOOL, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_RANGE_INCLUDE, .eff_flags = BOP_EFF_PROTECT_ARG0 },
+  { TY_RANGE, "member?",  1, 1, BF_ANY, TY_BOOL, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_RANGE_INCLUDE, .eff_flags = BOP_EFF_PROTECT_ARG0 },
 
   /* a Range of Times: its ends and membership compare the Times; anything that iterates raises CRuby's TypeError */
   { TY_TIME_RANGE, "begin", 0, 0, BF_ANY, TY_POLY, BOPE_TEMPLATE, "sp_trange_begin_v($r)", 0 },
@@ -3238,7 +3240,7 @@ static const BuiltinOp bop_rows[] = {
      exactly Hash, so it carries no flag. */
   { BOP_ANY_HASH, "[]=",              2,   2, BF_ANY,      BOPR_HASH_STORE, BOPE_NONE, .prim = BP_HASH_SET, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 },  /* the assigned value */
   { BOP_ANY_HASH, "store",            2,   2, BF_ANY,      BOPR_HASH_STORE, BOPE_NONE },
-  { BOP_ANY_HASH, "fetch",            1,   2, BF_ANY,      TY_UNKNOWN,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },
+  { BOP_ANY_HASH, "fetch",            1,   2, BF_ANY,      TY_UNKNOWN,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_HASH_FETCH, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 },
   /* One ordinary key is the same read as []. A path of unknown depth
      (even a single splat) or multiple steps can return any Ruby value. */
   { BOP_ANY_HASH, "dig",              1,   1, BF_ANY,      TY_POLY,        BOPE_HASH_DIG, NULL, 0, 0, BOPF_MAY_NIL | BOPF_SPREAD },
@@ -3365,8 +3367,8 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "last",                  0, 127, BF_ANY,      BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },
   { BOP_ANY_ARRAY, "min",                   1,   1, BF_NONE,     BOPR_SELF,     BOPE_ARRAY_NMIN, NULL, 0, 0, BOPF_KEEP_ELEMS },  /* min(n)/max(n): a subarray */
   { BOP_ANY_ARRAY, "max",                   1,   1, BF_NONE,     BOPR_SELF,     BOPE_ARRAY_NMIN, NULL, 0, 0, BOPF_KEEP_ELEMS },
-  { BOP_ANY_ARRAY, "min",                   0, 127, BF_ANY,      BOPR_ELEM,     BOPE_ARRAY_EXTREME, NULL, 0, 0, BOPF_MAY_NIL },
-  { BOP_ANY_ARRAY, "max",                   0, 127, BF_ANY,      BOPR_ELEM,     BOPE_ARRAY_EXTREME, NULL, 0, 0, BOPF_MAY_NIL },
+  { BOP_ANY_ARRAY, "min",                   0, 127, BF_ANY,      BOPR_ELEM,     BOPE_ARRAY_EXTREME, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_ARR_MIN, .eff_flags = BOP_EFF_PROTECT_RECV },
+  { BOP_ANY_ARRAY, "max",                   0, 127, BF_ANY,      BOPR_ELEM,     BOPE_ARRAY_EXTREME, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_ARR_MAX, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_ANY_ARRAY, "pop",                   1,   1, BF_ANY,      BOPR_SELF,     BOPE_ARRAY_SHIFT_N, NULL, 0, 0, BOPF_KEEP_ELEMS },  /* pop(n)/shift(n): the removed subarray */
   { BOP_ANY_ARRAY, "shift",                 1,   1, BF_ANY,      BOPR_SELF,     BOPE_ARRAY_SHIFT_N, NULL, 0, 0, BOPF_KEEP_ELEMS },
   { BOP_ANY_ARRAY, "pop",                   0, 127, BF_ANY,      BOPR_ELEM,     BOPE_NONE, NULL, 0, 0, BOPF_TAKEN_NIL },
@@ -3382,7 +3384,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "inspect",               0, 127, BF_ANY,      TY_STRING,     BOPE_NONE },
   { BOP_ANY_ARRAY, "to_s",                  0, 127, BF_ANY,      TY_STRING,     BOPE_NONE },
   { BOP_ANY_ARRAY, "empty?",                0, 127, BF_ANY,      TY_BOOL,       BOPE_NONE, NULL, 0, 0, BOPF_NO_RAISE },
-  { BOP_ANY_ARRAY, "include?",              0, 127, BF_ANY,      TY_BOOL,       BOPE_NONE },
+  { BOP_ANY_ARRAY, "include?",              0, 127, BF_ANY,      TY_BOOL,       BOPE_NONE, NULL, 0, 0, 0, .prim = BP_ARR_INCLUDE, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 },
   { BOP_ANY_ARRAY, "frozen?",               0, 127, BF_ANY,      TY_BOOL,       BOPE_NONE },
   { BOP_ANY_ARRAY, "all?",                  0,   1, BF_ANY,      TY_BOOL,       BOPE_NONE },
   { BOP_ANY_ARRAY, "any?",                  0,   1, BF_ANY,      TY_BOOL,       BOPE_NONE },
@@ -3565,7 +3567,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "eql?",                  1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "<=>",                   1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "hash",                  0,   0, BF_ANY,      TY_UNKNOWN,    BOPE_NONE },
-  { BOP_ANY_ARRAY, "member?",               1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE },
+  { BOP_ANY_ARRAY, "member?",               1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, 0, .prim = BP_ARR_INCLUDE, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 },
   { BOP_ANY_ARRAY, "sample",                1,   1, BF_ANY,      BOPR_SELF,     BOPE_NONE, NULL, BOP_K(TY_INT), 0, BOPF_KEYWORDS | BOPF_KEEP_ELEMS },  /* sample(n): n elements; sample(random: r) is told by its syntax, not its kind */
   { BOP_ANY_ARRAY, "sample",                0,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_KEYWORDS | BOPF_MAY_NIL },
   { BOP_ANY_ARRAY, "push",                  0,   0, BF_ANY,      BOPR_SELF,     BOPE_TEMPLATE, "({ sp_$AArray *_t$t = $r; if (_t$t && _t$t->frozen) sp_raise_frozen_array_at(_t$t, $Y); _t$t; })", 0, 0, BOPF_SELF },  /* no values (a block operand is never called): self, or FrozenError */

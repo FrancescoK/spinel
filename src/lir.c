@@ -437,6 +437,11 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_raise = 1;
       ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
       return ef;
+    case LIR_ARRAY_WIDEN:
+      ef.may_gc = 1;
+      ef.may_raise = 0;
+      ef.protect_mask = LIR_PROT_A;
+      return ef;
     case LIR_ARRAY_SET:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -447,11 +452,13 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_raise = 1;
       ef.protect_mask = LIR_PROT_A | LIR_PROT_ARGS;
       return ef;
-    case LIR_HASH_GET:
+    case LIR_HASH_GET: {
+      int poly = (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.as_ty == TY_POLY_POLY_HASH);
       ef.may_gc = 1;
-      ef.may_raise = (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null) ? 1 : 0;
+      ef.may_raise = (poly || (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
       ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
       return ef;
+    }
     case LIR_HASH_SET:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -1053,8 +1060,9 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
                  row->prim == BP_ARR_MUL || row->prim == BP_ARR_CONCAT ||
                  row->prim == BP_ARR_SLICE_BANG2 ||
                  row->prim == BP_ARR_EQ || row->prim == BP_ARR_NE ||
+                 row->prim == BP_ARR_INCLUDE ||
                  row->prim == BP_HASH_DELETE || row->prim == BP_POW ||
-                 row->prim == BP_RANGE_COVER_POLY ||
+                 row->prim == BP_RANGE_COVER_POLY || row->prim == BP_RANGE_INCLUDE ||
                  row->prim == BP_EQ || row->prim == BP_NE ||
                  is_poly_arith || is_poly_ord);
   int opt_b = (row->prim == BP_ARR_JOIN);
@@ -1195,6 +1203,59 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
           (BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0))
         return "arr.eq/ne call_op requires gc+protect effects";
       return NULL;
+    case BP_ARR_MIN:
+    case BP_ARR_MAX: {
+      if (!dv || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty) ||
+          ty_is_ptr_array(av->repr.as_ty))
+        return "bad arr.min/max call_op";
+      if (in->u.bop.lit > 1) return "bad arr.min/max lit flag";
+      if ((row->eff_flags & BOP_EFF_NO_GC) || !(row->eff_flags & BOP_EFF_PROTECT_RECV))
+        return "arr.min/max call_op requires gc+protect_recv effects";
+      TyKind et = ty_array_elem(av->repr.as_ty);
+      if (et == TY_INT || et == TY_FLOAT) {
+        if (dv->repr.kind != RK_OPT || dv->repr.as_ty != et)
+          return "bad arr.min/max scalar dst";
+      }
+      else if (et == TY_STRING) {
+        if (dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_STRING || !dv->repr.handle ||
+            dv->non_null || !dv->repr.may_nil)
+          return "bad arr.min/max str dst";
+      }
+      else if (et == TY_POLY) {
+        if (dv->repr.kind != RK_BOXED)
+          return "bad arr.min/max poly dst";
+      }
+      else {
+        return "bad arr.min/max elem type";
+      }
+      if (!av->non_null && (!in->u.bop.nil_msg || !in->u.bop.nil_msg[0] ||
+                            !lir_str_is_c_lit_safe(in->u.bop.nil_msg)))
+        return "arr.min/max nullable receiver missing selector";
+      return NULL;
+    }
+    case BP_ARR_INCLUDE: {
+      if (!dv || !bv || av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty) ||
+          ty_is_ptr_array(av->repr.as_ty) ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "bad arr.include? call_op";
+      if ((row->eff_flags & BOP_EFF_NO_GC) ||
+          (row->eff_flags & (BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0)) !=
+          (BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0))
+        return "arr.include? call_op requires gc+protect effects";
+      TyKind at = av->repr.as_ty;
+      int b_ok = 0;
+      if (bv->repr.kind == RK_BOXED) b_ok = 1;
+      else if (at == TY_INT_ARRAY && bv->repr.as_ty == TY_INT &&
+               (bv->repr.kind == RK_SCALAR || bv->repr.kind == RK_OPT) && !bv->repr.big) b_ok = 1;
+      else if (at == TY_FLOAT_ARRAY && bv->repr.as_ty == TY_FLOAT &&
+               (bv->repr.kind == RK_SCALAR || bv->repr.kind == RK_OPT)) b_ok = 1;
+      else if (at == TY_STR_ARRAY && bv->repr.kind == RK_PTR && bv->repr.as_ty == TY_STRING) b_ok = 1;
+      if (!b_ok) return "bad arr.include? arg repr";
+      if (!av->non_null && (!in->u.bop.nil_msg || !in->u.bop.nil_msg[0] ||
+                            !lir_str_is_c_lit_safe(in->u.bop.nil_msg)))
+        return "arr.include? nullable receiver missing selector";
+      return NULL;
+    }
     case BP_HASH_LEN:
       if (!dv || dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty))
         return "bad hash.len call_op";
@@ -1421,6 +1482,21 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
           dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
         return "bad range.cover_poly call_op";
       return NULL;
+    case BP_RANGE_INCLUDE:
+      if (!dv || !bv || in->c_op != -1 || in->nargs != 0 ||
+          av->repr.kind != RK_STRUCT || av->repr.as_ty != TY_RANGE ||
+          dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
+        return "bad range.include? call_op";
+      if (row->eff_flags & BOP_EFF_NO_GC)
+        return "range.include? call_op cannot be NO_GC";
+      if (bv->repr.kind == RK_BOXED) {
+        if (!(row->eff_flags & BOP_EFF_PROTECT_ARG0))
+          return "range.include? boxed arg requires protect_arg0";
+        return NULL;
+      }
+      if (bv->repr.kind == RK_SCALAR && bv->repr.as_ty == TY_INT && !bv->repr.big)
+        return NULL;
+      return "bad range.include? arg repr";
     case BP_POW:
       if (!dv || !bv || av->repr.kind != RK_SCALAR || bv->repr.kind != RK_SCALAR ||
           dv->repr.kind != RK_SCALAR || av->repr.big || bv->repr.big || dv->repr.big)
@@ -2022,6 +2098,19 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         return "obj_cls_id operand must be object pointer or boxed";
       if (in->u.nil_msg && !in->u.nil_msg[0])
         return "obj_cls_id empty nil_msg";
+      return NULL;
+    case LIR_ARRAY_WIDEN:
+      if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
+        return "array_widen arity error";
+      if (av->repr.kind != RK_PTR ||
+          (av->repr.as_ty != TY_INT_ARRAY && av->repr.as_ty != TY_FLOAT_ARRAY &&
+           av->repr.as_ty != TY_STR_ARRAY) ||
+          dv->repr.kind != RK_PTR || dv->repr.as_ty != TY_POLY_ARRAY)
+        return "bad array_widen types";
+      if (dv->non_null && !av->non_null)
+        return "array_widen cannot fabricate non_null";
+      if (!av->non_null && av->repr.may_nil && !dv->repr.may_nil)
+        return "array_widen cannot drop may_nil";
       return NULL;
     case LIR_OBJ_CAST:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
@@ -2717,6 +2806,7 @@ static int lir_inst_may_clobber_holder(const LirFunc *fn, const LirInst *in, int
     case LIR_ARRAY_GET:
     case LIR_ARRAY_SET:
     case LIR_ARRAY_PUSH:
+    case LIR_ARRAY_WIDEN:
     case LIR_HASH_ALLOC:
     case LIR_OBJ_CLS_ID:
     case LIR_OBJ_CAST:
@@ -3267,21 +3357,27 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_CLASS_OF:
           if (in->a >= 0 && !fn->vals[in->a].non_null) ma = 1;
           break;
+        case LIR_ARRAY_WIDEN:
+          if (in->a >= 0 && !fn->vals[in->a].non_null) ma = 1;
+          break;
         case LIR_CALL_OP: {
           const BuiltinOp *row = in->u.bop.row;
           if (!row || row->prim == BP_ZERO_TEMPLATE || row->prim == BP_STR_SETBYTE ||
               row->prim == BP_ARR_CLEAR || row->prim == BP_ARR_ROTATE_BANG ||
               row->prim == BP_ARR_REVERSE_BANG ||
               row->prim == BP_ARR_FILL || row->prim == BP_ARR_CONCAT ||
-              row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_HASH_DELETE ||
-              row->prim == BP_RANGE_COVER_POLY || !fn->vals[in->a].non_null) ma = 1;
+              row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_ARR_MIN ||
+              row->prim == BP_ARR_MAX || row->prim == BP_ARR_INCLUDE ||
+              row->prim == BP_HASH_DELETE || row->prim == BP_RANGE_COVER_POLY ||
+              row->prim == BP_RANGE_INCLUDE || !fn->vals[in->a].non_null) ma = 1;
           if (row && (row->prim == BP_ARR_FILL || row->prim == BP_ARR_CONCAT ||
-                      row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_RANGE_COVER_POLY) && in->b >= 0) mb = 1;
+                      row->prim == BP_ARR_SLICE_BANG2 || row->prim == BP_RANGE_COVER_POLY ||
+                      row->prim == BP_RANGE_INCLUDE) && in->b >= 0) mb = 1;
           else if (row && (row->prim == BP_STR_PLUS || row->prim == BP_STR_INCLUDE ||
                            row->prim == BP_STR_START_WITH || row->prim == BP_STR_END_WITH ||
                            row->prim == BP_STR_SPLIT || row->prim == BP_STR_INDEX ||
                            row->prim == BP_STR_GSUB2 || row->prim == BP_ARR_JOIN ||
-                           row->prim == BP_HASH_DELETE) &&
+                           row->prim == BP_ARR_INCLUDE || row->prim == BP_HASH_DELETE) &&
                    in->b >= 0 && !fn->vals[in->b].non_null) mb = 1;
           if (row && row->prim == BP_ARR_SLICE_BANG2 && in->c_op >= 0)
             mc = 1;
@@ -5574,6 +5670,72 @@ static int lir_self_test_part3(void) {
       fails++;
     }
     lir_func_free(fv12);
+
+    /* #35: LIR_ARRAY_WIDEN, BP_ARR_MIN/MAX, BP_ARR_INCLUDE, BP_RANGE_INCLUDE */
+    LirFunc *fv13 = lir_func_new(NULL, v68abi, 0);
+    int bb13 = lir_new_block(fv13);
+    Repr t_ia13 = { .kind = RK_PTR, .ty = TY_INT_ARRAY, .as_ty = TY_INT_ARRAY };
+    Repr t_pa13 = { .kind = RK_PTR, .ty = TY_POLY_ARRAY, .as_ty = TY_POLY_ARRAY };
+    Repr t_oi13 = { .kind = RK_OPT, .ty = TY_INT, .as_ty = TY_INT, .may_nil = 1 };
+    Repr t_rn13 = { .kind = RK_STRUCT, .ty = TY_RANGE, .as_ty = TY_RANGE };
+    int v13_ia = lir_new_val(fv13, t_ia13); fv13->vals[v13_ia].non_null = 1;
+    int v13_pa = lir_new_val(fv13, t_pa13); fv13->vals[v13_pa].non_null = 1;
+    int v13_mi = lir_new_val(fv13, t_oi13);
+    int v13_i  = lir_new_val(fv13, t_int);
+    int v13_b1 = lir_new_val(fv13, t_bool);
+    int v13_rn = lir_new_val(fv13, t_rn13);
+    int v13_b2 = lir_new_val(fv13, t_bool);
+    LirInst *ia13 = lir_emit(fv13, bb13, LIR_ARRAY_ALLOC, v13_ia, 0);
+    ia13->u.alloc.ty = TY_INT_ARRAY; ia13->u.alloc.cap = 0;
+    LirInst *iw13 = lir_emit(fv13, bb13, LIR_ARRAY_WIDEN, v13_pa, 0);
+    iw13->a = v13_ia;
+    BuiltinOp r_amin = { BOP_ANY_ARRAY, "min", 0, 127, BF_ANY, BOPR_ELEM, BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_ARR_MIN, .eff_flags = BOP_EFF_PROTECT_RECV };
+    LirInst *im13 = lir_emit(fv13, bb13, LIR_CALL_OP, v13_mi, 0);
+    im13->u.bop.row = &r_amin; im13->u.bop.nil_msg = "min"; im13->u.bop.lit = 1; im13->a = v13_ia;
+    lir_emit(fv13, bb13, LIR_CONST_INT, v13_i, 0)->u.i = 1;
+    BuiltinOp r_ainc = { BOP_ANY_ARRAY, "include?", 0, 127, BF_ANY, TY_BOOL, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_ARR_INCLUDE, .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 };
+    LirInst *ii13 = lir_emit(fv13, bb13, LIR_CALL_OP, v13_b1, 0);
+    ii13->u.bop.row = &r_ainc; ii13->u.bop.nil_msg = "include?"; ii13->a = v13_ia; ii13->b = v13_i;
+    LirInst *irn13 = lir_emit(fv13, bb13, LIR_RANGE_NEW, v13_rn, 0);
+    irn13->a = v13_i; irn13->b = v13_i; irn13->u.i = 0;
+    BuiltinOp r_rinc = { TY_RANGE, "include?", 1, 1, BF_ANY, TY_BOOL, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_RANGE_INCLUDE, .eff_flags = BOP_EFF_PROTECT_ARG0 };
+    LirInst *iri13 = lir_emit(fv13, bb13, LIR_CALL_OP, v13_b2, 0);
+    iri13->u.bop.row = &r_rinc; iri13->a = v13_rn; iri13->b = v13_i;
+    fv13->blocks[bb13].term.kind = LIR_TERM_RET;
+    fv13->blocks[bb13].term.ret_val = v13_i;
+    if (lir_verify(fv13) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35a valid v6.13 ops rejected: %s)\n", lir_verify(fv13));
+      fails++;
+    }
+    LirEffects efw = lir_inst_effects(fv13, iw13);
+    if (!efw.may_gc || efw.may_raise || !(efw.protect_mask & LIR_PROT_A)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35b array_widen effects wrong)\n");
+      fails++;
+    }
+    fv13->vals[v13_ia].non_null = 0;
+    if (!lir_verify(fv13)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35c array_widen fabricated non_null)\n");
+      fails++;
+    }
+    fv13->vals[v13_ia].non_null = 1;
+    im13->u.bop.lit = 2;
+    if (!lir_verify(fv13)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35d arr.min accepted lit=2)\n");
+      fails++;
+    }
+    im13->u.bop.lit = 1;
+    ii13->b = v13_rn;
+    if (!lir_verify(fv13)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35e arr.include? accepted Range arg)\n");
+      fails++;
+    }
+    ii13->b = v13_i;
+    iri13->b = v13_pa;
+    if (!lir_verify(fv13)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#35f range.include? accepted PolyArray ptr arg)\n");
+      fails++;
+    }
+    lir_func_free(fv13);
   }
   return fails;
 }

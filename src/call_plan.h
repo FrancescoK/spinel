@@ -4664,5 +4664,16 @@ int cplan_hash_no_default_block(Compiler *c, int recv_node);
    or `method_missing` override, no blank slate/ostruct, and `$_` is either
    unused or `recv` cannot hold a Regexp. */
 int cplan_poly_tilde_plain(Compiler *c, int id);
+/* True iff boxed string interpolation at `site` can call sp_interp_string()
+   directly with zero site-specific display arms (no blank slate, no reopened
+   builtin/top-level/nil/undef `to_s`, and no per-site boxed implied arms). */
+int cplan_boxed_display_plain(Compiler *c, int site);
+/* True iff `recv` is a non-empty plain ArrayNode literal with at least one
+   non-static element and no splat (used by Array#min/max literal compare order). */
+int cplan_array_lit_plain(Compiler *c, int recv);
+/* True iff a PolyPolyHash has no user/altered `#hash` or `#eql?` and no blank
+   slate, so two-step has_key? + get in 2-arg Hash#fetch is observationally
+   identical to a single probe. */
+int cplan_poly_hash_fetch_plain(Compiler *c);
 
 #endif

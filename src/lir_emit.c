@@ -449,6 +449,60 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
                  rd, row->prim == BP_ARR_NE ? "!" : "", k, ra, rb);
       return;
     }
+    case BP_ARR_MIN:
+    case BP_ARR_MAX: {
+      TyKind at = av->repr.as_ty;
+      int want_max = (row->prim == BP_ARR_MAX);
+      const char *op = want_max ? "max" : "min";
+      if (at == TY_POLY_ARRAY) {
+        g_cgp.tu_poly_values = 1;
+        if (in->u.bop.lit) buf_printf(b, "%s = sp_PolyArray_minmax_lit(%s, %d);\n", rd, ra, want_max);
+        else buf_printf(b, "%s = sp_PolyArray_%s(%s);\n", rd, op, ra);
+      }
+      else if (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) {
+        const char *k = lir_arr_cname(at);
+        buf_printf(b, "%s = ", rd);
+        emit_elem_entry(b, 0, at, k, op, "_o");
+        if (in->u.bop.lit)
+          buf_printf(b, "(sp_%sArray_nil_lit_if_flagged(%s, %d));\n", k, ra, want_max);
+        else
+          buf_printf(b, "(sp_%sArray_nil_cmp_if_flagged(%s));\n", k, ra);
+      }
+      else {
+        buf_printf(b, "%s = ", rd);
+        emit_elem_entry(b, 0, at, "Str", op, "");
+        buf_printf(b, "(%s);\n", ra);
+      }
+      return;
+    }
+    case BP_ARR_INCLUDE: {
+      TyKind at = av->repr.as_ty;
+      const LirVal *bv = &fn->vals[in->b];
+      if (at == TY_POLY_ARRAY) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "%s = sp_PolyArray_include(%s, %s);\n", rd, ra, rb);
+      }
+      else if (bv->repr.kind == RK_BOXED) {
+        g_cgp.tu_poly_values = 1;
+        const char *acls = at == TY_INT_ARRAY ? "SP_BUILTIN_INT_ARRAY"
+                         : at == TY_FLOAT_ARRAY ? "SP_BUILTIN_FLT_ARRAY" : "SP_BUILTIN_STR_ARRAY";
+        buf_printf(b, "%s = sp_poly_arr_include_eq(sp_box_nullable_obj((void *)%s, %s), %s);\n",
+                   rd, ra, acls, rb);
+      }
+      else if (at == TY_INT_ARRAY) {
+        if (bv->repr.kind == RK_OPT) buf_printf(b, "%s = sp_IntArray_include_o(%s, %s);\n", rd, ra, rb);
+        else buf_printf(b, "%s = sp_IntArray_include(%s, %s);\n", rd, ra, rb);
+      }
+      else if (at == TY_FLOAT_ARRAY) {
+        if (bv->repr.kind == RK_OPT) buf_printf(b, "%s = sp_FloatArray_include_o(%s, %s);\n", rd, ra, rb);
+        else buf_printf(b, "%s = sp_FloatArray_include(%s, %s);\n", rd, ra, rb);
+      }
+      else {
+        if (bv->non_null) buf_printf(b, "%s = sp_StrArray_include(%s, sp_String_cstr(%s));\n", rd, ra, rb);
+        else buf_printf(b, "%s = sp_StrArray_include(%s, %s ? sp_String_cstr(%s) : NULL);\n", rd, ra, rb, rb);
+      }
+      return;
+    }
     case BP_STR_PLUS:
       buf_printf(b, "%s = sp_str_plus_h(%s, %s);\n", rd, ra, rb);
       return;
@@ -615,6 +669,15 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
     case BP_RANGE_COVER_POLY:
       g_cgp.tu_poly_values = 1;
       buf_printf(b, "%s = sp_range_cover_poly(&%s, %s);\n", rd, ra, rb);
+      return;
+    case BP_RANGE_INCLUDE:
+      if (fn->vals[in->b].repr.kind == RK_BOXED) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "%s = sp_range_include_poly(&%s, %s);\n", rd, ra, rb);
+      }
+      else {
+        buf_printf(b, "%s = sp_range_include(&%s, %s);\n", rd, ra, rb);
+      }
       return;
     case BP_POW:
       if (av->repr.as_ty == TY_INT && fn->vals[in->b].repr.as_ty == TY_INT)
@@ -1361,6 +1424,14 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
         if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
         buf_printf(b, "%s = %s->cls_id;\n", rd, ra);
       }
+      break;
+    }
+    case LIR_ARRAY_WIDEN: {
+      g_cgp.tu_poly_values = 1;
+      const char *wfn = repr_array_widen_fn(av->repr.as_ty);
+      assert(wfn && "unexpected LIR_ARRAY_WIDEN source type");
+      if (av->non_null) buf_printf(b, "%s = %s(%s);\n", rd, wfn, ra);
+      else buf_printf(b, "%s = (%s ? %s(%s) : NULL);\n", rd, ra, wfn, ra);
       break;
     }
     case LIR_OBJ_CAST: {
@@ -2179,6 +2250,9 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           break;
         case LIR_ARRAY_SPLICE:
           buf_printf(b, "array_splice v%d[v%d, v%d] = v%d", in->a, in->b, in->c_op, in->args[0]);
+          break;
+        case LIR_ARRAY_WIDEN:
+          buf_printf(b, "array_widen(%s -> PolyArray) v%d", ty_name(fn->vals[in->a].repr.as_ty), in->a);
           break;
         case LIR_OBJ_NEW: {
           const char *cn = (in->u.ctor_id >= 0 && in->u.ctor_id < fn->nctors &&
