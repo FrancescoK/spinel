@@ -9656,24 +9656,28 @@ static int lr_const_set_again(Compiler *c, const char *nm) {
     if (sp_streq(nt_str(c->nt, nt_ref(c->nt, w, "target"), "name"), nm) && elab_in_method_body(c, w)) return 1;
   return 0;
 }
-static const char *lr_const_value_class(Compiler *c, int node, int depth) {
+/* The value node of the one write of constant read `node` the lookup finds, -1 where there is none or a const_set may
+   follow it */
+static int lr_const_value_node(Compiler *c, int node) {
   const NodeTable *nt = c->nt;
   const char *nm = lr_written_name(nt, node);
   int at = lr_anchor(c, node), o;
   const LrDef *d = NULL;
-  if (!nm) return NULL;
+  if (!nm) return -1;
   LoadPoint p = elab_point_of(c, at);
   if (nt_kind(nt, node) == NK_ConstantReadNode && !lr_root_read(nt, node)) o = lr_const_at(c, at, nm, p, &d, LR_KEY_CONST);
   else {
     int par = nt_kind(nt, node) == NK_ConstantPathNode ? nt_ref(nt, node, "parent") : -1, core = -1;
     int pc = par >= 0 ? lr_class_ref_at(c, par, &core) : LR_MAIN;
-    if (pc < LR_MAIN || core >= 0) return NULL;
+    if (pc < LR_MAIN || core >= 0) return -1;
     o = lr_const_in(c, pc, nm, p, p.region < 0, pc == LR_MAIN, &d, 0, LR_KEY_CONST);
   }
-  if (o != ELAB_YES || !d || d->node < 0) return NULL;
+  if (o != ELAB_YES || !d || d->node < 0) return -1;
   NodeKind dk = nt_kind(nt, d->node);
-  const char *cls = dk == NK_ConstantWriteNode || dk == NK_ConstantPathWriteNode ? lr_value_class(c, nt_ref(nt, d->node, "value"), depth) : NULL;
-  return cls && !lr_const_set_again(c, nm) ? cls : NULL;
+  return (dk == NK_ConstantWriteNode || dk == NK_ConstantPathWriteNode) && !lr_const_set_again(c, nm) ? nt_ref(nt, d->node, "value") : -1;
+}
+static const char *lr_const_value_class(Compiler *c, int node, int depth) {
+  return lr_value_class(c, lr_const_value_node(c, node), depth);
 }
 static int lr_const_path_fails(Compiler *c, int n);
 /* The first argument of a mixin call that is no module (`include K`,
@@ -19584,6 +19588,144 @@ static int lr_defines_sent(const LoadRecord *r, const NodeTable *nt, const int *
   for (int i = 0; i < used; i++) if (lr_defines(r, vis_arg_name(nt, av[i]))) return 1;
   return 0;
 }
+/* May a module of the program's stand in the ancestry of an instance of builtin class `core`, with a method of `name`
+   ahead of the builtin's: one mixed into a class of its chain or at main's top level (lr_reopen_answers' walk), or a
+   refinement's (a refining module's methods, which no mixin brings)? */
+static int lr_core_mixed(Compiler *c, const char *core, const char *name) {
+  if (lr_reopen_answers(c, core, name)) return 1;
+  LrVers_ v = { c, name, NULL, 0, 0 };
+  LrWalker w = { .own = lr_ro_own, .mixin = lr_vv_mixin, .tail_end = LR_TAIL_N };
+  if (lr_class(c->lrec, LR_MAIN) && lr_walk_one(c, &w, &v, LR_MAIN, 0, 0)) return 1;
+  NT_FOREACH_KIND(c->nt, NK_CallNode, id) if (is_refine_name(nt_str(c->nt, id, "name"))) return 1;
+  return 0;
+}
+/* May a method of the program's answer `name`, a method the builtin class
+   `core` has, on an instance of it: one of a class of its chain, of a module
+   mixed into one (lr_core_mixed), or made by a name the record cannot read? */
+static int lr_core_reopened(Compiler *c, const char *core, const char *name) {
+  const LoadRecord *r = c->lrec;
+  if (r->defs_computed || core_method_vis(core, name, 0, NULL) < 0) return 1;
+  if (!lr_defines(r, name)) return 0;
+  const LrVers *x = lr_vers(c->lrec, name);
+  if (!x || x->first < 0) return 1;
+  const char *chain = core_class_ancestors(core);
+  int mod = 0;
+  for (int i = x->first; i >= 0; i = r->hist[i].nlink) {
+    const LrHist *h = &r->hist[i];
+    if (h->b) continue;
+    if (h->a <= LR_MAIN || h->a >= c->nclasses || core_ancestry_contains(chain, c->classes[h->a].name)) return 1;
+    mod |= comp_class_is_module(c, &c->classes[h->a]);
+  }
+  return mod && lr_core_mixed(c, core, name);
+}
+/* May `new` on builtin class `core` run a method of the program's: a `new` its singleton chain finds ahead of Class#new,
+   or `initialize`? */
+static int lr_core_new_runs(Compiler *c, const char *core) {
+  if (lr_core_reopened(c, core, "initialize")) return 1;
+  if (!lr_defines(c->lrec, "new")) return 0;
+  LrVers_ v = { c, "new", NULL, 0, 0 };
+  LrWalker w = { .own = lr_ro_own, .mixin = lr_vv_mixin, .tail_end = LR_TAIL_N };
+  const char *a;
+  for (int i = 0; (a = builtin_ancestor_at(core, i)); i++) {
+    int k = lr_reopening_of(c->lrec, a);
+    if (k >= LR_MAIN ? lr_walk_one(c, &w, &v, k, 1, 0) : lr_reopened(c->lrec, a)) return 1;
+  }
+  return lr_reopen_answers(c, "Class", "new");
+}
+/* Is Float::nm, a constant Float has, the builtin's for the whole program: written by no body and set by no call? */
+static int lr_float_const_kept(Compiler *c, const char *nm) {
+  int k = comp_core_class(c, CORE_FLOAT);
+  return !lr_hist(c->lrec, LR_KEY_CONST, lr_const_owner(lr_bown(CORE_FLOAT)), nm, 0) &&
+         !(k >= 0 && lr_hist(c->lrec, LR_KEY_CONST, lr_const_owner(k), nm, 0)) && !lr_const_set_again(c, nm);
+}
+/* The builtin class of the value of v where making it runs nothing of the
+   program's, whatever else has a method of the names it calls: a literal, a
+   constant that holds a number (another object may have a singleton of its
+   own), an Integer's or a Float's operator on another, a unary sign of a
+   literal String, freeze, Hash.new and Object.new, a Hash's update by a
+   literal one. NULL for any other. (An element, a key or a default is a node
+   of its own, which lr_node_runs judges.) */
+static const char *lr_quiet_call(Compiler *c, int id, int depth);
+static int lr_quiet_number(const char *cls) { return cls && (sp_streq(cls, "Integer") || sp_streq(cls, "Float")); }
+static const char *lr_quiet_value(Compiler *c, int v, int depth) {
+  const NodeTable *nt = c->nt;
+  v = v < 0 || depth > 8 ? -1 : nt_paren_single(nt, v);
+  if (v < 0) return NULL;
+  NodeKind k = nt_kind(nt, v);
+  if (nt_is_const_ref_kind(k)) {
+    int core = k == NK_ConstantPathNode && nt_ref(nt, v, "parent") >= 0 ? const_recv_core_class(c, nt_ref(nt, v, "parent")) : -1;
+    const char *nm = lr_written_name(nt, v);
+    if (core == CORE_FLOAT && nm && (sp_streq(nm, "INFINITY") || sp_streq(nm, "NAN"))) return lr_float_const_kept(c, nm) ? "Float" : NULL;
+    const char *held = lr_quiet_value(c, lr_const_value_node(c, v), depth + 1);
+    return lr_quiet_number(held) ? held : NULL;
+  }
+  if (k == NK_CallNode) return lr_quiet_call(c, v, depth);
+  if (k == NK_IfNode) {
+    int e = nt_ref(nt, v, "subsequent"), n[2] = { 0, 0 };
+    const int *t = nt_arr(nt, nt_ref(nt, v, "statements"), "body", &n[0]);
+    const int *f = e >= 0 && nt_kind(nt, e) == NK_ElseNode ? nt_arr(nt, nt_ref(nt, e, "statements"), "body", &n[1]) : NULL;
+    const char *a = n[0] == 1 && n[1] == 1 ? lr_quiet_value(c, t[0], depth + 1) : NULL, *b = a ? lr_quiet_value(c, f[0], depth + 1) : NULL;
+    return b && sp_streq(a, b) ? a : NULL;
+  }
+  return k == NK_RegularExpressionNode ? "Regexp" : k == NK_InterpolatedStringNode ? NULL : lr_literal_class(k);
+}
+static const char *lr_quiet_call(Compiler *c, int id, int depth) {
+  static const char *const compares[] = { "<", ">", "<=", ">=", "==" }, *const ops[] = { "+", "-", "*", "&", "|", "^", "<<", ">>", "+@", "-@",
+                                                                                     "size" };
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver"), ac = 0;
+  if (!nm || recv < 0 || nt_ref(nt, id, "block") >= 0 || nt_safe_nav(nt, id)) return NULL;
+  const int *av = nt_call_args(nt, id, &ac);
+  if (is_new_name(nm)) {
+    int cc = nt_is_const_ref_kind(nt_kind(nt, recv)) ? const_recv_core_class(c, recv) : -1;
+    const char *core = cc >= 0 ? core_class_name(cc) : "";
+    int plain = !ac || (ac == 1 && nt_kind(nt, av[0]) != NK_SplatNode && nt_kind(nt, av[0]) != NK_KeywordHashNode);
+    int ok = sp_streq(core, "Object") ? !ac : sp_streq(core, "Hash") && plain;
+    return ok && !lr_core_new_runs(c, core) ? core : NULL;
+  }
+  int cmp = 0, op = 0;
+  for (size_t i = 0; i < sizeof compares / sizeof *compares; i++) cmp |= sp_streq(nm, compares[i]);
+  for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) op |= sp_streq(nm, ops[i]);
+  int fz = sp_streq(nm, "freeze") && !ac, up = sp_streq(nm, "update") && ac == 1;
+  if (!cmp && !op && !fz && !up) return NULL;
+  const char *core = lr_quiet_value(c, recv, depth + 1);
+  if (!core || core_method_vis(core, nm, 1, NULL) <= 0 || lr_core_reopened(c, core, nm)) return NULL;
+  if (fz) return core;
+  if (up) return sp_streq(core, "Hash") && (nt_kind(nt, av[0]) == NK_HashNode || nt_kind(nt, av[0]) == NK_KeywordHashNode) ? core : NULL;
+  if (sp_streq(core, "String") && !ac && (sp_streq(nm, "+@") || sp_streq(nm, "-@"))) return core;
+  if (!lr_quiet_number(core) || ac > 1) return NULL;
+  const char *arg = ac ? lr_quiet_value(c, av[0], depth + 1) : core;
+  if (!lr_quiet_number(arg)) return NULL;
+  return cmp ? "TrueClass" : sp_streq(core, "Float") || sp_streq(arg, "Float") ? "Float" : "Integer";
+}
+/* Is call id, whose name the program defines no method by, a declaration
+   that calls nothing: a native binding's (native_func, ffi_func), read as
+   the program is compiled, or a word that changes who may read a constant or
+   call a class method, given literals or a def? */
+static int lr_decl_quiet(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver"), ac = 0;
+  if (!nm || (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) || nt_ref(nt, id, "block") >= 0) return 0;
+  const int *av = nt_call_args(nt, id, &ac);
+  if (recv < 0 && (is_native_decl_name(nm) || !strncmp(nm, "ffi_", 4))) {
+    for (int i = 0; i < ac; i++) if (nt_kind(nt, av[i]) != NK_KeywordHashNode && !lr_literal_args(nt, av + i, 1, 1)) return 0;
+    return 1;
+  }
+  int word = sp_streq(nm, "private_constant") || sp_streq(nm, "public_constant");
+  if (!word && (sp_streq(nm, "private_class_method") || sp_streq(nm, "public_class_method")))
+    word = !lr_defines(c->lrec, "singleton_method_added");
+  return word && lr_literal_args(nt, av, ac, 1);
+}
+/* Does the require (or autoload) at node id load a file the build found, or
+   one the runtime provides? Nothing of the program's is asked for its path,
+   and what the file runs is its own statements'. */
+static int lr_load_quiet(Compiler *c, int id) {
+  const char *how = nt_str(c->nt, id, "how"), *m = nt_str(c->nt, id, "method");
+  if (!how || !(sp_streq(how, "file") || is_load_how_core(how) || is_load_how_native(how))) return 0;
+  return !(m && lr_defines(c->lrec, m)) && !(nt_int(c->nt, id, "autoload", 0) && lr_defines(c->lrec, "const_added"));
+}
 static int lr_node_runs(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   const LoadRecord *r = c->lrec;
@@ -19598,6 +19740,7 @@ static int lr_node_runs(Compiler *c, int id) {
       recv = nt_ref(nt, id, "receiver");
       an = nt_ref(nt, id, "arguments");
       av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
+      if (lr_quiet_call(c, id, 0)) return 0;
       if (!nm || is_new_name(nm) || is_allocate_name(nm) || is_raise_alias(nm) || lr_defines(r, nm) || is_method_object_maker(nm) ||
           (is_mixin_call(nm) && recv >= 0 && nt_kind(nt, recv) != NK_SelfNode && nt_kind(nt, recv) != NK_ConstantReadNode) ||
           (ac && (is_code_eval_name(nm) || (is_method_naming_call(nm) && !vis_arg_name(nt, av[0])) ||
@@ -19605,7 +19748,8 @@ static int lr_node_runs(Compiler *c, int id) {
       for (int sg = 0; sg < 2; sg++)
         for (int i = definition_form_hooks(nm, sg, hook) - 1; i >= 0; i--)
           if (lr_defines(r, hook[i])) return LR_RUN;
-      return lr_call_on_literals(c, id) ? 0 : LR_DISPATCH;
+      return lr_call_on_literals(c, id) || lr_decl_quiet(c, id) ? 0 : LR_DISPATCH;
+    case NK_LoadNode: return lr_load_quiet(c, id) ? 0 : LR_DISPATCH;
     case NK_AssocNode: recv = nt_ref(nt, id, "key"); return recv >= 0 && lr_literal_kind(nt_kind(nt, recv)) ? 0 : LR_DISPATCH;
     case NK_SuperNode: case NK_ForwardingSuperNode: case NK_YieldNode: case NK_LambdaNode: case NK_BlockArgumentNode: return LR_RUN;
     case NK_BlockNode:
@@ -19616,7 +19760,7 @@ static int lr_node_runs(Compiler *c, int id) {
     case NK_ConstantWriteNode: case NK_ConstantPathWriteNode: return lr_defines(r, "const_added") ? LR_RUN : hooks;
     case NK_ProgramNode: case NK_StatementsNode: case NK_ModuleNode: case NK_SingletonClassNode:
     case NK_ConstantReadNode: case NK_ConstantPathNode: case NK_SelfNode: case NK_NilNode: case NK_TrueNode:
-    case NK_FalseNode: case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_SymbolNode:
+    case NK_FalseNode: case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_RegularExpressionNode:
     case NK_ArrayNode: case NK_HashNode: case NK_KeywordHashNode: case NK_ParenthesesNode: case NK_BeginNode: case NK_IfNode: case NK_UnlessNode:
     case NK_ElseNode: case NK_WhileNode: case NK_UntilNode: case NK_AndNode: case NK_OrNode:
     case NK_ArgumentsNode: case NK_BlockParametersNode: case NK_ParametersNode: case NK_RequiredParameterNode:
