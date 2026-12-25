@@ -4653,5 +4653,16 @@ int cplan_const_class_val(Compiler *c, int id, int class_body_id,
    `method_missing`, no builtin class or BuiltinOp defines `name`, the receiver
    cannot be an OpenStruct, and the call is a plain positional non-block send. */
 int cplan_poly_call_nomethod(Compiler *c, int id, const char *name);
+/* True iff Hash receiver `recv_node` is statically guaranteed to have no
+   default_proc (either the program has no Hash default block / default_proc=,
+   `recv_node` is a Hash literal, or `recv_node` reads a constant whose every
+   write is a frozen Hash literal with unaltered #freeze and no dynamic const
+   mutation). */
+int cplan_hash_no_default_block(Compiler *c, int recv_node);
+/* True iff 0-arg unary `~` on a boxed (RK_BOXED) receiver at call `id` can be
+   lowered directly to sp_poly_tilde(recv, sp_box_nil()): no user/builtin `~`
+   or `method_missing` override, no blank slate/ostruct, and `$_` is either
+   unused or `recv` cannot hold a Regexp. */
+int cplan_poly_tilde_plain(Compiler *c, int id);
 
 #endif

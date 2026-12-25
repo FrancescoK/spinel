@@ -4480,4 +4480,273 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v611ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v611gbin], &:read)
   puts "v611_guard_gc2_match=#{v611gout == v611ggc2}"
   puts v611gout
+
+  # v6.12: cplan_hash_no_default_block (frozen literal Hash consts + literals),
+  # precise cplan_node_may_be_class_val (arith/bitwise, ivars, locals),
+  # BP_POLY_TILDE, class-val-guarded cplan_poly_index, and checked RK_BOXED
+  # indices on typed Array#[] / Array#[]=.
+  v612_fixture = <<~'RUBY'
+    V612_FROZEN_H = { a: 10, b: 20 }.freeze
+    V612_MUT_H = { a: 1 }
+
+    class V612SetLike
+      def self.[](*args) = args.size + 100
+      def >(other) = true
+      def &(other) = self
+    end
+
+    V612Data = Data.define(:v)
+
+    class V612Regs
+      attr_reader :a, :f
+      def initialize
+        @a = 0x15
+        @f = 0x80
+      end
+      def a=(v)
+        @a = v & 0xff
+      end
+      def f=(v)
+        @f = v & 0xf0
+      end
+    end
+
+    def v612_hash_frozen(k) = V612_FROZEN_H[k]
+    def v612_hash_lit(k) = { "a" => 3, "b" => 4 }[k]
+    def v612_hash_mut(k) = V612_MUT_H[k]
+
+    def v612_sub_flags(reg, x)
+      av = reg.a
+      hflag = (x & 0x0f) > (av & 0x0f)
+      cflag = x > av
+      av -= x
+      reg.a = av
+      [hflag, cflag, reg.a]
+    end
+
+    def v612_flag_z(reg) = (reg.f[7] == 1)
+    def v612_cls_aref(c, i) = c[i]
+    def v612_poly_tilde(x) = ~x
+
+    def v612_iarr_get(flag, idx)
+      a = [10, 20, 30] if flag
+      a[idx]
+    end
+    def v612_parr_get(a, idx) = a[idx]
+    def v612_iarr_set(a, idx, v)
+      a[idx] = v
+      a
+    end
+    def v612_iarr_set_nil(flag, idx, v)
+      a = [1, 2, 3] if flag
+      a[idx] = v
+      a
+    end
+    def v612_parr_set(a, idx, v)
+      a[idx] = v
+      a
+    end
+
+    # Force Hash default_proc globally, Class values live, Data/SetLike live.
+    dh = Hash.new { |h, k| k == :x ? 77 : 88 }
+    V612_MUT_H.default_proc = proc { |h, k| 99 }
+    _sl = V612SetLike.new
+    _cls_bag = [V612SetLike, Array, String, Integer, V612Data, 1]
+
+    p [:v612_h, dh[:x], v612_hash_frozen(:a), v612_hash_frozen(:z),
+       v612_hash_lit("b"), v612_hash_lit("z"), v612_hash_mut(:a), v612_hash_mut(:z)]
+
+    reg = V612Regs.new
+    p [:v612_sub, v612_sub_flags(reg, [0x09, "x"][0]), v612_sub_flags(reg, [0x0f, "x"][0])]
+    p [:v612_fz, v612_flag_z(reg), (reg.f = [0x00, "x"][0]; v612_flag_z(reg)),
+       v612_cls_aref(_cls_bag[0], 7), v612_cls_aref(_cls_bag[1], 7)]
+
+    ti_err1 = begin; v612_poly_tilde([nil, 1][0]); rescue NoMethodError; :nme; end
+    ti_err2 = begin; v612_poly_tilde(["abc", 1][0]); rescue NoMethodError; :nme; end
+    p [:v612_tilde, v612_poly_tilde([5, "x"][0]), v612_poly_tilde([1 << 70, "x"][0]), ti_err1, ti_err2]
+
+    pa = ["aa", "bb", "cc"]
+    boxed_idxs = [1, -1, 1.9, 99, nil, "bad", 1 << 70]
+    e_g_nil = begin; v612_iarr_get(false, boxed_idxs[5]); rescue NoMethodError; :nme; rescue TypeError; :te; end
+    e_g_str = begin; v612_iarr_get(true, boxed_idxs[5]); rescue TypeError; :te; end
+    e_g_nidx = begin; v612_iarr_get(true, boxed_idxs[4]); rescue TypeError; :te; end
+    e_g_big = begin; v612_iarr_get(true, boxed_idxs[6]); rescue RangeError; :re; end
+    p [:v612_aget, v612_iarr_get(true, boxed_idxs[0]), v612_iarr_get(true, boxed_idxs[1]),
+       v612_iarr_get(true, boxed_idxs[2]), v612_iarr_get(true, boxed_idxs[3]),
+       v612_parr_get(pa, boxed_idxs[1]),
+       e_g_nil, e_g_str, e_g_nidx, e_g_big]
+
+    ia2 = [1, 2, 3]
+    pa2 = ["x", "y", "z"]
+    e_s_nil = begin; v612_iarr_set_nil(false, boxed_idxs[5], 9); rescue NoMethodError; :nme; rescue TypeError; :te; end
+    e_s_frz = begin; v612_iarr_set([1, 2].freeze, boxed_idxs[5], 9); rescue FrozenError; :fe; rescue TypeError; :te; end
+    e_s_str = begin; v612_iarr_set(ia2, boxed_idxs[5], 9); rescue TypeError; :te; end
+    res_ia = v612_iarr_set(ia2, boxed_idxs[0], 42)
+    v612_parr_set(pa2, boxed_idxs[2], "ZZ")
+    p [:v612_aset, res_ia, pa2, e_s_nil, e_s_frz, e_s_str]
+  RUBY
+  v612src = File.join(dir, "v612_slice.rb")
+  v612bin = File.join(dir, "v612_slice")
+  File.write(v612src, v612_fixture)
+  v612trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v612src, "-o", v612bin, err: [:child, :out]], &:read)
+  v612_all_lir = %w[v612_hash_frozen v612_hash_lit v612_sub_flags v612_flag_z
+                    v612_poly_tilde v612_iarr_get v612_parr_get v612_iarr_set v612_iarr_set_nil v612_parr_set].all? do |m|
+    v612trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && %w[v612_hash_mut v612_cls_aref].all? do |m|
+    v612trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v612_all_lir=#{v612_all_lir}"
+  v612out = IO.popen([v612bin], &:read)
+  v612gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v612bin], &:read)
+  puts "v612_gc2_match=#{v612out == v612gc2}"
+  puts v612out
+
+  # v6.12 custom #to_int on typed Array#[] and Array#[]= under GC stress 2.
+  v612_toint_fixture = <<~'RUBY'
+    class V612ToInt
+      def initialize(v) = (@v = v)
+      def to_int
+        _s = "alloc_" + @v.to_s
+        @v
+      end
+    end
+    def v612_ti_get(a, idx) = a[idx]
+    def v612_ti_set(a, idx, v)
+      a[idx] = v
+      a
+    end
+    ia = [10, 20, 30]
+    idxs = [V612ToInt.new(2), 0]
+    p [:v612_toint, v612_ti_get(ia, idxs[0]), v612_ti_set(ia, idxs[0], 99)]
+  RUBY
+  v612tsrc = File.join(dir, "v612_toint.rb")
+  v612tbin = File.join(dir, "v612_toint")
+  File.write(v612tsrc, v612_toint_fixture)
+  v612ttrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v612tsrc, "-o", v612tbin, err: [:child, :out]], &:read)
+  v612_toint_lir = %w[v612_ti_get v612_ti_set].all? do |m|
+    v612ttrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v612_toint_lir=#{v612_toint_lir}"
+  v612tout = IO.popen([v612tbin], &:read)
+  v612tgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v612tbin], &:read)
+  puts "v612_toint_gc2_match=#{v612tout == v612tgc2}"
+  puts v612tout
+
+  # v6.12 negative guards: boxed Range index on typed Array, user op returning Class,
+  # and instantiated Struct in boxed [].
+  v612_guard_fixture = <<~'RUBY'
+    V612St = Struct.new(:x)
+    class V612RetCls
+      def &(o) = Object
+    end
+    class V612RetCls2
+      def &(o) = String
+    end
+    def v612_g_range_get(a, idx) = a[idx]
+    def v612_g_range_set(a, idx, v)
+      a[idx] = v
+      a
+    end
+    def v612_g_cls_and(a, b) = ((a & 1) > (b & 1))
+    def v612_g_struct_idx(s) = s[0]
+
+    idxs = [0..1, 1]
+    a_r = [10, 20, 30]
+    a_s = [1, 2, 3, 4]
+    st_bag = [V612St.new(77), [10]]
+    rc_bag = [V612RetCls.new, V612RetCls2.new, 5]
+    p [:v612_guard, v612_g_range_get(a_r, idxs[0]), v612_g_range_get(a_r, idxs[1]),
+       v612_g_range_set(a_s, idxs[0], 99),
+       v612_g_cls_and(rc_bag[0], rc_bag[1]), v612_g_cls_and(rc_bag[2], 2),
+       v612_g_struct_idx(st_bag[0]), v612_g_struct_idx(st_bag[1])]
+  RUBY
+  v612gsrc = File.join(dir, "v612_guard.rb")
+  v612gbin = File.join(dir, "v612_guard")
+  File.write(v612gsrc, v612_guard_fixture)
+  v612gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v612gsrc, "-o", v612gbin, err: [:child, :out]], &:read)
+  v612_guards_ok = %w[v612_g_range_get v612_g_range_set v612_g_cls_and v612_g_struct_idx].all? do |m|
+    v612gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v612_guards_ok=#{v612_guards_ok}"
+  v612gout = IO.popen([v612gbin], &:read)
+  v612ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v612gbin], &:read)
+  puts "v612_guard_gc2_match=#{v612gout == v612ggc2}"
+  puts v612gout
+
+  # v6.12 adversarial review regression guards (B1, B2, B3, B4, B5, B6).
+  v612_rev_fixture = <<~'RUBY'
+    class V612AttrBox
+      attr_accessor :v
+      def initialize = (@v = 1)
+    end
+    class V612AliasUndef
+      attr_accessor :u
+      alias set_u u=
+      undef u=
+      def initialize = (@u = 1)
+      def idx(i) = @u[i]
+    end
+    class NilClass
+      def v612_nilf = Array
+    end
+    class V612NilReg
+      attr_reader :v612_nilf
+      def initialize = (@v612_nilf = 1)
+    end
+    def v612_r_attr_idx(b, i) = b.v[i]
+    def v612_r_arr_cls(x, i) = x[i]
+    def v612_r_def_local(a = (x = Array; 1))
+      x[7]
+    end
+    def v612_r_nil_attr(flag)
+      r = flag ? V612NilReg.new : nil
+      r.v612_nilf[7]
+    end
+
+    b1 = V612AttrBox.new
+    b1.v = Array
+    au = V612AliasUndef.new
+    au.set_u(Array)
+    bag = [Array, [10, 20]]
+    p [:v612_rev, v612_r_attr_idx(b1, 7), au.idx(7),
+       v612_r_arr_cls(bag[0], 7), v612_r_arr_cls(bag[1], 1),
+       v612_r_def_local, v612_r_nil_attr(false)]
+  RUBY
+  v612rsrc = File.join(dir, "v612_rev.rb")
+  v612rbin = File.join(dir, "v612_rev")
+  File.write(v612rsrc, v612_rev_fixture)
+  v612rtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v612rsrc, "-o", v612rbin, err: [:child, :out]], &:read)
+
+  # Compile-only decline checks for B3 (top-level public def ~/[]) and B6 (&blk shadowed by block param).
+  v612_rev_c_fixture = <<~'RUBY'
+    V612_SHAD_H = { a: 1 }.freeze
+    def ~; :top_tilde; end
+    public :~
+    def [](x); [:top, x]; end
+    public :[]
+    def v612_r_top_tilde(x) = ~x
+    def v612_r_top_idx(r, i) = r[i]
+    def v612_r_shad_call(sym, &blk)
+      [sym].each { |blk| blk.to_proc.call(Object, :V612_SHAD_H, Hash.new { 99 }) }
+    end
+    def v612_r_shad_get(k) = V612_SHAD_H[k]
+    _dh = Hash.new { 0 }
+    v612_r_shad_call(:const_set) {}
+    p [v612_r_top_tilde([nil, 1][0]), v612_r_top_idx([nil, [10]][0], 5), v612_r_shad_get(:z)]
+  RUBY
+  v612rcsrc = File.join(dir, "v612_rev_c.rb")
+  v612rcc = File.join(dir, "v612_rev_c.c")
+  File.write(v612rcsrc, v612_rev_c_fixture)
+  v612rctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v612rcsrc, "-o", v612rcc, err: [:child, :out]], &:read)
+
+  v612_rev_guards_ok = %w[v612_r_attr_idx idx v612_r_arr_cls v612_r_def_local v612_r_nil_attr].all? do |m|
+    v612rtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && %w[v612_r_top_tilde v612_r_top_idx v612_r_shad_get].all? do |m|
+    v612rctrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v612_rev_guards_ok=#{v612_rev_guards_ok}"
+  v612rout = IO.popen([v612rbin], &:read)
+  v612rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v612rbin], &:read)
+  puts "v612_rev_gc2_match=#{v612rout == v612rgc2}"
+  puts v612rout
 end

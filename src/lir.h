@@ -259,7 +259,8 @@ typedef struct {
     int slot_id;          /* LOAD_SLOT, STORE_SLOT: index into fn->slots[] */
     LirBinOp binop;       /* BINOP (always non-GC / non-allocating) */
     LirUnOp unop;         /* UNOP */
-    TyKind ty;            /* UNBOX target, HASH_ALLOC container type */
+    TyKind ty;            /* HASH_ALLOC, ARRAY_FILL container type */
+    struct { TyKind ty; unsigned char arg_int_chk; } unbox; /* UNBOX (arg_int_chk=1 => sp_poly_arg_int_chk) */
     struct { TyKind ty; int cap; } alloc;                             /* ARRAY_ALLOC */
     struct { unsigned char opt; const char *nil_msg; } get;           /* ARRAY_GET, HASH_GET */
     unsigned char skip_frozen; /* HASH_SET (1 => fresh LIR_HASH_ALLOC literal init) */

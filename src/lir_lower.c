@@ -233,7 +233,8 @@ int lower_coerce(LirBuild *b, int vid, Repr want, int node) {
     int d = lir_new_val(b->fn, want);
     LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, d, node);
     in->a = vid;
-    in->u.ty = want.as_ty;
+    in->u.unbox.ty = want.as_ty;
+    in->u.unbox.arg_int_chk = 0;
     return d;
   }
   if (have.as_ty == TY_INT && have.kind == RK_SCALAR &&
@@ -806,7 +807,8 @@ static int lower_slot_read(LirBuild *b, int id) {
         int ud = lir_new_val(b->fn, nr);
         LirInst *un = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, ud, id);
         un->a = d;
-        un->u.ty = nr.as_ty;
+        un->u.unbox.ty = nr.as_ty;
+        un->u.unbox.arg_int_chk = 0;
         return ud;
       }
     }
@@ -1233,7 +1235,7 @@ static int lower_index_or_and_write(LirBuild *b, int id, int is_or, int want_val
         cr.as_ty != TY_INT_INT_HASH && cr.as_ty != TY_INT_STR_HASH &&
         cr.as_ty != TY_STR_POLY_HASH && cr.as_ty != TY_POLY_POLY_HASH)
       return lir_fail(b, "index-opw-hash");
-    if (prog_has_hash_default_block(b->c)) return lir_fail(b, "hash-default-block");
+    if (!cplan_hash_no_default_block(b->c, recv_n)) return lir_fail(b, "hash-default-block");
     TyKind kt = ty_hash_key(cr.as_ty);
     if (!lir_hash_key_ok(b->fn, kv, kt)) return lir_fail(b, "hash-key");
     if (kt == TY_POLY) kv = lower_coerce(b, kv, repr_storage(b->c, TY_POLY), av[0]);
@@ -1343,7 +1345,7 @@ static int lower_index_op_write(LirBuild *b, int id, int want_val) {
         cr.as_ty != TY_INT_INT_HASH && cr.as_ty != TY_INT_STR_HASH &&
         cr.as_ty != TY_STR_POLY_HASH && cr.as_ty != TY_POLY_POLY_HASH)
       return lir_fail(b, "index-opw-hash");
-    if (prog_has_hash_default_block(b->c)) return lir_fail(b, "hash-default-block");
+    if (!cplan_hash_no_default_block(b->c, recv_n)) return lir_fail(b, "hash-default-block");
     TyKind kt = ty_hash_key(cr.as_ty);
     if (!lir_hash_key_ok(b->fn, kv, kt)) return lir_fail(b, "hash-key");
     if (kt == TY_POLY) kv = lower_coerce(b, kv, repr_storage(b->c, TY_POLY), av[0]);

@@ -536,6 +536,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_POLY_BINOP, ">>", 1, 1, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_SHR,  .eff_flags = BOP_EFF_PROTECT_RECV | BOP_EFF_PROTECT_ARG0 },
   { BOP_POLY_BINOP, "to_i", 0, 0, BF_ANY, TY_INT,   BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TO_I, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_POLY_BINOP, "to_f", 0, 0, BF_ANY, TY_FLOAT, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TO_F, .eff_flags = BOP_EFF_PROTECT_RECV },
+  { BOP_POLY_BINOP, "~",    0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TILDE, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_BOXED_FALLBACK, "inspect", 0, 0, BF_ANY, TY_POLY, BOPE_TEMPLATE, "sp_poly_inspect_box($r)", 0, 0, 0, 1 },
   { BOP_BOXED_FALLBACK, "id2name", 0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "sp_poly_sym_id2name($r)", 0, 0, BOPF_RET_HANDLE, 1 },
   { BOP_BOXED_FALLBACK, "append_as_bytes", 0, BOP_ARGC_ANY, BF_ANY, TY_POLY, BOPE_STRING_APPEND_AS_BYTES, NULL, 0, 0, BOPF_SELF | BOPF_ARGV },
@@ -3546,7 +3547,7 @@ static const BuiltinOp bop_rows[] = {
      for every other kind of index, which the rules read. */
   { BOP_ANY_ARRAY, "[]",                    1,   1, BF_ANY,      BOPR_SELF,     BOPE_NONE, NULL, BOP_K(TY_RANGE) | BOP_K(TY_FLOAT_RANGE) | BOP_K(TY_ENUMERATOR), 0, BOPF_MAY_NIL | BOPF_KEEP_ELEMS },  /* a subarray */
   { BOP_ANY_ARRAY, "[]",                    1,   1, BF_ANY,      BOPR_ELEM,     BOPE_NONE, NULL, BOP_K(TY_INT), 0, BOPF_MAY_NIL, .prim = BP_ARR_GET, .eff_flags = BOP_EFF_NO_GC },  /* an element */
-  { BOP_ANY_ARRAY, "[]",                    1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL },  /* an element, or a subarray for a Range */
+  { BOP_ANY_ARRAY, "[]",                    1,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL, .prim = BP_ARR_GET },  /* an element, or a subarray for a Range */
   /* slice: the blockless call only; a block the builtin leaves unused is
      read by the rule after the lookup, and a block that runs code is not
      this call */

@@ -380,8 +380,13 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       return ef;
     }
     case LIR_UNBOX: {
-      TyKind ut = in->u.ty;
-      if (ut == TY_BOOL) {
+      TyKind ut = in->u.unbox.ty;
+      if (in->u.unbox.arg_int_chk) {
+        ef.may_gc = 1;
+        ef.may_raise = 1;
+        ef.protect_mask = LIR_PROT_A;
+      }
+      else if (ut == TY_BOOL) {
         ef.may_gc = 0;
         ef.may_raise = 0;
         ef.protect_mask = 0;
@@ -1355,6 +1360,12 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
         return "poly to_i/to_f call_op requires gc+protect_recv effects";
       return NULL;
     }
+    case BP_POLY_TILDE:
+      if (!dv || in->b != -1 || av->repr.kind != RK_BOXED || dv->repr.kind != RK_BOXED)
+        return "bad poly tilde call_op";
+      if ((row->eff_flags & BOP_EFF_NO_GC) || !(row->eff_flags & BOP_EFF_PROTECT_RECV))
+        return "poly tilde call_op requires gc+protect_recv effects";
+      return NULL;
     case BP_HASH_KEYS: {
       if (!dv || in->b != -1 || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty) ||
           av->repr.as_ty == TY_SYM_POLY_HASH || dv->repr.kind != RK_PTR)
@@ -1601,8 +1612,12 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       return NULL;
     case LIR_UNBOX:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
-          av->repr.kind != RK_BOXED || dv->repr.kind == RK_BOXED || dv->repr.as_ty != in->u.ty)
+          av->repr.kind != RK_BOXED || dv->repr.kind == RK_BOXED ||
+          dv->repr.as_ty != in->u.unbox.ty || in->u.unbox.arg_int_chk > 1)
         return "bad unbox";
+      if (in->u.unbox.arg_int_chk &&
+          (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT))
+        return "arg_int_chk unbox requires scalar int dst";
       return NULL;
     case LIR_INT_TO_FLOAT:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
@@ -1742,7 +1757,8 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (in->dst >= 0 || !av || !bv || !cv || in->nargs != 0) return "array_set arity error";
       if (av->repr.kind != RK_PTR || !lir_is_supported_array_ty(av->repr.as_ty))
         return "array_set receiver is not an array";
-      int opt_idx_ok = (bv->repr.kind == RK_OPT && bv->repr.as_ty == TY_INT && !ty_is_ptr_array(av->repr.as_ty));
+      int opt_idx_ok = ((bv->repr.kind == RK_OPT && bv->repr.as_ty == TY_INT) ||
+                        bv->repr.kind == RK_BOXED) && !ty_is_ptr_array(av->repr.as_ty);
       if (!((bv->repr.kind == RK_SCALAR && bv->repr.as_ty == TY_INT) || opt_idx_ok))
         return "array_set index is not int";
       TyKind et = lir_array_elem_ty(av->repr.as_ty);
@@ -3223,7 +3239,10 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         case LIR_HASH_GET:
         case LIR_HASH_HAS_KEY:
           if (!fn->vals[in->a].non_null) ma = 1;
-          if (in->op == LIR_ARRAY_SET && fn->vals[in->b].repr.kind == RK_OPT) mb = 1;
+          if (in->op == LIR_ARRAY_SET && in->b >= 0 &&
+              (fn->vals[in->b].repr.kind == RK_OPT || fn->vals[in->b].repr.kind == RK_BOXED)) {
+            ma = 1; mb = 1;
+          }
           break;
         case LIR_HASH_SET:
           if (!fn->vals[in->a].non_null || !in->u.skip_frozen) ma = 1;
@@ -5506,6 +5525,55 @@ static int lir_self_test_part3(void) {
       fails++;
     }
     lir_func_free(fbr);
+
+    /* #34: LIR_UNBOX(arg_int_chk), LIR_ARRAY_SET(RK_BOXED idx), BP_POLY_TILDE */
+    LirFunc *fv12 = lir_func_new(NULL, v68abi, 0);
+    int bb12 = lir_new_block(fv12);
+    Repr t_ia12 = { .kind = RK_PTR, .ty = TY_INT_ARRAY, .as_ty = TY_INT_ARRAY };
+    int v12_bx = lir_new_val(fv12, t_poly);
+    int v12_i  = lir_new_val(fv12, t_int);
+    int v12_a  = lir_new_val(fv12, t_ia12);
+    fv12->vals[v12_a].non_null = 1;
+    int v12_t  = lir_new_val(fv12, t_poly);
+    lir_emit(fv12, bb12, LIR_CONST_NIL, v12_bx, 0);
+    LirInst *iu12 = lir_emit(fv12, bb12, LIR_UNBOX, v12_i, 0);
+    iu12->a = v12_bx; iu12->u.unbox.ty = TY_INT; iu12->u.unbox.arg_int_chk = 1;
+    LirInst *ia12 = lir_emit(fv12, bb12, LIR_ARRAY_ALLOC, v12_a, 0);
+    ia12->u.alloc.ty = TY_INT_ARRAY; ia12->u.alloc.cap = 0;
+    LirInst *is12 = lir_emit(fv12, bb12, LIR_ARRAY_SET, -1, 0);
+    is12->a = v12_a; is12->b = v12_bx; is12->c_op = v12_i;
+    BuiltinOp r_ptil = { TY_POLY, "~", 0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TILDE, .eff_flags = BOP_EFF_PROTECT_RECV };
+    LirInst *it12 = lir_emit(fv12, bb12, LIR_CALL_OP, v12_t, 0);
+    it12->u.bop.row = &r_ptil; it12->a = v12_bx;
+    fv12->blocks[bb12].term.kind = LIR_TERM_RET;
+    fv12->blocks[bb12].term.ret_val = v12_i;
+    if (lir_verify(fv12) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#34a valid v6.12 ops rejected: %s)\n", lir_verify(fv12));
+      fails++;
+    }
+    LirEffects ef12 = lir_inst_effects(fv12, iu12);
+    if (!ef12.may_gc || !ef12.may_raise || !(ef12.protect_mask & LIR_PROT_A)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#34b arg_int_chk unbox effects incomplete)\n");
+      fails++;
+    }
+    iu12->u.unbox.arg_int_chk = 2;
+    if (!lir_verify(fv12)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#34c accepted arg_int_chk=2)\n");
+      fails++;
+    }
+    iu12->u.unbox.arg_int_chk = 1;
+    r_ptil.eff_flags = BOP_EFF_NO_GC;
+    if (!lir_verify(fv12)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#34d accepted BP_POLY_TILDE with NO_GC)\n");
+      fails++;
+    }
+    r_ptil.eff_flags = BOP_EFF_PROTECT_RECV;
+    it12->dst = v12_i;
+    if (!lir_verify(fv12)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#34e accepted non-boxed dst in BP_POLY_TILDE)\n");
+      fails++;
+    }
+    lir_func_free(fv12);
   }
   return fails;
 }

@@ -10191,6 +10191,7 @@ static SP_INLINE sp_RbVal sp_poly_arr_get_aon(sp_RbVal a, sp_int i) {
    inlining it grows every hot index site by the whole element-kind switch. */
 sp_RbVal sp_poly_arr_get_aon_cold(sp_RbVal a, sp_int i);
 static SP_INLINE sp_RbVal sp_poly_arr_get_hash(sp_RbVal a, sp_int i) {
+  if (a.tag == SP_TAG_INT) return sp_box_int(sp_int_bit(a.v.i, i));
   if (a.tag == SP_TAG_OBJ && a.cls_id == SP_BUILTIN_POLY_ARRAY) {
     sp_PolyArray *ar = (sp_PolyArray *)a.v.p;
     if (!ar) return sp_box_nil();

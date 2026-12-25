@@ -567,6 +567,10 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
       buf_printf(b, "%s = %s(%s);\n", rd,
                  row->prim == BP_POLY_TO_F ? "sp_poly_to_f_meth" : "sp_poly_to_i_meth", ra);
       return;
+    case BP_POLY_TILDE:
+      g_cgp.tu_poly_values = 1;
+      buf_printf(b, "%s = sp_poly_tilde(%s, sp_box_nil());\n", rd, ra);
+      return;
     case BP_HASH_KEYS: {
       TyKind ht = av->repr.as_ty;
       buf_printf(b, "%s = sp_%sHash_keys(%s);\n", rd, ty_hash_cname(ht), ra);
@@ -878,7 +882,11 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
       break;
     case LIR_UNBOX:
       buf_printf(b, "%s = ", rd);
-      if (dv->repr.kind == RK_OPT) emit_unbox_nilable_repr(c, dv->repr, ra, b);
+      if (in->u.unbox.arg_int_chk) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "sp_poly_arg_int_chk(%s)", ra);
+      }
+      else if (dv->repr.kind == RK_OPT) emit_unbox_nilable_repr(c, dv->repr, ra, b);
       else if (dv->repr.as_ty == TY_SYMBOL) buf_printf(b, "sp_poly_to_sym_or_nil(%s)", ra);
       else if (dv->repr.as_ty == TY_POLY_ARRAY) buf_printf(b, "(%s.tag == SP_TAG_NIL ? NULL : sp_poly_to_poly_array(%s))", ra, ra);
       else emit_unbox_repr(c, dv->repr, ra, b);
@@ -1128,17 +1136,24 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
       TyKind at = av->repr.as_ty;
       const char *k = lir_arr_cname(at);
       int is_opt = (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) && fn->vals[in->c_op].repr.kind == RK_OPT;
+      const char *acls = at == TY_INT_ARRAY ? "SP_BUILTIN_INT_ARRAY"
+                       : at == TY_FLOAT_ARRAY ? "SP_BUILTIN_FLOAT_ARRAY"
+                       : at == TY_STR_ARRAY ? "SP_BUILTIN_STR_ARRAY" : "SP_BUILTIN_POLY_ARRAY";
       if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"[]=\");\n  ", ra);
       if (bv->repr.kind == RK_OPT) {
-        const char *acls = at == TY_INT_ARRAY ? "SP_BUILTIN_INT_ARRAY"
-                         : at == TY_FLOAT_ARRAY ? "SP_BUILTIN_FLOAT_ARRAY"
-                         : at == TY_STR_ARRAY ? "SP_BUILTIN_STR_ARRAY" : "SP_BUILTIN_POLY_ARRAY";
         buf_printf(b, "if (SP_UNLIKELY(%s.nil)) { if (%s->frozen) sp_raise_frozen_array_at(%s, %s); "
                       "sp_raise_cls(\"TypeError\", \"no implicit conversion from nil to integer\"); }\n  ",
                    rb, ra, ra, acls);
       }
       if (ty_is_ptr_array(at))
         buf_printf(b, "sp_PtrArray_set_grow(%s, %s, %s);\n", ra, rb, rc);
+      else if (bv->repr.kind == RK_BOXED) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "if (SP_UNLIKELY(%s->frozen)) sp_raise_frozen_array_at(%s, %s);\n  { sp_int _ai = sp_poly_arg_int_chk(%s); ",
+                   ra, ra, acls, rb);
+        emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
+        buf_printf(b, "(%s, _ai, %s); }\n", ra, rc);
+      }
       else {
         emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
         if (bv->repr.kind == RK_OPT) buf_printf(b, "(%s, %s.v, %s);\n", ra, rb, rc);
@@ -2084,7 +2099,10 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_BINOP:         buf_printf(b, "binop %s v%d, v%d", lir_binop_name(in->u.binop), in->a, in->b); break;
         case LIR_UNOP:          buf_printf(b, "unop %s v%d", lir_unop_name(in->u.unop), in->a); break;
         case LIR_BOX:           buf_printf(b, "box v%d", in->a); break;
-        case LIR_UNBOX:         buf_printf(b, "unbox(%s) v%d", ty_name(in->u.ty), in->a); break;
+        case LIR_UNBOX:
+          if (in->u.unbox.arg_int_chk) buf_printf(b, "unbox_arg_int v%d", in->a);
+          else buf_printf(b, "unbox(%s) v%d", ty_name(in->u.unbox.ty), in->a);
+          break;
         case LIR_INT_TO_FLOAT:  buf_printf(b, "int_to_float v%d", in->a); break;
         case LIR_OPT_WRAP:      buf_printf(b, "opt_wrap v%d", in->a); break;
         case LIR_OPT_UNWRAP:    buf_printf(b, "opt_unwrap%s v%d",

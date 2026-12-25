@@ -349,6 +349,68 @@ static int lower_plain_call_args(LirBuild *b, Scope *cal, const int *av, int ac,
   return lower_plain_call_args_ex(b, cal, repr_scope_abi(b->c, cal->idx), -1, -1, NULL, av, ac, is_setter, orig_rhs, out_args);
 }
 
+static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, CplanPolyIndexKind pk) {
+  int iv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  Repr ir = b->fn->vals[iv].repr;
+  if (pk == CPI_SYM) {
+    if (ir.as_ty != TY_SYMBOL || ir.kind != RK_SCALAR || !b->fn->vals[iv].non_null)
+      return lir_fail(b, "poly-idx");
+    int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+    LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+    pi->a = rv;
+    pi->b = iv;
+    pi->u.poly_idx = LIR_PIDX_SYM;
+    return d;
+  }
+  if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
+    return lir_fail(b, "poly-idx");
+  int i2v = -1;
+  if (pk == CPI_SLICE2) {
+    if (ir.kind != RK_SCALAR) return lir_fail(b, "poly-idx");
+    i2v = lower_val(b, av[1]);
+    if (b->failed || lir_terminated(b)) return -1;
+    Repr i2r = b->fn->vals[i2v].repr;
+    if (i2r.as_ty != TY_INT || i2r.kind != RK_SCALAR)
+      return lir_fail(b, "poly-idx");
+    int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+    LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+    pi->a = rv;
+    pi->b = iv;
+    pi->c_op = i2v;
+    pi->u.poly_idx = LIR_PIDX_SLICE2;
+    return d;
+  }
+  if (pk == CPI_ARR_AON_OPT || pk == CPI_ARR_HASH_OPT) {
+    if (ir.kind != RK_OPT) {
+      iv = lower_coerce(b, iv, lir_opt_repr(b->c, TY_INT), av[0]);
+      if (b->failed) return -1;
+    }
+    int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+    LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+    pi->a = rv;
+    pi->b = iv;
+    pi->u.poly_idx = (pk == CPI_ARR_AON_OPT) ? LIR_PIDX_ARR_AON_OPT : LIR_PIDX_ARR_HASH_OPT;
+    return d;
+  }
+  if (ir.kind == RK_OPT) {
+    if (pk != CPI_INT && pk != CPI_OINT) return lir_fail(b, "poly-idx");
+    iv = lower_opt_unwrap_kind(b, iv, 3, NULL, av[0]);
+    if (b->failed) return -1;
+  }
+  Repr res_r = (pk == CPI_INT) ? repr_storage(b->c, TY_INT)
+             : (pk == CPI_OINT) ? lir_opt_repr(b->c, TY_INT)
+             : repr_storage(b->c, TY_POLY);
+  int d = lir_new_val(b->fn, res_r);
+  LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+  pi->a = rv;
+  pi->b = iv;
+  pi->u.poly_idx = (pk == CPI_INT) ? LIR_PIDX_INT
+                 : (pk == CPI_OINT) ? LIR_PIDX_OINT
+                 : (pk == CPI_ARR_AON) ? LIR_PIDX_ARR_AON : LIR_PIDX_ARR_HASH;
+  return d;
+}
+
 int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
                            const int *av, int ac, int want_val, int recv_non_nil);
 
@@ -1945,6 +2007,16 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         if (b->failed || lir_terminated(b)) return -1;
         return lower_poly_binop(b, id, prow, written_nm, rv, av0);
       }
+      CplanPolyIndexKind pk = CPI_NONE;
+      if (cplan_poly_index(b->c, id, &pk))
+        return lower_poly_index_call(b, id, rv, av, pk);
+    }
+    if (cp.via == UC_POLY && rv >= 0 && b->fn->vals[rv].repr.kind == RK_BOXED &&
+        ac == 2 && !nt_safe_nav(b->nt, id) && !nt_str(b->nt, id, "vis_enforce") &&
+        !nt_str(b->nt, id, "send_blind")) {
+      CplanPolyIndexKind pk = CPI_NONE;
+      if (cplan_poly_index(b->c, id, &pk))
+        return lower_poly_index_call(b, id, rv, av, pk);
     }
     return lower_call_inst_switch(b, id, rv, written_nm, nm, av, ac, want_val, recv_non_nil);
   }
@@ -2410,7 +2482,8 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         int uv = lir_new_val(b->fn, orr);
         LirInst *un = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, uv, id);
         un->a = rv;
-        un->u.ty = orr.as_ty;
+        un->u.unbox.ty = orr.as_ty;
+        un->u.unbox.arg_int_chk = 0;
         int fv = lir_new_val(b->fn, arm_fr[i]);
         LirInst *fg = lir_emit(b->fn, b->cur_bb, LIR_OBJ_FIELD_GET, fv, id);
         fg->a = uv;
@@ -2434,67 +2507,8 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
   /* 4d. Boxed TY_POLY 1-arg or 2-arg integer index read via Layer 1 cplan_poly_index. */
   if (rr.kind == RK_BOXED && (ac == 1 || ac == 2)) {
     CplanPolyIndexKind pk = CPI_NONE;
-    if (cplan_poly_index(b->c, id, &pk)) {
-      int iv = lower_val(b, av[0]);
-      if (b->failed || lir_terminated(b)) return -1;
-      Repr ir = b->fn->vals[iv].repr;
-      if (pk == CPI_SYM) {
-        if (ir.as_ty != TY_SYMBOL || ir.kind != RK_SCALAR || !b->fn->vals[iv].non_null)
-          return lir_fail(b, "poly-idx");
-        int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
-        LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
-        pi->a = rv;
-        pi->b = iv;
-        pi->u.poly_idx = LIR_PIDX_SYM;
-        return d;
-      }
-      if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
-        return lir_fail(b, "poly-idx");
-      int i2v = -1;
-      if (pk == CPI_SLICE2) {
-        if (ir.kind != RK_SCALAR) return lir_fail(b, "poly-idx");
-        i2v = lower_val(b, av[1]);
-        if (b->failed || lir_terminated(b)) return -1;
-        Repr i2r = b->fn->vals[i2v].repr;
-        if (i2r.as_ty != TY_INT || i2r.kind != RK_SCALAR)
-          return lir_fail(b, "poly-idx");
-        int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
-        LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
-        pi->a = rv;
-        pi->b = iv;
-        pi->c_op = i2v;
-        pi->u.poly_idx = LIR_PIDX_SLICE2;
-        return d;
-      }
-      if (pk == CPI_ARR_AON_OPT || pk == CPI_ARR_HASH_OPT) {
-        if (ir.kind != RK_OPT) {
-          iv = lower_coerce(b, iv, lir_opt_repr(b->c, TY_INT), av[0]);
-          if (b->failed) return -1;
-        }
-        int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
-        LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
-        pi->a = rv;
-        pi->b = iv;
-        pi->u.poly_idx = (pk == CPI_ARR_AON_OPT) ? LIR_PIDX_ARR_AON_OPT : LIR_PIDX_ARR_HASH_OPT;
-        return d;
-      }
-      if (ir.kind == RK_OPT) {
-        if (pk != CPI_INT && pk != CPI_OINT) return lir_fail(b, "poly-idx");
-        iv = lower_opt_unwrap_kind(b, iv, 3, NULL, av[0]);
-        if (b->failed) return -1;
-      }
-      Repr res_r = (pk == CPI_INT) ? repr_storage(b->c, TY_INT)
-                 : (pk == CPI_OINT) ? lir_opt_repr(b->c, TY_INT)
-                 : repr_storage(b->c, TY_POLY);
-      int d = lir_new_val(b->fn, res_r);
-      LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
-      pi->a = rv;
-      pi->b = iv;
-      pi->u.poly_idx = (pk == CPI_INT) ? LIR_PIDX_INT
-                     : (pk == CPI_OINT) ? LIR_PIDX_OINT
-                     : (pk == CPI_ARR_AON) ? LIR_PIDX_ARR_AON : LIR_PIDX_ARR_HASH;
-      return d;
-    }
+    if (cplan_poly_index(b->c, id, &pk))
+      return lower_poly_index_call(b, id, rv, av, pk);
   }
 
   TyKind bop_rt = ty_is_obj_array(rr.as_ty) ? BOP_ANY_ARRAY : rr.as_ty;
@@ -2824,6 +2838,16 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       in->a = rv;
       return d;
     }
+    case BP_POLY_TILDE: {
+      if (ac != 0 || rr.kind != RK_BOXED) return lir_fail(b, "poly-tilde-shape");
+      if (!cplan_poly_tilde_plain(b->c, id)) return lir_fail(b, "poly-tilde");
+      int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_OP, d, id);
+      in->u.bop.row = row;
+      in->u.bop.nil_msg = written_nm;
+      in->a = rv;
+      return d;
+    }
     case BP_TO_S: {
       if (ac != 0) return lir_fail(b, "to-s-arity");
       if (rr.kind == RK_BOXED) {
@@ -2928,21 +2952,38 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       int iv = lower_val(b, av[0]);
       if (b->failed || lir_terminated(b)) return -1;
       Repr ir = b->fn->vals[iv].repr;
-      if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
+      TyKind et = ty_array_elem(rr.as_ty);
+      Repr nr = repr_of(b->c, id);
+      int idx_boxed = (ir.kind == RK_BOXED);
+      if (idx_boxed) {
+        if (index_may_be_range(b->c, av[0]) ||
+            (ty_is_array(nr.as_ty) && !ty_is_array(et)) ||
+            (et != TY_POLY && nr.kind == RK_BOXED))
+          return lir_fail(b, "arr-idx");
+      }
+      else if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
         return lir_fail(b, "arr-idx");
-      if (ir.kind == RK_OPT) {
-        /* Preserve Ruby error order: nil receiver raises NoMethodError before nil index TypeError. */
+      if (ir.kind == RK_OPT || idx_boxed) {
+        /* Preserve Ruby error order: nil receiver raises NoMethodError before index TypeError. */
         if (!b->fn->vals[rv].non_null) {
           const BuiltinOp *srow = bop_find(BOP_ANY_ARRAY, "size", 0, 0);
           if (!srow || srow->prim != BP_ARR_LEN) return lir_fail(b, "arr-idx");
           emit_lir_call_op(b, id, srow, written_nm, rv, -1, repr_storage(b->c, TY_INT), 0);
           if (b->failed) return -1;
         }
-        iv = lower_opt_unwrap_kind(b, iv, 3, NULL, av[0]);
-        if (b->failed) return -1;
+        if (idx_boxed) {
+          int uid = lir_new_val_ty(b, TY_INT);
+          LirInst *un = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, uid, av[0]);
+          un->a = iv;
+          un->u.unbox.ty = TY_INT;
+          un->u.unbox.arg_int_chk = 1;
+          iv = uid;
+        }
+        else {
+          iv = lower_opt_unwrap_kind(b, iv, 3, NULL, av[0]);
+          if (b->failed) return -1;
+        }
       }
-      TyKind et = ty_array_elem(rr.as_ty);
-      Repr nr = repr_of(b->c, id);
       int opt = (et == TY_INT || et == TY_FLOAT) && nr.opt_producer;
       Repr res_r = lir_bop_result_repr(b->c, id, et, opt,
                                        (row->flags & (BOPF_MAY_NIL | BOPF_TAKEN_NIL)) != 0);
@@ -2981,8 +3022,11 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       int vv = lower_val_hint(b, av[1], lir_val_repr(repr_storage(b->c, et)));
       if (b->failed || lir_terminated(b)) return -1;
       Repr ir = b->fn->vals[iv].repr;
-      if (ir.as_ty != TY_INT ||
-          !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && !ty_is_ptr_array(rr.as_ty))))
+      int boxed_idx_ok = (ir.kind == RK_BOXED && !ty_is_ptr_array(rr.as_ty) &&
+                          !index_may_be_range(b->c, av[0]));
+      if (!boxed_idx_ok &&
+          (ir.as_ty != TY_INT ||
+           !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && !ty_is_ptr_array(rr.as_ty)))))
         return lir_fail(b, "arr-idx");
       int sv = lir_coerce_elem(b, vv, et, av[1]);
       if (b->failed) return -1;
@@ -3172,7 +3216,7 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       return emit_lir_call_op(b, id, row, written_nm, rv, -1, repr_storage(b->c, TY_BOOL), 0);
     case BP_HASH_GET: {
       if (ac != 1 || rr.kind != RK_PTR) return lir_fail(b, "hash-get-shape");
-      if (recv_n >= 0 && prog_has_hash_default_block(b->c)) return lir_fail(b, "hash-default-block");
+      if (recv_n >= 0 && !cplan_hash_no_default_block(b->c, recv_n)) return lir_fail(b, "hash-default-block");
       TyKind kt = ty_hash_key(rr.as_ty), vt = ty_hash_val(rr.as_ty);
       int kv = lower_val(b, av[0]);
       if (b->failed || lir_terminated(b)) return -1;
