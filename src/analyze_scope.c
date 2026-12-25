@@ -12685,6 +12685,15 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
       dst_name = inc_shadow;
       own = -1, guarded = 0, vguard = prev;
     }
+    /* (behind the class's own method, which its super reaches: under the hidden name of the earlier version's copy, as
+       the versions of one position, pos_versions) */
+    else if (prev >= 0 && own >= 0 && !c->scopes[own].is_include_copy && !guarded && c->scopes[prev].is_include_copy &&
+             !c->scopes[prev].mixin_guarded && c->scopes[prev].shadow == SHADOW_INC &&
+             sp_streq(comp_scope_user_name(&c->scopes[prev]), src->name)) {
+      snprintf(inc_shadow, sizeof inc_shadow, "%s", c->scopes[prev].name);
+      dst_name = inc_shadow;
+      own = -1, vguard = prev;
+    }
     else if (prev >= 0 && !c->scopes[prev].shadow && sp_streq(c->scopes[prev].name, src->name)) own = -1, guarded = 0;
     else if (own >= 0 && c->scopes[own].is_include_copy && !src->shadow && src->is_include_copy &&
              include_copy_behind_own(c, own, src)) {
