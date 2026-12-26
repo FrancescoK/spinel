@@ -20532,30 +20532,26 @@ static int lr_is_plain_decl_word(const char *nm) {
   return vis && vis != BVIS_MODULE_FUNCTION;
 }
 
-static int lr_is_const_mut_op(const char *nm) {
-  return nm && (is_const_set_name(nm) || is_remove_const_name(nm) ||
-                is_autoload_name(nm) || is_const_visibility_name(nm));
-}
-
 /* Can `nm` define, remove, alias, or indirectly invoke a hook or plain-decl word? */
 static int lr_is_meta_decl_op(const char *nm) {
   return nm && (is_method_naming_call(nm) || is_code_eval_name(nm) || is_send_family(nm) ||
                 is_method_object_maker(nm) || is_enumerator_maker(nm) || is_to_proc_name(nm) ||
-                is_reduce_alias(nm) || lr_is_const_mut_op(nm));
+                is_reduce_alias(nm) || is_const_set_name(nm) || is_remove_const_name(nm) ||
+                is_autoload_name(nm) || is_const_visibility_name(nm));
 }
 
-/* Does a Symbol or String literal of the program spell a word that gives, takes or renames a method,
-   mutates/autoloads constants, or runs a text? A name the program computes can be such a word only
-   where one does: a call by a name put together at run time answers none of them. */
+/* Is nm a word that gives, takes or renames a method, runs a text, or changes what a constant reads as? */
+static int lr_is_decl_change_word(const char *nm) {
+  return is_method_naming_call(nm) || is_code_eval_name(nm) || is_const_set_name(nm) || is_remove_const_name(nm) ||
+         is_autoload_name(nm) || is_const_visibility_name(nm);
+}
+
+/* Does a Symbol or String literal of the program spell such a word?
+   A name the program computes can be such a word only where one does: a call by a name put together at run time answers
+   none of them (it is refused, or raises NoMethodError). */
 static int lr_meta_word_spelled(const NodeTable *nt) {
-  NT_FOREACH_KIND(nt, NK_SymbolNode, s) {
-    const char *v = nt_str(nt, s, "value");
-    if (is_method_naming_call(v) || is_code_eval_name(v) || lr_is_const_mut_op(v)) return 1;
-  }
-  NT_FOREACH_KIND(nt, NK_StringNode, s) {
-    const char *v = nt_str(nt, s, "content");
-    if (is_method_naming_call(v) || is_code_eval_name(v) || lr_is_const_mut_op(v)) return 1;
-  }
+  NT_FOREACH_KIND(nt, NK_SymbolNode, s) if (lr_is_decl_change_word(nt_str(nt, s, "value"))) return 1;
+  NT_FOREACH_KIND(nt, NK_StringNode, s) if (lr_is_decl_change_word(nt_str(nt, s, "content"))) return 1;
   return 0;
 }
 
@@ -20567,12 +20563,17 @@ static int lr_arg_is_meta_op(const NodeTable *nt, int id, int spelled) {
 }
 
 /* May super call `id` reach a builtin meta-decl op? It calls the name of the def it stands in; one in no def (a
-   define_method block's) may stand in any. */
+   define_method block's) may stand in any. A copy a pass made stands where the node it copies does, and a node hung
+   nowhere never runs. */
 static int lr_super_is_meta_op(Compiler *c, int id) {
   int n;
   const int *par = elab_node_parents(c, &n);
-  int d = lr_body_enclosing_def(c->nt, par, n, id);
-  return d < 0 || lr_is_meta_decl_op(nt_str(c->nt, d, "name"));
+  for (;;) {
+    int d = lr_body_enclosing_def(c->nt, par, n, id), o = nt_clone_source(c->nt, id);
+    if (d >= 0) return lr_is_meta_decl_op(nt_str(c->nt, d, "name"));
+    if (o < 0 || o >= id) return id >= n || par[id] >= 0;
+    id = o;
+  }
 }
 
 /* Can any AST-level undef/remove/alias/eval/send/method-object/to_proc/reduce/super
@@ -20614,7 +20615,6 @@ static int lr_decl_words_unstable(Compiler *c, const LoadRecord *r) {
       if (spelled && cm && is_send_family(cm)) return 1;
       continue;
     }
-    if (lr_is_const_mut_op(m)) return 1;
     if (is_to_proc_name(m)) {
       if (lr_arg_is_meta_op(nt, nt_ref(nt, b, "receiver"), spelled)) return 1;
       continue;
@@ -20712,6 +20712,18 @@ static int lr_plain_decl(Compiler *c, int cls, int n) {
     if (!(nt_kind(nt, av[i]) == NK_DefNode && nt_ref(nt, av[i], "receiver") < 0)) return 0;
   return 1;
 }
+static int lr_is_warning(const char *s) { return s && sp_streq(s, "Warning"); }
+/* May a warning CRuby gives of a declaration (a constant written twice) run a method of the program's: does it have a
+   `warn`, and name Warning, whose method the interpreter calls? (a logger's `warn` is no such method) */
+static int lr_warning_runs_code(const Compiler *c) {
+  const NodeTable *nt = c->nt;
+  if (!lr_defines(c->lrec, "warn")) return 0;
+  NT_FOREACH_KIND(nt, NK_ConstantReadNode, r) if (lr_is_warning(nt_str(nt, r, "name"))) return 1;
+  NT_FOREACH_KIND(nt, NK_ConstantPathNode, p) if (lr_is_warning(nt_str(nt, p, "name"))) return 1;
+  NT_FOREACH_KIND(nt, NK_SymbolNode, s) if (lr_is_warning(nt_str(nt, s, "value"))) return 1;
+  NT_FOREACH_KIND(nt, NK_StringNode, s) if (lr_is_warning(nt_str(nt, s, "content"))) return 1;
+  return 0;
+}
 /* Does the program call autoload? A constant an include names may then run a file. No other load runs one inside a
    statement lr_plain_decl takes, and one of a file the compiler did not read runs nothing: the program stops there. */
 static int lr_autoloads(Compiler *c) {
@@ -20729,7 +20741,7 @@ static void lr_rta_past_decls(Compiler *c) {
   LoadRecord *r = c->lrec;
   if (r->names_any || r->names_def_any || r->nanon || r->defs_computed ||
       lr_autoloads(c) || c->nt->has_cext_decls || c->n_cext_extensions ||
-      lr_defines(r, "inherited") || lr_defines(r, "const_added") || lr_defines(r, "warn") ||
+      lr_defines(r, "inherited") || lr_defines(r, "const_added") || lr_warning_runs_code(c) ||
       lr_decl_words_unstable(c, r)) return;
   for (int k = 0; k < c->nclasses; k++) {
     const LrClass *kc = lr_class(r, k);

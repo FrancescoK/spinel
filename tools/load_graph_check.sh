@@ -839,6 +839,19 @@ else
   fail "defsonly with a call did not compile"
 fi
 
+# A class whose body only declares has no object between its defs, whatever a
+# `k.new` of an unknown class ran before it: no version cell. A hook the
+# program adds by a computed name may make one there: the cell stays.
+for t in plain_decl_beside_sends:0 plain_decl_computed_hook:1; do
+  if "$SPINEL" -S --no-line-map "test/${t%:*}.rb" > "$tmp/plain_decl.c" 2>/dev/null; then
+    n=0
+    if grep -q '__spinel_ver' "$tmp/plain_decl.c"; then n=1; fi
+    [ "$n" = "${t#*:}" ] || fail "${t%:*}: version cells $n, expected ${t#*:}"
+  else
+    fail "${t%:*} did not compile"
+  fi
+done
+
 # The load record reports whether the program may load an unread file.
 # The load, autoload and load-path nodes of the trees set this flag, as
 # does an unresolved require. A word in a comment or a String leaves it
