@@ -115,3 +115,9 @@ p ds.map { |v| v.respond_to?(:to_s) }
 class E8; def to_s = "e"; end
 class E8; private :to_s if ARGV.size > 3; end
 p [E8.new, 1].map { |v| v.respond_to?(:to_s) }
+# an includer with no each or <=>, asked in a method
+class N4; include Enumerable; end
+class N5; include Comparable; end
+def mix_q(o) = o.respond_to?(:map)
+def cmp_q2(o) = o.respond_to?(:between?)
+p [mix_q(N4.new), cmp_q2(N5.new)]

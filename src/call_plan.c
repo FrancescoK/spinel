@@ -11667,7 +11667,7 @@ static int obj_response_vis(Compiler *c, int cid, const char *qm, int id) {
   }
   if (!found && cid >= 0 && cplan_mixin_name(c, cid, qm)) {
     int mv = mixin_name_vis(c, id, cid, qm);
-    if (mv >= 0) return mv;
+    return mv >= 0 ? mv : SP_VIS_PUBLIC;
   }
   /* a class-gated accessor of the builtin exception the class descends from (K-055) */
   /* (a `private :key` the class declares on it is the class's own visibility word) */
