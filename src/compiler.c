@@ -5243,6 +5243,8 @@ static int is_int_array_literal(Compiler *c, int node) {
   const NodeTable *nt = c->nt;
   NodeKind k = nt_kind(nt, node);
   if (k != NK_ArrayNode) return 0;
+  /* (one a store widened is built as the general Array) */
+  if (c->arr_want && node < c->node_cap && c->arr_want[node] == TY_POLY_ARRAY) return 0;
   int en = 0; const int *els = nt_arr(nt, node, "elements", &en);
   if (en == 0) return 0;
   for (int i = 0; i < en; i++) {
