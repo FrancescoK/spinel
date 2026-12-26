@@ -12301,6 +12301,14 @@ static void emit_fiber_param_cell(Buf *pb, const char *cty, const char *scan, co
                  "    SP_GC_ROOT(_cell_%s);\n    *_cell_%s = lv_%s;\n",
              cty, nm, cty, cty, scan, nm, nm, bpn);
 }
+static void emit_fiber_param_cell_if_needed(Compiler *c, LocalVar *lv, NameSet *caps,
+                                            const char *nm, const char *bpn, int typed, Buf *pb) {
+  if (!lv || !lv->is_cell || nameset_has(caps, nm)) return;
+  Buf ct = {0};
+  if (typed) emit_slot_ctype(c, lv, &ct);
+  emit_fiber_param_cell(pb, typed ? ct.p : "sp_RbVal", typed ? "NULL" : "sp_cell_scan_rbval", nm, bpn);
+  free(ct.p);
+}
 /* A boxed parameter bound from `expr`, and its cell, seeded from the slot,
    where a lambda in the body captures it (as the lone parameter's is) */
 static void emit_fiber_param_slot(Compiler *c, Scope *encl, const char *nm, const char *expr, NameSet *caps, Buf *pb) {
@@ -12750,14 +12758,16 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
   else if (F->multi_bind) {
     /* args packed into a poly array; bind each param to an element (#2976) */
     for (int bi = 0; bi < F->nbp; bi++) {
-      const char *bpn = rename_local(F->bp_names[bi]);
+      const char *nm = F->bp_names[bi];
+      const char *bpn = rename_local(nm);
+      LocalVar *blv = encl ? scope_local(encl, nm) : NULL;
       char ex[256];
       snprintf(ex, sizeof ex, "(_fb->resumed_value.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_fb->resumed_value.cls_id))"
                               " ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(%d)) : %s",
                bi, bi == 0 ? "_fb->resumed_value" : "sp_box_nil()");
-      if (F->is_thread && emit_thread_param_unbox(c, encl ? scope_local(encl, F->bp_names[bi]) : NULL, bpn, ex, pb))
-        continue;
-      buf_printf(pb, "    sp_RbVal lv_%s = %s;\n    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn, ex, bpn);
+      int typed = F->is_thread && emit_thread_param_unbox(c, blv, bpn, ex, pb);
+      if (!typed) buf_printf(pb, "    sp_RbVal lv_%s = %s;\n    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn, ex, bpn);
+      emit_fiber_param_cell_if_needed(c, blv, &F->caps, nm, bpn, typed, pb);
     }
   }
   else if (F->rest_bind) {
@@ -12786,12 +12796,7 @@ static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
     int typed = !F->as_gen && F->is_thread && emit_thread_param_unbox(c, blv, bpn, first, pb);
     if (!F->as_gen && !typed) buf_printf(pb, "    sp_RbVal lv_%s = %s;\n", bpn, first);
     if (!typed) buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
-    if (blv && blv->is_cell && !nameset_has(&F->caps, F->bp0)) {
-      Buf ct = {0};
-      if (typed) emit_slot_ctype(c, blv, &ct);
-      emit_fiber_param_cell(pb, typed ? ct.p : "sp_RbVal", typed ? "NULL" : "sp_cell_scan_rbval", F->bp0, bpn);
-      free(ct.p);
-    }
+    emit_fiber_param_cell_if_needed(c, blv, &F->caps, F->bp0, bpn, typed, pb);
   }
 
   /* Declare fiber-body locals (those written in the body, not captured) */
