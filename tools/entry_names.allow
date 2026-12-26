@@ -61,7 +61,6 @@ ARM	src/codegen_fold.c	emit_with_index_expr	sp_%sArray_set	1	a String kind takes
 READ	src/codegen_fold.c	row_elem_for_param	sp_%sArray_	1	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
 READ	src/codegen_fold.c	splat_table_elem	sp_%sArray_	1	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
 READ	src/codegen_iter.c	iter_enum_poly_walk_arms	sp_%sArray_	3	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
-READ	src/codegen_iter.c	iter_ewi_zip_poly_arms	sp_%sArray_	1	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
 READ	src/codegen_iter.c	iter_hash_arms	sp_%sHash_	3	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
 READ	src/codegen_ops.c	emit_op_array_pop_shift	sp_%sArray_	2	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
 READ	src/codegen_stmt.c	emit_array_mutate_stmt_body	sp_%sArray_	1	the operation is a read or an aggregate chosen at the site (get, oget, vget, entries, to_a, min, max, a set operation, a length), not a store or a search
