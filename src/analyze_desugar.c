@@ -39264,6 +39264,18 @@ static void cdef_word_names(const NodeTable *nt, SpStrSet *out) {
     }
   }
 }
+static int body_vis_word(const NodeTable *nt, int n);
+/* The bare visibility section (BVIS_*) def x stands in: the last receiverless word of no argument ahead of its
+   statement in its body, public in a class or module body and private at the top level where there is none */
+static int cdef_section_of(const NodeTable *nt, const CondDef *x) {
+  int bn = 0; const int *b = x->tst >= 0 ? nt_arr(nt, x->tst, "body", &bn) : NULL;
+  int sect = x->cls >= 0 ? BVIS_PUBLIC : BVIS_PRIVATE;
+  for (int i = 0; i < bn && b[i] != x->top; i++) {
+    int v = body_vis_word(nt, b[i]), an = 0;
+    if (v && (nt_call_args(nt, b[i], &an), an == 0)) sect = v;
+  }
+  return sect;
+}
 static void cdef_form_groups(Compiler *c, NodeTable *nt, CondDef *v, int n) {
   struct CondGroups *cg = sp_xmalloc(sizeof *cg);
   *cg = (struct CondGroups){ v, n, NULL, NULL, NULL, 0 };
@@ -39288,6 +39300,11 @@ static void cdef_form_groups(Compiler *c, NodeTable *nt, CondDef *v, int n) {
       for (int k = 0; k < r->ng && !plain; k++) plain = !cg->g[r->off + k].cond;
       r->bad |= plain;
     }
+    /* (a conditional def in a section of another visibility than the first def's, `def m; private; def m if c`:
+       left to the record, whose versions keep the visibility each has, as the dispatcher, one method of one
+       visibility, cannot) */
+    for (int k = 1; !g0->cm && !r->bad && k < r->ng; k++)
+      if (cg->g[r->off + k].cond && cdef_section_of(nt, &cg->g[r->off + k]) != cdef_section_of(nt, g0)) r->bad = 1;
     r->left = g0->cls == -2 || (r->ng == 1 && !g0->here);
     /* (a lone def of a conversion's name, its class's statement under the condition: the object may have no such method,
        which the conversion's entry answers with none made, VF_IMPLIED, where the dispatcher's else arm would raise
