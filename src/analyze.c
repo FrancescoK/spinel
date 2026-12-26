@@ -40036,6 +40036,10 @@ static unsigned char *nn_defbody;  /* a method's body: 1, initialize's: 2 */
 static const char **nn_attrs; static int nn_nattrs, nn_cattrs;   /* names attr_* hands out */
 static int nn_seqc;
 static int nn_no_ivar_slots;     /* reflection or a reopened Array: no ivar is nil-free */
+static int nn_unmarked;          /* asked before the nil marks (widen_nil_keyed_stores) */
+/* ... with the parameters known non-nil at each bare super, which reads them unseen */
+typedef struct { int su; LocalVar *lv; } NNZsuper;
+static NNZsuper *nn_zs; static int nn_nzs, nn_czs;
 static int nn_no_ivar_facts;     /* ... or code that can run between two statements: no ivar fact */
 static int nn_polls_run_code;    /* a trap handler or a finalizer can run at a poll: a loop keeps no i < a.size */
 static int nn_hash_procs;        /* a Hash may hold a default proc (Hash.new with a block, default_proc=) */
@@ -40607,6 +40611,8 @@ static void nn_used(Compiler *c, int call, NNF *f, int ctx, int amark) {
    nil is ever written to is typed nil, not Integer-or-nil, and written to an
    Integer local it is that local's nil. */
 static int nn_nonnil_value(Compiler *c, int v) {
+  /* (no mark is set yet: only a literal is known, or a guard) */
+  if (nn_unmarked && v >= 0 && nt_kind(c->nt, v) != NK_IntegerNode && nt_kind(c->nt, v) != NK_FloatNode) return 0;
   return v >= 0 && nn_numeric(comp_ntype(c, v)) && !nullable_int_value(c, v);
 }
 
@@ -41274,6 +41280,15 @@ static void nn_visit(Compiler *c, int id, NNF *f, int ctx) {
     return;
   }
   case NK_ForwardingSuperNode:
+    if (nn_unmarked && !nn_dry) {
+      Scope *s = comp_scope_of(c, id);
+      for (int i = 0; s && i < s->nparams; i++) {
+        LocalVar *lv = s->pnames[i] ? scope_local(s, s->pnames[i]) : NULL;
+        if (!lv || !nn_has(f, lv)) continue;
+        SP_VEC_ENSURE(nn_zs, nn_czs, nn_nzs + 1, 16);
+        nn_zs[nn_nzs].su = id; nn_zs[nn_nzs++].lv = lv;
+      }
+    }
     nn_visit_children_generic(c, id, f, ctx);
     nn_call_kill(f, ctx, 0); nn_logpush(NN_LOG_CALL, NULL, -1, 0);
     return;
@@ -43227,6 +43242,162 @@ static int wnh_call_target(Compiler *c, int call) {
   TyKind rt = infer_type(c, r);
   if (ty_is_untyped(rt)) return -2;
   return ty_is_object(rt) ? call_target(c, call, ty_object_class(rt), cn, 0, NULL) : -1;
+}
+/* Can value v be a nil the program writes: a nil leaf of it, a call of a
+   method that has a path answering nil, a local one of whose writes is such a
+   value, or a parameter a call passes one? What only a builtin may answer (an
+   element read past the end) says no: a Hash is not boxed for that. Asked
+   before the nil marks settle.
+   The methods (by scope) and the locals already walked are not walked again,
+   which ends a cycle; a walk that found no nil leaves them marked for the next
+   key, one that found some starts over. */
+typedef struct { Compiler *c; unsigned char *mseen; LocalVar **lseen; int nl, lcap; } NilKeyWalk;
+enum { NIL_KEY_VP = VPS_ALL | VP_AND_LEFT | VP_WRITES };
+static int nil_key_leaf(const VpLeaf *leaf, void *ud);
+static int nil_key_method(NilKeyWalk *k, int mi) {
+  Compiler *c = k->c;
+  const NodeTable *nt = c->nt;
+  if (k->mseen[mi]) return 0;
+  k->mseen[mi] = 1;
+  if (c->scopes[mi].body < 0 ||
+      for_each_value_position(nt, c->scopes[mi].body, NIL_KEY_VP | VP_FOLLOW_RETURN, nil_key_leaf, k)) return 1;
+  NT_FOREACH_KIND(nt, NK_ReturnNode, r)
+    if (comp_scope_of(c, r) == &c->scopes[mi] &&
+        for_each_value_position(nt, r, NIL_KEY_VP | VP_FOLLOW_RETURN, nil_key_leaf, k)) return 1;
+  return 0;
+}
+/* What a call gives parameter pi of method m, as its layout binds it: the
+   argument, or the parameter's default where the call leaves it out. -1 where
+   a splat or a `**` hides it: what a splatted Array holds is not followed. */
+static int nil_key_call_arg(Compiler *c, int call, Scope *m, int pi) {
+  const NodeTable *nt = c->nt;
+  int an; const int *av = nt_call_args(nt, call, &an);
+  ArgLayout L;
+  call_layout(c, m, av, an, &L);
+  int dflt = m->pdefault ? m->pdefault[pi] : -1, a = -1;
+  ArgFrom from = pi < L.n ? L.from[pi] : ARG_REST;
+  if (from == ARG_DEFAULT) a = dflt;
+  else if (from != ARG_BY_NAME) a = layout_plain_arg(c, m, av, &L, pi);
+  else {
+    int en = 0; const int *ev = L.kwh >= 0 ? nt_arr(nt, L.kwh, "elements", &en) : NULL;
+    a = L.kw.spread || L.kw.computed ? -1 : dflt;
+    for (int e = 0; e < en; e++) {
+      int key = nt_kind(nt, ev[e]) == NK_AssocNode ? nt_ref(nt, ev[e], "key") : -1;
+      if (key >= 0 && nt_kind(nt, key) == NK_SymbolNode && sp_streq(nt_str(nt, key, "value"), m->pnames[pi]))
+        a = nt_ref(nt, ev[e], "value");
+    }
+  }
+  arg_layout_free(&L);
+  return a;
+}
+static int nil_key_local(NilKeyWalk *k, Scope *s, const char *nm, LocalVar *lv);
+/* Does the bare super su hand parameter pi of method m such a nil: the
+   parameter of its own method that m's takes, or m's default? */
+static int nil_key_zsuper_gives(NilKeyWalk *k, int su, Scope *m, int pi) {
+  Scope *s = comp_scope_of(k->c, su);
+  int from = zsuper_param_source(k->c, s, m, pi);
+  if (from < 0) {
+    int dflt = m->pdefault ? m->pdefault[pi] : -1;
+    return dflt >= 0 && for_each_value_position(k->c->nt, dflt, NIL_KEY_VP, nil_key_leaf, k);
+  }
+  LocalVar *lv = s->pnames[from] ? scope_local(s, s->pnames[from]) : NULL;
+  if (!lv || !nn_ensure_node(su)) return 0;
+  for (int i = 0; i < nn_nzs; i++) if (nn_zs[i].su == su && nn_zs[i].lv == lv) return 0;   /* (one a guard cleared) */
+  return nil_key_local(k, s, s->pnames[from], lv);
+}
+/* Does call `call` (or a super), where it enters method m, give its parameter
+   pi such a nil? */
+static int nil_key_call_gives(NilKeyWalk *k, int call, Scope *m, int pi) {
+  int targets[CPT_MAX], n = cplan_entries(k->c, call, targets, CPT_MAX), hit = 0;
+  for (int q = 0; q < n; q++) hit |= targets[q] == (int)(m - k->c->scopes);
+  if (hit && nt_kind(k->c->nt, call) == NK_ForwardingSuperNode) return nil_key_zsuper_gives(k, call, m, pi);
+  int a = hit ? nil_key_call_arg(k->c, call, m, pi) : -1;
+  return a >= 0 && for_each_value_position(k->c->nt, a, NIL_KEY_VP, nil_key_leaf, k);
+}
+static int nil_key_local(NilKeyWalk *k, Scope *s, const char *nm, LocalVar *lv) {
+  Compiler *c = k->c;
+  const NodeTable *nt = c->nt;
+  for (int i = 0; i < k->nl; i++) if (k->lseen[i] == lv) return 0;
+  SP_VEC_ENSURE(k->lseen, k->lcap, k->nl + 1, 16);
+  k->lseen[k->nl++] = lv;
+  int si = (int)(s - c->scopes);
+  for (int w = comp_lvw_first_sc(c, si, nm); w >= 0; w = comp_lvw_next_sc(c, w))
+    if ((nt_kind(nt, w) == NK_LocalVariableWriteNode || nt_kind(nt, w) == NK_LocalVariableOrWriteNode ||
+         nt_kind(nt, w) == NK_LocalVariableAndWriteNode) && comp_scope_of(c, w) == s && sp_streq(nt_str(nt, w, "name"), nm) &&
+        for_each_value_position(nt, w, NIL_KEY_VP, nil_key_leaf, k)) return 1;
+  if (!lv->is_param || !s->name) return 0;
+  int pi = 0;
+  while (pi < s->nparams && !(s->pnames[pi] && sp_streq(s->pnames[pi], nm))) pi++;
+  if (pi >= s->nparams || pi == s->rest_idx || pi == s->kwrest_idx) return 0;
+  /* (`C.new(nil)` hands initialize its arguments) */
+  const char *by = sp_streq(s->name, "initialize") ? "new" : s->name;
+  for (int call = an_calls_named_first(c, by); call >= 0; call = an_calls_named_next(call))
+    if (nt_kind(nt, call) == NK_CallNode && nil_key_call_gives(k, call, s, pi)) return 1;
+  NT_FOREACH_KIND(nt, NK_SuperNode, su)
+    if (nil_key_call_gives(k, su, s, pi)) return 1;
+  NT_FOREACH_KIND(nt, NK_ForwardingSuperNode, zs)
+    if (nil_key_call_gives(k, zs, s, pi)) return 1;
+  return 0;
+}
+static int nil_key_leaf(const VpLeaf *leaf, void *ud) {
+  NilKeyWalk *k = ud;
+  Compiler *c = k->c;
+  const NodeTable *nt = c->nt;
+  if (leaf->reach & VPR_TRUTHY) return 0;   /* the left of `||` */
+  if (leaf->kind == VPK_NIL) return 1;
+  if (leaf->kind != VPK_EXPR || leaf->node < 0) return 0;
+  int v = leaf->node;
+  if (nt_kind(nt, v) == NK_NilNode) return 1;
+  if (nt_kind(nt, v) == NK_CallNode) {
+    int mi = wnh_call_target(c, v);
+    return mi >= 0 && mi < c->nscopes && nil_key_method(k, mi);
+  }
+  if (nt_kind(nt, v) == NK_SuperNode || nt_kind(nt, v) == NK_ForwardingSuperNode) {
+    int targets[CPT_MAX], n = cplan_entries(c, v, targets, CPT_MAX);
+    for (int q = 0; q < n; q++) if (targets[q] >= 0 && targets[q] < c->nscopes && nil_key_method(k, targets[q])) return 1;
+    return 0;
+  }
+  if (nt_kind(nt, v) != NK_LocalVariableReadNode) return 0;
+  const char *nm = nt_str(nt, v, "name");
+  Scope *s = nm ? comp_scope_of(c, v) : NULL;
+  LocalVar *lv = s ? scope_local(s, nm) : NULL;
+  if (!lv || lv->is_block_param) return 0;
+  if (nn_read_nonnil(c, v)) return 0;   /* (one a guard cleared) */
+  return nil_key_local(k, s, nm, lv);
+}
+/* A store whose Integer or Float key can be a nil the program writes, into a
+   Hash typed by that key: the Hash is one that holds a nil key, wherever it is
+   built. widen_nullable_keyed_hash_literals does this for a local that stays
+   in its method, after the types; a Hash an instance variable, a parameter or
+   a block's outer local holds reaches other code, so the rounds run again.
+   Returns 1 if a Hash changed. */
+static int widen_nil_keyed_stores(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  static const NodeKind sk[] = { NK_CallNode, NK_IndexOperatorWriteNode, NK_IndexOrWriteNode, NK_IndexAndWriteNode };
+  NilKeyWalk k = { c, sp_xcalloc((size_t)c->nscopes, 1), NULL, 0, 0 };
+  int changed = 0;
+  nn_unmarked = 1; nn_nzs = 0;
+  nn_inference_round(c);
+  for (size_t q = 0; q < sizeof sk / sizeof sk[0]; q++)
+    NT_FOREACH_KIND(nt, sk[q], id) {
+      if (q == 0) {
+        const char *nm = nt_str(nt, id, "name");
+        if (!nm || !(sp_streq(nm, "[]=") || sp_streq(nm, "store"))) continue;
+      }
+      int r = nt_ref(nt, id, "receiver");
+      TyKind ht = r >= 0 ? infer_type(c, r) : TY_UNKNOWN;
+      if (!ty_is_hash(ht) || !ty_is_int_or_float(ty_hash_key(ht))) continue;
+      int an; const int *av = nt_call_args(nt, id, &an);
+      if (an != (q == 0 ? 2 : 1)) continue;
+      if (!for_each_value_position(nt, av[0], NIL_KEY_VP, nil_key_leaf, &k)) continue;
+      memset(k.mseen, 0, (size_t)c->nscopes);
+      k.nl = 0;
+      changed |= widen_hash_arg_for_store(c, r, TY_POLY, TY_UNKNOWN);
+    }
+  free(k.mseen); free(k.lseen);
+  nn_unmarked = 0;
+  nn_inference_round(c);   /* (the next question is answered afresh) */
+  return changed;
 }
 /* A value of a local the widening retypes is a call of method `mi` or an empty
    Hash literal (`h = first_seen(a) || {}`): the literal is built at the kind
@@ -67880,6 +68051,9 @@ void analyze_program(Compiler *c) {
   int nil_cow = desugar_call_op_write(c, 1);
   nil_cow |= desugar_call_or_write_reopen(c, 1);
   if (nil_cow) AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
+  /* (a Hash that may be stored a nil key: a Hash widened may type another store's receiver) */
+  for (int again = 0; again < 4 && widen_nil_keyed_stores(c); again++)
+    AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
   refuse_self_singleton_calls(c);   /* (on the settled receiver types, #11157) */
   refuse_bigint_values(c);   /* --no-bigint, on the settled types */
   refuse_conv_hook_sites(c);   /* (on the settled types) */
