@@ -53944,6 +53944,30 @@ static int tci_walk(NodeTable *nt, int n, int may, const SpStrSet *mods) {
   { int _ch; for (NtChildIter _ci = nt_children(nt, n); nt_child_next(nt, &_ci, &_ch); ) changed |= tci_walk(nt, _ch, sub, mods); }
   return changed;
 }
+/* (the modules the includes Object may run name, into objm: one outside a body of a class or module of the program
+   other than Object and Kernel; *opaque where one is named by no constant or the call has a receiver) */
+static void tci_object_includes(const NodeTable *nt, int n, int other, SpStrSet *objm, int *opaque) {
+  if (n < 0) return;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) {
+    int cp = nt_ref(nt, n, "constant_path");
+    const char *cn = k != NK_SingletonClassNode && cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode ? nt_str(nt, cp, "name") : NULL;
+    other = !cn || (!sp_streq(cn, "Object") && !sp_streq(cn, "Kernel"));
+  }
+  const char *nm = k == NK_CallNode ? nt_str(nt, n, "name") : NULL;
+  int ac = 0; const int *av = nm && sp_streq(nm, "include") ? nt_call_args(nt, n, &ac) : NULL;
+  if (nm && is_send_family(nm)) {   /* (`Object.send(:include, M)`) */
+    int sn = 0; const int *sv = nt_call_args(nt, n, &sn);
+    if (sn > 0 && (nt_kind(nt, sv[0]) != NK_SymbolNode || sp_streq(nt_str(nt, sv[0], "value"), "include"))) *opaque = 1;
+  }
+  if (av && (!other || nt_ref(nt, n, "receiver") >= 0)) {
+    if (nt_ref(nt, n, "receiver") >= 0) *opaque = 1;
+    for (int i = 0; i < ac; i++)
+      if (nt_kind(nt, av[i]) != NK_ConstantReadNode) *opaque = 1;
+      else sp_strset_add_ref(objm, nt_str(nt, av[i], "name"), 16);
+  }
+  { int ch; for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); ) tci_object_includes(nt, ch, other, objm, opaque); }
+}
 int desugar_toplevel_cond_include(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   NT_FOREACH_KIND(nt, NK_DefNode, d) if (sp_streq(nt_str(nt, d, "name"), "include")) return 0;
@@ -53962,16 +53986,22 @@ int desugar_toplevel_cond_include(Compiler *c) {
       }
   }
   /* (not a module another include anywhere names: a repeat include of one Object has is a no-op, which a guarded
-     copy in front of the first would not be) */
+     copy in front of the first would not be. Unless it is the one module Object's includes name, `include M if c;
+     include M`: M then stands in front of what Object has whichever of them ran first) */
+  SpStrSet objm = { 0 };
+  int opaque = 0;
+  tci_object_includes(nt, nt->root_id, 0, &objm, &opaque);
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     const char *nm = nt_ref(nt, id, "receiver") < 0 ? nt_str(nt, id, "name") : NULL;
     int ac = 0; const int *av = nm && sp_streq(nm, "include") ? nt_call_args(nt, id, &ac) : NULL;
     for (int i = 0; i < ac; i++) {
       const char *an = nt_kind(nt, av[i]) == NK_ConstantReadNode ? nt_str(nt, av[i], "name") : NULL;
-      if (an && !sp_strset_add_ref(&seen, an, 16)) sp_strset_add_ref(&mods[1], an, 16);
+      if (an && !sp_strset_add_ref(&seen, an, 16) && (opaque || objm.n != 1 || !sp_strset_has(&objm, an)))
+        sp_strset_add_ref(&mods[1], an, 16);
     }
   }
   sp_strset_free_refs(&seen);
+  sp_strset_free_refs(&objm);
   int changed = 0;
   for (int r = 0, nr = nt_nroots(nt); mods[0].n && r < nr; r++) changed |= tci_walk(nt, prog_root_stmts(c, r), 0, mods);
   sp_strset_free_refs(&mods[0]);
