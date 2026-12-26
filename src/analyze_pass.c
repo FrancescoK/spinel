@@ -20166,6 +20166,24 @@ static int widen_boxed_array_sources(Compiler *c, int v, TyKind elem, int depth)
   if (depth == 0 && !wbas_shared) wbas_touch();
   return ch;
 }
+/* What a fold hands parameter `bi` of its block: the element, or the
+   accumulator, which is the seed, or the first element where the call has
+   none, and then what the block answered. (Its operands are the seed alone:
+   a fold that names its method has no block, or lost the name when it got
+   one, desugar_reduce_method_symbol.) */
+static int widen_fold_param_arrays(Compiler *c, int call, int r, int bi, TyKind elem, int depth) {
+  const NodeTable *nt = c->nt;
+  int an = 0, ch = 0;
+  const int *av = nt_call_args(nt, call, &an);
+  TyKind rt = infer_type(c, r);
+  if ((bi == 1 || an == 0) && (ty_is_array(rt) || ty_is_ptr_array(rt) || rt == TY_POLY))
+    ch |= widen_boxed_elem_sources(c, r, elem, depth + 1);
+  if (bi == 1) return ch;
+  if (an == 1) ch |= widen_boxed_array_sources(c, av[0], elem, depth + 1);
+  int lv[16], n = value_leaves_ex(c, nt_ref(nt, nt_ref(nt, call, "block"), "body"), lv, 0, 16, VL_NIL);
+  for (int i = 0; i < n; i++) ch |= widen_boxed_array_sources(c, lv[i], elem, depth + 1);
+  return ch;
+}
 /* What an element iterator hands block parameter `nm` of scope `sc`: an
    element of the receiver, or a Hash's value. Widens the arrays among the
    receiver's elements where they are built (widen_boxed_elem_sources). */
@@ -20185,6 +20203,10 @@ static int widen_iter_param_elems(Compiler *c, Scope *sc, const char *nm, TyKind
       if (an >= 1) { r = av[0]; cn = ibuf; }
     }
     if (r < 0 || !cn) continue;
+    if (is_reduce_alias(cn) && bi <= 1) {
+      ch |= widen_fold_param_arrays(c, call, r, bi, elem, depth);
+      continue;
+    }
     TyKind rt = infer_type(c, r), yt[2];
     int elem_at = -1, ny = 0;
     if (ty_is_hash(rt))
@@ -21411,7 +21433,9 @@ static int widen_boxed_elem_sources_1(Compiler *c, int r, TyKind elem, int depth
 /* The rows a builder's block answers, of the builders `r` can be
    (`Array.new(2) { Box.new(Array.new(2, 0)).v }`, a map's): each widened
    where it is built, as a literal's element is (widen_elem_literal_sources),
-   the block's value being no literal the rows of which a literal shows */
+   the block's value being no literal the rows of which a literal shows; and
+   the rows written in the literals a method answers, which only this walk
+   follows (`def f = [[1], [2]]`, `f.inject { |a, b| a << b }`) */
 static int widen_block_row_sources(Compiler *c, int r, TyKind elem, int depth) {
   const NodeTable *nt = c->nt;
   if (depth > 6) return 0;
@@ -21420,6 +21444,12 @@ static int widen_block_row_sources(Compiler *c, int r, TyKind elem, int depth) {
   int ch = 0;
   for (int q = 0; q < lits.count; q++) {
     int b = lits.items[q], blk = nt_kind(nt, b) == NK_CallNode ? nt_ref(nt, b, "block") : -1;
+    if (nt_kind(nt, b) == NK_ArrayNode) {
+      int en = 0; const int *ev = nt_arr(nt, b, "elements", &en);
+      for (int e = 0; e < en; e++)
+        if (nt_kind(nt, nt_paren_single(nt, ev[e])) == NK_ArrayNode) ch |= widen_boxed_array_sources(c, ev[e], elem, depth + 1);
+      continue;
+    }
     if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode) continue;
     int lv[16];
     int nl = value_leaves_ex(c, nt_ref(nt, blk, "body"), lv, 0, 16, VL_NIL);
