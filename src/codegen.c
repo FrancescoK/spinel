@@ -23583,9 +23583,18 @@ static void emit_super_value(Compiler *c, int id, Buf *b) {
     if (barm == BSUP_STRUCT_AREF) emit_struct_member_by_key_text(c, sc, rt, k0, b);
     else if (barm == BSUP_STRUCT_ASET) emit_struct_store_by_key_text(c, cid, rt, k0, k1, b);
     else {
-      /* (CRuby's: an object of self's own class, each member == the other's) */
-      int to = ++g_tmp;
+      /* (CRuby's: self, or an object of self's own class, each member == the other's. A pair met again
+         inside its own comparison is equal; only a member that can hold an object leads back to it.) */
+      int to = ++g_tmp, tm = 0;
+      for (int i = 0; i < sc->nmembers && !tm; i++) {
+        TyKind mt = sc->ivar_types[i];
+        if (!ty_is_int_or_float(mt) && mt != TY_BOOL && mt != TY_SYMBOL && mt != TY_STRING) tm = ++g_tmp;
+      }
       buf_printf(b, "({ sp_bool _t%d = %s.tag == SP_TAG_OBJ && %s.v.p && %s.cls_id == %s->cls_id;", to, k0, k0, k0, rt);
+      buf_printf(b, " if (_t%d && %s.v.p != (void *)%s", to, k0, rt);
+      if (tm) buf_printf(b, " && !sp_poly_recur_seen(SP_POLY_RECUR_SUPER_EQ, %s, %s.v.p)", rt, k0);
+      buf_puts(b, ") {");
+      if (tm) buf_printf(b, " int _t%d = sp_poly_recur_push(SP_POLY_RECUR_SUPER_EQ, %s, %s.v.p);", tm, rt, k0);
       for (int i = 0; i < sc->nmembers; i++) {
         char fa[300], fb[300];
         snprintf(fa, sizeof fa, "%s->iv_%s", rt, iv_c(sc->ivars[i] + 1));
@@ -23596,7 +23605,8 @@ static void emit_super_value(Compiler *c, int id, Buf *b) {
         emit_member_box(c, sc, i, fb, b);
         buf_puts(b, ");");
       }
-      buf_printf(b, " _t%d; })", to);
+      if (tm) buf_printf(b, " sp_poly_recur_pop(_t%d);", tm);
+      buf_printf(b, " } _t%d; })", to);
     }
     buf_puts(b, "; })");
     return;
