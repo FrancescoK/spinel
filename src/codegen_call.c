@@ -16590,6 +16590,316 @@ static void emit_string_add_bytes(Compiler *c, int recv, int arg, Buf *b) {
   }
 }
 
+/* Array#* (join with String-like object, repeat with count, or TypeError). */
+static int emit_array_repeat_call(Compiler *c, int recv, int arg0, TyKind rt, TyKind a0, TyKind res, Buf *b) {
+  if (ty_is_object(a0) && res == TY_STRING) {
+    const char *k = rt == TY_POLY_ARRAY ? "Poly" : array_kind(rt);
+    Buf rb;
+    int ch = hold_recv_open(c, recv, rt, b, &rb);
+    buf_printf(b, "sp_%sArray_join(%s, ", k ? k : "Str", rb.p); free(rb.p);
+    emit_str_expr(c, arg0, b); buf_puts(b, ")");
+    if (ch) buf_puts(b, "; })");
+    return 1;
+  }
+  if (ty_is_int_or_float(a0) || a0 == TY_BIGINT || repr_of(c, arg0).kind == RK_BOXED || ty_is_object(a0)) {
+    const char *k = rt == TY_POLY_ARRAY ? "Poly" : array_kind(rt);
+    int ta = ++g_tmp, tn = ++g_tmp, tr = ++g_tmp, ti = ++g_tmp, tj = ++g_tmp;
+    buf_puts(b, "({ ");
+    if (rt == TY_POLY_ARRAY) emit_root_ptr_node(c, "sp_PolyArray", recv, ta, " ", b);
+    else { buf_printf(b, "sp_%sArray *_t%d = ", k, ta); emit_expr(c, recv, b); buf_printf(b, "; SP_GC_ROOT(_t%d); ", ta); }
+    buf_printf(b, "sp_int _t%d = ", tn); emit_array_repeat_count(c, arg0, b);
+    emit_array_repeat_chk(c, arg0, tn, ta, b);
+    buf_printf(b, " sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d);"
+                  " for (sp_int _t%d = 0; _t%d < _t%d; _t%d++)"
+                  " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) ",
+               k, tr, k, tr, ti, ti, tn, ti, tj, tj, ta, tj);
+    int copy_nil = ty_is_num_array(rt) && !typed_array_lit_flag_free(c, recv);
+    emit_elem_entry(b, 0, rt, k, "push", copy_nil ? "_o" : "");
+    if (copy_nil) buf_printf(b, "(_t%d, sp_%sArray_oget(_t%d, _t%d));", tr, k, ta, tj);
+    else if (rt == TY_INT_ARRAY) buf_printf(b, "(_t%d, _t%d->data[_t%d->start + _t%d]);", tr, ta, ta, tj);
+    else buf_printf(b, "(_t%d, _t%d->data[_t%d]);", tr, ta, tj);
+    buf_printf(b, " _t%d; })", tr);
+    return 1;
+  }
+  const char *terr = array_times_type_error(a0);
+  if (terr) {
+    buf_puts(b, "({ sp_raise_cls(\"TypeError\", ({ (void)("); emit_expr_for_effect(c, recv, b);
+    buf_puts(b, "); (void)("); emit_expr_for_effect(c, arg0, b);
+    buf_printf(b, "); \"%s\"; })); %s; })", terr, raise_tail_value_c(c, res));
+    return 1;
+  }
+  return 0;
+}
+
+/* Numeric coerce protocol: `a, b = arg.coerce(recv); a.<op>(b)`. */
+static int emit_arith_coerce_call(Compiler *c, int id, const char *name, int recv, int arg0, TyKind a0, Buf *b) {
+  int acls = ty_object_class(a0);
+  MethodLookup ml = { .def_class = -1 }, coerce_ml = { .def_class = -1 };
+  int coerce_mi = cplan_implied_target(c, id, arg0, acls, "coerce", 0, &coerce_ml);
+  int op_mi = call_target(c, id, acls, name, 0, &ml);
+  if (coerce_mi < 0 || op_mi < 0 || !conv_takes_one_arg(c, coerce_mi)) return 0;
+  int tp = ++g_tmp;
+  Buf selfb = expr_buf(c, arg0), other = {0}, apre = {0}, args = {0};
+  emit_boxed(c, recv, &other);
+  const char *ot = other.p ? other.p : "sp_box_nil()";
+  char raise[640] = {0};
+  emit_arm_args_text(c, coerce_mi, selfb.p, &ot, 1, &apre, &args, NULL, raise, sizeof raise);
+  buf_puts(b, "({ ");
+  buf_drain_to(&apre, b);
+  buf_printf(b, "sp_PolyArray *_t%d = %s(%s%s); SP_GC_ROOT(_t%d); ", tp,
+             mc_method(c, &c->scopes[coerce_mi]), selfb.p ? selfb.p : "", args.p ? args.p : "", tp);
+  free(selfb.p); free(other.p); free(args.p);
+  buf_printf(b, "%s((sp_%s *)_t%d->data[0].v.p, ",
+             mc_method(c, &c->scopes[op_mi]), c->classes[ml.def_class].c_name, tp);
+  TyKind pt = TY_POLY;
+  int pt_h = 0;
+  if (c->scopes[op_mi].nparams > 0) {
+    LocalVar *pv = scope_local(&c->scopes[op_mi], c->scopes[op_mi].pnames[0]);
+    if (pv) { Repr pr = repr_of_slot(c, pv); pt = pr.as_ty; pt_h = pr.handle; }
+  }
+  char pair1[64]; snprintf(pair1, sizeof pair1, "_t%d->data[1]", tp);
+  if (ty_is_object(pt)) buf_printf(b, "(sp_%s *)_t%d->data[1].v.p", c->classes[ty_object_class(pt)].c_name, tp);
+  else if (ty_is_untyped(pt)) buf_puts(b, pair1);
+  else emit_unbox_repr(c, repr_rendered(c, pt, pt_h), pair1, b);
+  buf_puts(b, "); })");
+  return 1;
+}
+
+/* Shared Integer/Bignum/Float non-coercible operand TypeError check. */
+static int emit_num_non_coerce_type_error(Compiler *c, int id, int recv, int arg0,
+                                          const char *into, const char *ctype, Buf *b) {
+  TyKind at = repr_as_ty(c, arg0);
+  if (at == TY_SYMBOL) {
+    int ts = ++g_tmp;
+    buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
+    buf_printf(b, "); sp_RbVal _t%d = ", ts); emit_boxed(c, arg0, b);
+    buf_printf(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s can't be coerced into %s\", "
+                  "sp_cmperr_desc(_t%d))); (%s)0; })", into, ts, ctype);
+    return 1;
+  }
+  if (at == TY_BOOL) {
+    buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
+    buf_printf(b, "); sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s can't be coerced into %s\", (", into);
+    emit_expr(c, arg0, b);
+    buf_printf(b, ") ? \"true\" : \"false\")); (%s)0; })", ctype);
+    return 1;
+  }
+  const char *cn = at == TY_STRING ? "String" : at == TY_NIL ? "nil" : ty_is_array(at) ? "Array"
+                 : ty_is_hash(at) ? "Hash" : at == TY_RANGE ? "Range" : NULL;
+  if (cn) {
+    buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "); (void)(");
+    emit_expr_for_effect(c, arg0, b);
+    buf_printf(b, "); sp_raise_cls(\"TypeError\", \"%s can't be coerced into %s\"); (%s)0; })", cn, into, ctype);
+    return 1;
+  }
+  if (num_arg_cannot_coerce(c, id, arg0)) {
+    emit_coerce_type_error(c, recv, arg0, into, ctype, b);
+    return 1;
+  }
+  return 0;
+}
+
+static int emit_bigint_arith_call(Compiler *c, const char *name, int recv, int arg0, Buf *b) {
+  if (sp_streq(name, "**") && repr_as_ty(c, arg0) == TY_BIGINT) {
+    int tr = ++g_tmp, te = ++g_tmp;
+    buf_printf(b, "({ sp_Bigint *_t%d = ", tr); emit_bigint_operand(c, recv, b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_Bigint *_t%d = ", tr, te); emit_bigint_operand(c, arg0, b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_bigint_pow_big(_t%d, _t%d); })", te, tr, te);
+    return 1;
+  }
+  if (sp_streq(name, "**")) {
+    buf_puts(b, "sp_bigint_pow("); emit_bigint_operand(c, recv, b);
+    buf_puts(b, ", (int64_t)("); emit_int_expr(c, arg0, b); buf_puts(b, "))");
+    return 1;
+  }
+  const char *bfn = bigint_arith_fn(name);
+  if (!bfn) return 0;
+  char open[48];
+  snprintf(open, sizeof open, "%s(", bfn);
+  emit_bigint_call_held(c, open, (int[]){ recv, arg0 }, 2, emit_bigint_operand, 1, ")", b);
+  return 1;
+}
+
+static void emit_int_arith_call(Compiler *c, int id, const char *name, int recv, int arg0, Buf *b) {
+  int isdivmod = is_div_or_mod(name);
+  NodeKind rk0 = recv >= 0 ? nt_kind(c->nt, recv) : NK_NONE;
+  NodeKind ak0 = nt_kind(c->nt, arg0);
+  if (rk0 == NK_CallNode && nt_name_is(c->nt, recv, SYM_AREF) &&
+      repr_as_ty(c, nt_ref(c->nt, recv, "receiver")) == TY_INT_ARRAY &&
+      ak0 != NK_IntegerNode && ak0 != NK_LocalVariableReadNode &&
+      !subtree_has_side_effect(c, arg0) &&
+      (isdivmod || !(oint_kind(repr_as_ty(c, arg0)) && cmp_operand_may_be_nil(c, arg0)))) {
+    int trr = ++g_tmp;
+    buf_printf(b, "({ sp_int _t%d = ", trr);
+    if (isdivmod) emit_int_divisor(c, arg0, b); else emit_scalar_operand(c, arg0, "0", b);
+    buf_puts(b, "; ");
+    emit_int_divmod_open(c, id, name, int_arith_fn(name), arg0, b);
+    emit_scalar_operand_op(c, recv, name, b);
+    buf_printf(b, ", _t%d); })", trr);
+    return;
+  }
+  emit_int_divmod_open(c, id, name, int_arith_fn(name), arg0, b);
+  emit_scalar_operand_op(c, recv, name, b); buf_puts(b, ", ");
+  if (isdivmod) emit_int_divisor(c, arg0, b);
+  else if (oint_kind(repr_as_ty(c, arg0)) && cmp_operand_may_be_nil(c, arg0))
+    emit_oint_unwrap_ck(c, arg0, TY_INT, g_ck_opnd, b);
+  else emit_scalar_operand(c, arg0, "0", b);
+  buf_puts(b, ")");
+}
+
+static void emit_float_arith_call(Compiler *c, const char *name, int recv, int arg0, TyKind rt, Buf *b) {
+  if (sp_streq(name, "**")) {
+    Repr a0r = repr_of(c, arg0);
+    if (emit_float_op_nil_in_order(c, recv, arg0, rt, "**", rt == TY_INT ? "sp_int_pow_float_d" : "sp_float_pow",
+                                   "the receiver of a Float `**`", b)) return;
+    buf_puts(b, rt == TY_INT ? "sp_int_pow_float(" : "sp_float_pow(");
+    if (rt == TY_INT) { buf_puts(b, "(sp_int)("); emit_expr(c, recv, b); buf_puts(b, ")"); }
+    else if (rt == TY_BIGINT) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, recv, b); buf_puts(b, ")"); }
+    else emit_coerce(c, recv, TY_FLOAT, CO_HOLD, "the receiver of a Float `**`", b);
+    buf_puts(b, ", ");
+    if (a0r.as_ty == TY_INT) { buf_puts(b, "(sp_float)("); emit_expr(c, arg0, b); buf_puts(b, ")"); }
+    else if (a0r.big) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, arg0, b); buf_puts(b, ")"); }
+    else emit_float_operand_in(c, arg0, rt == TY_FLOAT ? "Float" : "Integer", b);
+    buf_puts(b, ")");
+    return;
+  }
+  if (sp_streq(name, "%")) {
+    Repr a0r = repr_of(c, arg0);
+    const char *fmodfn = a0r.as_ty == TY_INT ? "sp_fmod_intdiv" : "sp_fmod";
+    if (emit_float_op_nil_in_order(c, recv, arg0, rt, "%", fmodfn, "the receiver of a Float `%`", b)) return;
+    buf_printf(b, "%s(", fmodfn);
+    if (rt == TY_INT) { buf_puts(b, "(sp_float)("); emit_expr(c, recv, b); buf_puts(b, ")"); }
+    else if (rt == TY_BIGINT) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, recv, b); buf_puts(b, ")"); }
+    else emit_coerce(c, recv, TY_FLOAT, CO_HOLD, "the receiver of a Float `%`", b);
+    buf_puts(b, ", ");
+    if (a0r.big) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, arg0, b); buf_puts(b, ")"); }
+    else emit_float_operand_in(c, arg0, rt == TY_FLOAT ? "Float" : "Integer", b);
+    buf_puts(b, ")");
+    return;
+  }
+  TyKind lft9 = repr_as_ty(c, recv), rgt9 = repr_as_ty(c, arg0);
+  int lin = lft9 == TY_INT && cmp_operand_may_be_nil(c, recv);
+  int rin = rgt9 == TY_INT && cmp_operand_may_be_nil(c, arg0);
+  int lfn = lft9 == TY_FLOAT && cmp_operand_may_be_nil(c, recv);
+  int rfn = rgt9 == TY_FLOAT && cmp_operand_may_be_nil(c, arg0);
+  if (lin || rin || (lft9 == TY_INT && rfn)) {
+    int tm = ++g_tmp;
+    char lv[32], rv[32];
+    snprintf(lv, sizeof lv, "_t%d", tm);
+    snprintf(rv, sizeof rv, "_t%d_r", tm);
+    Buf ap = {0}, av = {0};
+    if (rin || rfn) {
+      Buf ov = {0}, *svp = g_pre;
+      g_pre = &ap;
+      if (rgt9 == lft9) emit_oint_unwrap_ck(c, arg0, rgt9, g_ck_opnd, &av);
+      else emit_oint_expr(c, arg0, rgt9, &ov);
+      g_pre = svp;
+      if (rgt9 == lft9) { }
+      else if (rgt9 == TY_FLOAT && lft9 == TY_INT) buf_printf(&av, "sp_ofloat_opnd_in(%s, \"Integer\")", ov.p ? ov.p : "");
+      else if (rgt9 == TY_INT && lft9 == TY_FLOAT) buf_printf(&av, "sp_oint_opnd_in(%s, \"Float\")", ov.p ? ov.p : "");
+      else buf_printf(&av, "%s(%s)", rgt9 == TY_INT ? "sp_oint_opnd" : "sp_ofloat_opnd", ov.p ? ov.p : "");
+      free(ov.p);
+    } else emit_split_pre(c, arg0, emit_float_operand_expr, &ap, &av);
+    buf_puts(b, "({ "); emit_ctype(c, lft9, b); buf_printf(b, " %s = ", lv);
+    if (lin || lfn) {
+      buf_printf(b, "%s(", lft9 == TY_INT ? "sp_oint_val" : "sp_ofloat_val");
+      emit_oint_expr(c, recv, lft9, b); buf_printf(b, ", \"%s\")", name);
+    } else emit_scalar_operand(c, recv, "SP_FLT(0.0)", b);
+    buf_printf(b, "; %s", ap.p ? ap.p : ""); emit_ctype(c, rgt9, b);
+    buf_printf(b, " %s = %s; ", rv, av.p ? av.p : "0");
+    free(ap.p); free(av.p);
+    buf_printf(b, "%s%s%s %s %s%s%s; })",
+               lft9 == TY_INT ? "(sp_float)" : lft9 == TY_BIGINT ? "sp_bigint_to_double(" : "", lv,
+               lft9 == TY_BIGINT ? ")" : "", name,
+               rgt9 == TY_INT ? "(sp_float)" : rgt9 == TY_BIGINT ? "sp_bigint_to_double(" : "", rv,
+               rgt9 == TY_BIGINT ? ")" : "");
+    return;
+  }
+  Buf lnf = {0}, rnf = {0};
+  if (lfn && emit_nilfree_operand(c, recv, name, 1, NULL, &lnf)) lfn = 0;
+  if (rfn && emit_nilfree_operand(c, arg0, name, 0, NULL, &rnf)) rfn = 0;
+  buf_puts(b, "(");
+  if (lft9 == TY_INT) buf_puts(b, "(sp_float)(");
+  else if (lft9 == TY_BIGINT) buf_puts(b, "sp_bigint_to_double(");
+  if (lnf.p) buf_puts(b, lnf.p);
+  else if (lfn) { buf_puts(b, "sp_ofloat_val("); emit_oint_expr(c, recv, TY_FLOAT, b); buf_printf(b, ", \"%s\")", name); }
+  else emit_scalar_operand(c, recv, "SP_FLT(0.0)", b);
+  if (lft9 == TY_INT || lft9 == TY_BIGINT) buf_puts(b, ")");
+  buf_printf(b, " %s ", name);
+  if (rgt9 == TY_INT) buf_puts(b, "(sp_float)(");
+  else if (rgt9 == TY_BIGINT) buf_puts(b, "sp_bigint_to_double(");
+  if (rnf.p) buf_puts(b, rnf.p);
+  else if (rfn && is_arith_op(name) && lft9 == TY_INT) { buf_puts(b, "sp_ofloat_opnd_in("); emit_oint_expr(c, arg0, TY_FLOAT, b); buf_puts(b, ", \"Integer\")"); }
+  else if (rfn && is_arith_op(name)) { buf_puts(b, "sp_ofloat_opnd("); emit_oint_expr(c, arg0, TY_FLOAT, b); buf_puts(b, ")"); }
+  else if (rfn) { buf_puts(b, "sp_ofloat_cmp_opnd("); emit_oint_expr(c, arg0, TY_FLOAT, b); buf_printf(b, ", \"%s\", \"Float\")", name); }
+  else emit_scalar_operand(c, arg0, "SP_FLT(0.0)", b);
+  if (rgt9 == TY_INT || rgt9 == TY_BIGINT) buf_puts(b, ")");
+  buf_puts(b, ")");
+  free(lnf.p); free(rnf.p);
+}
+
+static void emit_time_arith_call(Compiler *c, const char *name, int recv, int arg0, Buf *b) {
+  Repr ar = repr_of(c, arg0);
+  TyKind at = ar.as_ty;
+  int tt = ++g_tmp, tu = ++g_tmp, is_sub = is_minus_op(name);
+  buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
+  if (is_sub && (at == TY_TIME || comp_ty_is_timesub(c, at))) {
+    buf_printf(b, "; SP_TIME_TMP(_t%d) = (sp_Time *)(", tu); emit_expr(c, arg0, b);
+    buf_printf(b, "); sp_time_sub_t(_t%d, _t%d); })", tt, tu);
+  } else if (time_num_object(c, arg0)) {
+    buf_printf(b, "; sp_time_shift_obj(_t%d, ", tt); emit_boxed(c, arg0, b);
+    buf_printf(b, ", %d); })", is_sub ? 1 : 0);
+  } else if (ar.kind == RK_BOXED) {
+    buf_printf(b, "; sp_RbVal _t%d = ", tu); emit_time_num_boxed(c, arg0, b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tu);
+    if (is_sub) buf_printf(b, "sp_poly_sub(sp_box_time(_t%d), _t%d); })", tt, tu);
+    else buf_printf(b, "sp_poly_as_time_chk(sp_poly_add(sp_box_time(_t%d), _t%d)); })", tt, tu);
+  } else if (at == TY_FLOAT) {
+    buf_printf(b, "; sp_float _t%d = ", tu); emit_expr(c, arg0, b);
+    buf_printf(b, "; sp_time_add_f(_t%d, %s_t%d); })", tt, is_sub ? "-" : "", tu);
+  } else if (at == TY_RATIONAL) {
+    buf_printf(b, "; sp_Rational _t%d = ", tu); emit_expr(c, arg0, b);
+    buf_printf(b, "; sp_time_add_rat(_t%d, _t%d.num, _t%d.den, %d); })", tt, tu, tu, is_sub ? 1 : 0);
+  } else if (at == TY_STRING || at == TY_NIL || at == TY_BOOL || at == TY_SYMBOL ||
+             at == TY_TIME || ty_is_array(at) || ty_is_hash(at)) {
+    buf_printf(b, "; sp_RbVal _t%d = ", tu); emit_boxed(c, arg0, b);
+    buf_printf(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"can't convert %%s into an exact number\", "
+                  "sp_poly_class_name(_t%d))); _t%d; })", tu, tt);
+  } else {
+    buf_printf(b, "; sp_int _t%d = ", tu); emit_int_expr(c, arg0, b);
+    buf_printf(b, "; %s(_t%d, _t%d); })", is_sub ? "sp_time_sub_i" : "sp_time_add_i", tt, tu);
+  }
+}
+
+/* Boxed arithmetic fallback for unknown-typed operands, mixed Bigint/Rational/
+   Complex pairs, user objects with runtime #coerce, and `% Complex`. */
+static int emit_poly_tower_arith_call(Compiler *c, const char *name, int recv, int arg0, TyKind rt, Buf *b) {
+  const char *pf = sp_streq(name, "+") ? "sp_poly_add"
+                 : sp_streq(name, "-") ? "sp_poly_sub"
+                 : sp_streq(name, "*") ? "sp_poly_mul"
+                 : sp_streq(name, "/") ? "sp_poly_div"
+                 : sp_streq(name, "%") ? "sp_poly_mod"
+                 : sp_streq(name, "**") ? poly_pow_fn(repr_has_opt(c, recv) ? TY_POLY : rt) : NULL;
+  if (!pf) return 0;
+  size_t pre_mark = g_pre ? g_pre->len : 0;
+  int saved_tmp = g_tmp;
+  Buf rb = {0};
+  emit_boxed(c, recv, &rb);
+  if (emitted_no_method(past_open_parens(rb.p ? rb.p : ""))) {
+    buf_puts(b, rb.p);
+    free(rb.p);
+    return 1;
+  }
+  if (g_pre && g_pre->len > pre_mark) { g_pre->len = pre_mark; g_pre->p[pre_mark] = '\0'; }
+  g_tmp = saved_tmp;
+  free(rb.p);
+  buf_puts(b, "({ ");
+  int tp2 = hold_operand(c, recv, TY_POLY, 1, ++g_tmp, 1, " ", b);
+  buf_printf(b, "%s(_t%d, ", pf, tp2);
+  emit_boxed(c, arg0, b); buf_puts(b, "); })");
+  return 1;
+}
+
 static int emit_array_arith_call(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
@@ -16600,700 +16910,121 @@ static int emit_array_arith_call(Compiler *c, int id, Buf *b) {
   TyKind a0 = argc >= 1 ? repr_as_ty(c, argv[0]) : TY_UNKNOWN;
   Repr rr = repr_of(c, id);
   TyKind res = rr.as_ty;
-  /* Array#* (repeat): arr * n  ->  new array with elements repeated n times.
-     An Integer count is emitted via emit_int_expr, which unboxes a promote-widened
-     poly count (a Float one goes through emit_array_repeat_count), so accept TY_POLY as well as TY_INT -- otherwise `arr * n`
-     with a poly `n` falls through to sp_poly_mul (arithmetic) and yields 0. */
   if (recv >= 0 && argc == 1 && sp_streq(name, "*") && (ty_is_array(rt) || rt == TY_POLY_ARRAY) &&
-      ty_is_object(a0) && res == TY_STRING) {
-    const char *k = rt == TY_POLY_ARRAY ? "Poly" : array_kind(rt);
-    Buf rb;
-    int ch = hold_recv_open(c, recv, rt, b, &rb);
-    buf_printf(b, "sp_%sArray_join(%s, ", k ? k : "Str", rb.p); free(rb.p);
-    emit_str_expr(c, argv[0], b); buf_puts(b, ")");
-    if (ch) buf_puts(b, "; })");
+      emit_array_repeat_call(c, recv, argv[0], rt, a0, res, b))
     return 1;
-  }
-  if (recv >= 0 && argc == 1 && sp_streq(name, "*") && (ty_is_array(rt) || rt == TY_POLY_ARRAY) &&
-      (ty_is_int_or_float(a0) || a0 == TY_BIGINT || repr_of(c, argv[0]).kind == RK_BOXED || ty_is_object(a0))) {
-    int ta = ++g_tmp, tn = ++g_tmp, tr = ++g_tmp, ti = ++g_tmp, tj = ++g_tmp;
-    if (rt == TY_POLY_ARRAY) {
-      buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_PolyArray", recv, ta, " ", b);
-      buf_printf(b, "sp_int _t%d = ", tn); emit_array_repeat_count(c, argv[0], b);
-      emit_array_repeat_chk(c, argv[0], tn, ta, b);
-      buf_printf(b, " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);"
-                    " for (sp_int _t%d = 0; _t%d < _t%d; _t%d++)"
-                    " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
-                    " sp_PolyArray_push(_t%d, _t%d->data[_t%d]); _t%d; })",
-                 tr, tr,
-                 ti, ti, tn, ti,
-                 tj, tj, ta, tj,
-                 tr, ta, tj, tr);
-    }
-    else {
-      const char *k = array_kind(rt);
-      /* Only IntArray has a start offset; Float/StrArray index directly. */
-      int has_start = (rt == TY_INT_ARRAY);
-      buf_printf(b, "({ sp_%sArray *_t%d = ", k, ta); emit_expr(c, recv, b);
-      buf_printf(b, "; SP_GC_ROOT(_t%d); sp_int _t%d = ", ta, tn); emit_array_repeat_count(c, argv[0], b);
-      /* the repeated elements carry the receiver's nils, unless it is a
-         literal that cannot hold one (`[0] * 8192`) */
-      char nf[64] = "";
-      if ((ty_is_num_array(rt)) && !typed_array_lit_flag_free(c, recv)) {
-        /* each element copied with its nil */
-        emit_array_repeat_chk(c, argv[0], tn, ta, b);
-        buf_printf(b, " sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d);"
-                      " for (sp_int _t%d = 0; _t%d < _t%d; _t%d++)"
-                      " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
-                      " sp_%sArray_push_o(_t%d, sp_%sArray_oget(_t%d, _t%d)); _t%d; })",
-                   k, tr, k, tr,
-                   ti, ti, tn, ti,
-                   tj, tj, ta, tj,
-                   k, tr, k, ta, tj, tr);
-      }
-      else if (has_start) {
-        emit_array_repeat_chk(c, argv[0], tn, ta, b);
-        buf_printf(b, " sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d);"
-                      " for (sp_int _t%d = 0; _t%d < _t%d; _t%d++)"
-                      " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
-                      " sp_%sArray_push(_t%d, _t%d->data[_t%d->start + _t%d]);%s _t%d; })",
-                   k, tr, k, tr,
-                   ti, ti, tn, ti,
-                   tj, tj, ta, tj,
-                   k, tr, ta, ta, tj, nf, tr);
-      }
-      else {
-        emit_array_repeat_chk(c, argv[0], tn, ta, b);
-        buf_printf(b, " sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d);"
-                      " for (sp_int _t%d = 0; _t%d < _t%d; _t%d++)"
-                      " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
-                      " sp_%sArray_push%s(_t%d, _t%d->data[_t%d]);%s _t%d; })",
-                   k, tr, k, tr,
-                   ti, ti, tn, ti,
-                   tj, tj, ta, tj,
-                   k, typed_elem_store_sfx(rt), tr, ta, tj, nf, tr);
-      }
-    }
+  if (recv >= 0 && argc == 1 && (rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL || rt == TY_BIGINT) &&
+      ty_is_object(a0) && is_arith_op(name) && emit_arith_coerce_call(c, id, name, recv, argv[0], a0, b))
     return 1;
-  }
-
-  if (recv >= 0 && argc == 1 && sp_streq(name, "*") && (ty_is_array(rt) || rt == TY_POLY_ARRAY) &&
-      array_times_type_error(a0)) {
-    /* the operands are evaluated inside the raise's message argument, so
-       the text leads with the raise (text_diverges) */
-    buf_puts(b, "({ sp_raise_cls(\"TypeError\", ({ (void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "); (void)(");
-    emit_expr_for_effect(c, argv[0], b);
-    buf_printf(b, "); \"%s\"; })); %s; })",
-               array_times_type_error(a0), raise_tail_value_c(c, res));
-    return 1;
-  }
-
-  /* Numeric coerce protocol: `recv <op> arg` where recv is a builtin numeric
-     and arg is a user object defining coerce. Rational and Bignum take the
-     same route as Integer and Float -- leaving them out made
-     `Rational(3, 2) * money` an "unsupported arithmetic" abort that took the
-     whole program down, even behind a rescue (#3489). CRuby asks the
-     object to coerce: `a, b = arg.coerce(recv)` then computes `a.<op>(b)`. The
-     standard `coerce` returns a pair of the object's own class, so dispatch the
-     op on that class with both pair elements. */
-  if (recv >= 0 && argc == 1 &&
-      (rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL || rt == TY_BIGINT) &&
-      ty_is_object(a0) && is_arith_op(name)) {
-    int acls = ty_object_class(a0);
-    MethodLookup ml = { .def_class = -1 };
-    MethodLookup coerce_ml = { .def_class = -1 };
-    int coerce_mi = cplan_implied_target(c, id, argv[0], acls, "coerce", 0, &coerce_ml);
-    int op_mi = call_target(c, id, acls, name, 0, &ml);
-    if (coerce_mi >= 0 && op_mi >= 0 && conv_takes_one_arg(c, coerce_mi)) {
-      int tp = ++g_tmp;
-      /* the coercing object is coerce's self; the numeric receiver, boxed,
-         its `other`, and a parameter after that takes its default
-         (conv_takes_one_arg admits none that reads self) */
-      Buf selfb = expr_buf(c, argv[0]), other = {0}, apre = {0}, args = {0};
-      emit_boxed(c, recv, &other);
-      const char *ot = other.p ? other.p : "sp_box_nil()";
-      char raise[640] = {0};
-      emit_arm_args_text(c, coerce_mi, selfb.p, &ot, 1, &apre, &args, NULL, raise, sizeof raise);
-      buf_puts(b, "({ ");
-      buf_drain_to(&apre, b);
-      buf_printf(b, "sp_PolyArray *_t%d = %s(%s%s); SP_GC_ROOT(_t%d); ", tp,
-                 mc_method(c, &c->scopes[coerce_mi]), selfb.p ? selfb.p : "", args.p ? args.p : "", tp);
-      free(selfb.p); free(other.p); free(args.p);
-      /* a = pair[0] (the coercing class); dispatch a.<op>(b). */
-      buf_printf(b, "%s((sp_%s *)_t%d->data[0].v.p, ",
-                 mc_method(c, &c->scopes[op_mi]), c->classes[ml.def_class].c_name, tp);
-      /* b = pair[1], coerced to the op method's first parameter type. */
-      TyKind pt = TY_POLY;
-      int pt_h = 0;
-      if (c->scopes[op_mi].nparams > 0) {
-        LocalVar *pv = scope_local(&c->scopes[op_mi], c->scopes[op_mi].pnames[0]);
-        if (pv) { Repr pr = repr_of_slot(c, pv); pt = pr.as_ty; pt_h = pr.handle; }
-      }
-      char pair1[64]; snprintf(pair1, sizeof pair1, "_t%d->data[1]", tp);
-      if (ty_is_object(pt))
-        buf_printf(b, "(sp_%s *)_t%d->data[1].v.p", c->classes[ty_object_class(pt)].c_name, tp);
-      else if (ty_is_untyped(pt))
-        buf_puts(b, pair1);
-      else
-        emit_unbox_repr(c, repr_rendered(c, pt, pt_h), pair1, b);
-      buf_puts(b, "); })");
-      return 1;
-    }
-  }
-
-  /* `[] + x` / `x - []`: an empty array literal operand leaves the expression
-     UNKNOWN-typed, so `+`/`-` would land in the scalar-arith path though it is
-     really an Array concat/difference. Defer to the array-call path. */
-  if ((is_add_sub(name)) && argc == 1) {
-    int re = nt_kind(nt, recv) == NK_ArrayNode &&
-             ({ int _n = 0; nt_arr(nt, recv, "elements", &_n); _n == 0; });
-    int ae = nt_kind(nt, argv[0]) == NK_ArrayNode &&
-             ({ int _n = 0; nt_arr(nt, argv[0], "elements", &_n); _n == 0; });
+  /* `[] + x` / `x - []`: defer empty array literal operands to array-call path. */
+  if (is_add_sub(name) && argc == 1) {
+    int re = nt_kind(nt, recv) == NK_ArrayNode && ({ int _n = 0; nt_arr(nt, recv, "elements", &_n); _n == 0; });
+    int ae = nt_kind(nt, argv[0]) == NK_ArrayNode && ({ int _n = 0; nt_arr(nt, argv[0], "elements", &_n); _n == 0; });
     if (re || ae) return 0;
   }
-
-  /* A String Range's % is its step: the row labels the Enumerator `%(n)`. Ahead
-     of the numeric arms, which would read a Float stride as Float arithmetic. */
   if (rt == TY_STR_RANGE && recv >= 0 && emit_builtin_op_tmp(c, id, recv, rt, name, ++g_tmp, b)) return 1;
-
-  /* An Integer's or a Float's div, modulo, divmod, pow, ceildiv, fdiv, quo or
-     remainder given an object or a builtin value with no #coerce: CRuby's coerce
-     failure, which names the object's class; its #to_int is not asked */
   if (recv >= 0 && argc == 1 && (rt == TY_INT || rt == TY_FLOAT) && !repr_of(c, recv).big &&
       (num_arg_cannot_coerce(c, id, argv[0]) || num_arg_plain_no_coerce(c, argv[0])) &&
       (sp_streq(name, "div") || sp_streq(name, "modulo") || sp_streq(name, "divmod") || sp_streq(name, "fdiv") ||
        sp_streq(name, "remainder") || sp_streq(name, "quo") ||
        (rt == TY_INT && (sp_streq(name, "pow") || sp_streq(name, "ceildiv"))))) {
     const char *into = rt == TY_INT ? "Integer" : "Float";
-    Repr rr = repr_of(c, id);
     if (rr.kind == RK_BOXED) {
       int ta = ++g_tmp;
       buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
       buf_printf(b, "); sp_RbVal _t%d = ", ta); emit_boxed(c, argv[0], b);
       buf_printf(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s can't be coerced into %s\", sp_cmperr_desc(_t%d))); sp_box_nil(); })", into, ta);
+    } else {
+      emit_coerce_type_error(c, recv, argv[0], into, c_type_name(rr.as_ty) ? c_type_name(rr.as_ty) : "sp_int", b);
     }
-    else emit_coerce_type_error(c, recv, argv[0], into, c_type_name(rr.as_ty) ? c_type_name(rr.as_ty) : "sp_int", b);
     return 1;
   }
-  if (recv >= 0 && argc == 1 && !ty_is_object(rt) && !ty_is_array(rt) &&
-      int_arith_fn(name)) {
-    /* An Integer/Bignum arith op coerces its argument via coerce/to_int; a
-       String/Symbol/Array/Hash/nil/bool/Range has neither, so CRuby raises
-       "X can't be coerced into Integer" rather than aborting compilation
-       (#2471). Numeric args (int/float/bigint/rational/complex) fall through
-       to the real arithmetic below. */
-    if ((rt == TY_INT || rt == TY_BIGINT) && is_arith_op(name)) {
-      TyKind at9 = repr_as_ty(c, argv[0]);
-      const char *cn9 =
-        at9 == TY_STRING ? "String" :
-        at9 == TY_NIL ? "nil" : ty_is_array(at9) ? "Array" :
-        ty_is_hash(at9) ? "Hash" : at9 == TY_RANGE ? "Range" : NULL;
-      /* a Symbol is named by inspect, as nil and the booleans are:
-         ":a can't be coerced into Integer" */
-      if (at9 == TY_SYMBOL) {
-        int ts9 = ++g_tmp;
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
-        buf_printf(b, "); sp_RbVal _t%d = ", ts9); emit_boxed(c, argv[0], b);
-        buf_printf(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s can't be coerced into Integer\", "
-                      "sp_cmperr_desc(_t%d))); (sp_int)0; })", ts9);
-        return 1;
-      }
-      if (at9 == TY_BOOL) {
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
-        buf_puts(b, "); sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Integer\", (");
-        emit_expr(c, argv[0], b);
-        buf_puts(b, ") ? \"true\" : \"false\")); (sp_int)0; })");
-        return 1;
-      }
-      if (cn9) {
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "); (void)(");
-        emit_expr_for_effect(c, argv[0], b);
-        buf_printf(b, "); sp_raise_cls(\"TypeError\", \"%s can't be coerced into Integer\"); (sp_int)0; })", cn9);
-        return 1;
-      }
-      /* an object of a class with no #coerce (the call plan's answer, as
-         inference asks it): named by its class, as CRuby's rb_num_coerce
-         names it */
-      if (num_arg_cannot_coerce(c, id, argv[0])) { emit_coerce_type_error(c, recv, argv[0], "Integer", "sp_int", b); return 1; }
-    }
-    /* the same coercion rule on the Float side, which had no guard at all:
-       `1.5 + nil` evaluated to nil and `1.5 + "s"` emitted double + char *
-       (#3645) */
-    if (rt == TY_FLOAT && is_arith_op(name)) {
-      TyKind at8 = repr_as_ty(c, argv[0]);
-      const char *cn8 =
-        at8 == TY_STRING ? "String" : at8 == TY_NIL ? "nil" :
-        ty_is_array(at8) ? "Array" : ty_is_hash(at8) ? "Hash" :
-        at8 == TY_RANGE ? "Range" : NULL;
-      if (at8 == TY_BOOL) {
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
-        buf_puts(b, "); sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Float\", (");
-        emit_expr(c, argv[0], b);
-        buf_puts(b, ") ? \"true\" : \"false\")); (sp_float)0; })");
-        return 1;
-      }
-      if (at8 == TY_SYMBOL) {
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
-        buf_puts(b, "); sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Float\", sp_sym_inspect(");
-        emit_expr(c, argv[0], b);
-        buf_puts(b, "))); (sp_float)0; })");
-        return 1;
-      }
-      if (cn8) {
-        buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "); (void)(");
-        emit_expr_for_effect(c, argv[0], b);
-        buf_printf(b, "); sp_raise_cls(\"TypeError\", \"%s can't be coerced into Float\"); (sp_float)0; })", cn8);
-        return 1;
-      }
-      if (num_arg_cannot_coerce(c, id, argv[0])) { emit_coerce_type_error(c, recv, argv[0], "Float", "sp_float", b); return 1; }
-    }
-    if (rt == TY_STRING && sp_streq(name, "+")) {
-      int boxed = repr_of(c, id).kind == RK_BOXED;
-      if (boxed) buf_puts(b, "sp_box_str_new(");
-      emit_string_add_bytes(c, recv, argv[0], b);
-      if (boxed) buf_puts(b, ")");
-      return 1;
-    }
-    if (rt == TY_STRING && sp_streq(name, "*")) {
-      buf_puts(b, "sp_str_repeat(");
-      /* (one representation: the receiver of either face, as bytes) */
-      emit_str_expr(c, recv, b);
-      buf_puts(b, ", ");
-      emit_int_expr(c, argv[0], b);   /* "ab" * nil is CRuby's TypeError, not "" */
-      buf_puts(b, ")");
-      return 1;
-    }
-    if (res == TY_BIGINT) {
-      /* ** takes an int64 exponent, not a bigint; bigint_arith_fn doesn't map
-         it, so emit it directly. The bigint shifts used to ride this arm too,
-         but their shift amount was emitted raw, so a poly count cast an
-         sp_RbVal to int64_t and the C did not build (#4536); they now decline
-         the gate above (int_arith_fn has no shifts) and take emit_call's
-         dedicated bignum-shift arm, which converts the count (emit_int_expr)
-         and roots the receiver across its evaluation. */
-      /* (each operand rooted across the evaluation of the other) */
-      if (sp_streq(name, "**") && repr_as_ty(c, argv[0]) == TY_BIGINT) {
-        int tr = ++g_tmp, te = ++g_tmp;
-        buf_printf(b, "({ sp_Bigint *_t%d = ", tr);
-        emit_bigint_operand(c, recv, b);
-        buf_printf(b, "; SP_GC_ROOT(_t%d); sp_Bigint *_t%d = ", tr, te);
-        emit_bigint_operand(c, argv[0], b);
-        buf_printf(b, "; SP_GC_ROOT(_t%d); sp_bigint_pow_big(_t%d, _t%d); })", te, tr, te);
-        return 1;
-      }
-      if (sp_streq(name, "**")) {
-        buf_puts(b, "sp_bigint_pow(");
-        emit_bigint_operand(c, recv, b);
-        /* emit_int_expr converts a poly or Bignum exponent and raises CRuby's
-           TypeError for nil/bool; the cast keeps the operand int64 where
-           sp_int is narrower (wasm32) */
-        buf_puts(b, ", (int64_t)(");
-        emit_int_expr(c, argv[0], b);
-        buf_puts(b, "))");
-        return 1;
-      }
-      const char *bfn = bigint_arith_fn(name);
-      if (bfn) {
-        char open[48];
-        snprintf(open, sizeof open, "%s(", bfn);
-        emit_bigint_call_held(c, open, (int[]){ recv, argv[0] }, 2, emit_bigint_operand, 1, ")", b);
-        return 1;
-      }
-    }
-    /* an int `**` the inference typed boxed (infer_int_pow_type: under
-       --int-overflow=promote one it could not prove exact, in any mode one
-       whose run-time exponent may be negative) is sp_poly_pow: it promotes
-       past the word, answers a Rational for a negative exponent and boxes the
-       rest. Keyed on the node's representation, as `<<` is, so the two halves
-       of the compiler cannot drift; the re-derivation below would otherwise
-       hand the pair back to the raising int helper. The receiver boxes its
-       nil as nil, which has no `**`. */
-    if (is_pow_op(name) && (rt == TY_INT || (rt == TY_BIGINT && sp_streq(name, "**"))) && rr.kind == RK_BOXED) {
-      buf_puts(b, "sp_poly_pow_recv("); emit_boxed(c, recv, b);
-      buf_puts(b, ", "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-      return 1;
-    }
-    /* the same for an int `+`, `-`, `*` the inference typed poly under
-       promote (#4681): sp_poly_add / sub / mul promote past the word */
-    if (g_promote_mode && rt == TY_INT && a0 == TY_INT && rr.kind == RK_BOXED &&
-        (is_add_sub_mul(name) || sp_streq(name, "/") || sp_streq(name, "div"))) {
-      /* `/` and `div` too: -2**63 / -1 promotes to the Bignum (the
-         inference types the quotient poly unless the divisor is a constant
-         other than -1) */
-      buf_printf(b, "sp_poly_%s(", sp_streq(name, "+") ? "add" : sp_streq(name, "-") ? "sub" : sp_streq(name, "*") ? "mul"
-                                  : sp_streq(name, "/") ? "div" : "div_m");
-      emit_boxed(c, recv, b); buf_puts(b, ", "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-      return 1;
-    }
-    /* `+`, `-`, `*` or `/` on a value whose class has none (an Exception, a
-       Range, a Regexp, a Proc): CRuby's NoMethodError where the call runs,
-       whatever the operand. The Float operand of an operator on a Hash, a
-       Symbol, nil, true or false, and of one a String has none of, too: the
-       Float arms below read any receiver as a number, `h * 1.0` in the arm
-       an `h.is_a?(Float)` does not take among them */
-    int no_op = argc == 1 && (is_add_sub_mul(name) || sp_streq(name, "/")) &&
-        (rt == TY_EXCEPTION || rt == TY_RANGE || rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE ||
-         rt == TY_REGEX || rt == TY_PROC) &&
-        !user_defines_or_reads(c, name);
-    if (argc == 1 && a0 == TY_FLOAT && is_arith_op(name) &&
-        (ty_is_hash(rt) || rt == TY_SYMBOL || rt == TY_NIL || rt == TY_BOOL || rt == TY_EXCEPTION || rt == TY_RANGE ||
-         rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE || rt == TY_REGEX || rt == TY_PROC ||
-         (rt == TY_STRING && (sp_streq(name, "-") || sp_streq(name, "/") || sp_streq(name, "**")))) &&
-        comp_builtin_kind_reopen_mi(c, id, rt, name) < 0) no_op = 1;
-    if (no_op) {
-      int tr = ++g_tmp, ta = ++g_tmp;
-      buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tr, " ", b);
-      emit_root_boxed_node(c, argv[0], ta, " ", b);
-      buf_printf(b, "sp_raise_nomethod(sp_nomethod_msg_args(\"%s\", _t%d, 1, &_t%d)); %s; })", name, tr, ta, raise_tail_value_node(c, id));
-      return 1;
-    }
-    /* Re-derive result type when cache may be stale due to block-param widening */
-    TyKind eff_res = res;
-    /* (not by a Complex: a real number's % by one is boxed, its raise) */
-    if (!ty_is_numeric(eff_res) && a0 != TY_COMPLEX) {
-      if (rt == TY_FLOAT || a0 == TY_FLOAT) eff_res = TY_FLOAT;
-      else if (rt == TY_INT && (a0 == TY_INT || a0 == TY_UNKNOWN)) eff_res = TY_INT;
-    }
-    if (eff_res == TY_INT) {
-      int isdivmod = is_div_or_mod(name);
-      /* `a[i] + j % u`: the right operand, a value with no side effect and
-         no nil, runs first, into its own temp. A nil element raises only at
-         the operator, after the right operand ran (CRuby reads a[i], runs
-         j % u, then calls +), which the checked read in front of it did
-         not keep; and computed ahead of the read's branch, the right
-         operand is no part of the store-to-load chain through the element
-         (clang folded its extension into the overflow-checked add there) */
-      NodeKind rk0 = recv >= 0 ? nt_kind(c->nt, recv) : NK_NONE;
-      NodeKind ak0 = nt_kind(c->nt, argv[0]);
-      if (rk0 == NK_CallNode && nt_name_is(c->nt, recv, SYM_AREF) &&
-          repr_as_ty(c, nt_ref(c->nt, recv, "receiver")) == TY_INT_ARRAY &&
-          ak0 != NK_IntegerNode && ak0 != NK_LocalVariableReadNode &&
-          !subtree_has_side_effect(c, argv[0]) &&
-          (isdivmod || !(oint_kind(repr_as_ty(c, argv[0])) && cmp_operand_may_be_nil(c, argv[0])))) {
-        int trr = ++g_tmp;
-        buf_printf(b, "({ sp_int _t%d = ", trr);
-        if (isdivmod) emit_int_divisor(c, argv[0], b); else emit_scalar_operand(c, argv[0], "0", b);
-        buf_puts(b, "; ");
-        emit_int_divmod_open(c, id, name, int_arith_fn(name), argv[0], b);
-        emit_scalar_operand_op(c, recv, name, b);
-        buf_printf(b, ", _t%d); })", trr);
-        return 1;
-      }
-      /* (a divisor that may be 0 raises with its frame) */
-      emit_int_divmod_open(c, id, name, int_arith_fn(name), argv[0], b);
-      /* a receiver that can be nil raises NoMethodError naming the operator;
-         a nil right operand the coercion TypeError */
-      emit_scalar_operand_op(c, recv, name, b); buf_puts(b, ", ");
-      if (isdivmod) emit_int_divisor(c, argv[0], b);
-      else if (oint_kind(repr_as_ty(c, argv[0])) && cmp_operand_may_be_nil(c, argv[0])) {
-        emit_oint_unwrap_ck(c, argv[0], TY_INT, g_ck_opnd, b);
-      }
-      else emit_scalar_operand(c, argv[0], "0", b);
-      buf_puts(b, ")");
-      return 1;
-    }
-    if (eff_res == TY_FLOAT && sp_streq(name, "**") && rt != TY_TIME) {
-      Repr a0r = repr_of(c, argc > 0 ? argv[0] : -1);
-      TyKind at0 = a0r.as_ty;
-      /* sp_float_pow raises loudly where CRuby would promote to a Complex
-         (negative base, fractional exponent) instead of returning NaN */
-      if (emit_float_op_nil_in_order(c, recv, argc > 0 ? argv[0] : -1, rt, "**", rt == TY_INT ? "sp_int_pow_float_d" : "sp_float_pow",
-                                     "the receiver of a Float `**`", b)) return 1;
-      /* (an Integer base: sp_int_pow_float, CRuby's fix_pow) */
-      buf_puts(b, rt == TY_INT ? "sp_int_pow_float(" : "sp_float_pow(");
-      if (rt == TY_INT) { buf_puts(b, "(sp_int)("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-      else if (rt == TY_BIGINT) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-      else emit_coerce(c, recv, TY_FLOAT, CO_HOLD, "the receiver of a Float `**`", b);
-      buf_puts(b, ", ");
-      if (at0 == TY_INT) { buf_puts(b, "(sp_float)("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      else if (a0r.big) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      else emit_float_operand_in(c, argv[0], rt == TY_FLOAT ? "Float" : "Integer", b);
-      buf_puts(b, ")");
-      return 1;
-    }
-    if (eff_res == TY_FLOAT && sp_streq(name, "%") && rt != TY_TIME && argc == 1) {
-      Repr a0r = repr_of(c, argv[0]);
-      TyKind at0 = a0r.as_ty;
-      /* an integer zero divisor raises (5.0 % 0), a float one is NaN (5.0 % 0.0):
-         route the int-divisor form through the checking helper. */
-      const char *fmodfn = at0 == TY_INT ? "sp_fmod_intdiv" : "sp_fmod";
-      if (emit_float_op_nil_in_order(c, recv, argv[0], rt, "%", fmodfn, "the receiver of a Float `%`", b)) return 1;
-      buf_printf(b, "%s(", fmodfn);
-      if (rt == TY_INT) { buf_puts(b, "(sp_float)("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-      else if (rt == TY_BIGINT) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-      else emit_coerce(c, recv, TY_FLOAT, CO_HOLD, "the receiver of a Float `%`", b);
-      buf_puts(b, ", ");
-      if (a0r.big) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      else emit_float_operand_in(c, argv[0], rt == TY_FLOAT ? "Float" : "Integer", b);
-      buf_puts(b, ")");
-      return 1;
-    }
-    if (eff_res == TY_FLOAT && rt != TY_TIME && !sp_streq(name, "%") && !sp_streq(name, "**")) {
-      /* An INTEGER operand is spelled as a double. The result is a float
-         division either way -- C promotes it -- but with the divisor left an
-         integer constant, `1.0 / 0` folds to gcc's -Wdiv-by-zero and the build
-         stopped, where Ruby (and the same expression written `1.0 / 0.0`, or
-         with a variable divisor) answers Infinity. */
-      /* A BIGNUM operand converts to double, the same reading the comparison
-         path (emit_float_bigint_cmp) and the runtime's sp_poly_cmp give the
-         pair; left raw it was a C pointer in a float expression and the
-         build stopped (a promoted accumulator meeting `+ 1.0`). */
-      TyKind lft9 = repr_as_ty(c, recv), rgt9 = repr_as_ty(c, argv[0]);
-      /* An Integer operand beside a Float is converted to a double, where its
-         nil is only a number (`nil + 1.0` answered -9.223372036854776e+18),
-         and with an Integer on the left a nil on the right is Integer#+'s
-         coercion failure, not Float#+'s. Both sides keep their own kind,
-         tested each for its own nil. */
-      int lin = lft9 == TY_INT && cmp_operand_may_be_nil(c, recv);
-      int rin = rgt9 == TY_INT && cmp_operand_may_be_nil(c, argv[0]);
-      int lfn = lft9 == TY_FLOAT && cmp_operand_may_be_nil(c, recv);
-      int rfn = rgt9 == TY_FLOAT && cmp_operand_may_be_nil(c, argv[0]);
-      if (lin || rin || (lft9 == TY_INT && rfn)) {
-        /* each side that may be nil is unwrapped as it is read: the left as
-           the operator's receiver (NoMethodError for nil), the right as its
-           operand (the left class's coercion failure) */
-        int tm = ++g_tmp;
-        char lv[32], rv[32];
-        snprintf(lv, sizeof lv, "_t%d", tm);
-        snprintf(rv, sizeof rv, "_t%d_r", tm);
-        Buf ap = {0}, av = {0};
-        if (rin || rfn) {
-          Buf ov; memset(&ov, 0, sizeof ov);
-          Buf *svp = g_pre; g_pre = &ap;
-          /* the same class on both sides: the element read may unwrap
-             itself (sp_*Array_get_opnd) */
-          if (rgt9 == lft9) emit_oint_unwrap_ck(c, argv[0], rgt9, g_ck_opnd, &av);
-          else emit_oint_expr(c, argv[0], rgt9, &ov);
-          g_pre = svp;
-          /* nil coerced into the LEFT operand's class: an Integer receiver
-             says "into Integer" for a nil Float as for a nil Integer */
-          if (rgt9 == lft9) { }
-          else if (rgt9 == TY_FLOAT && lft9 == TY_INT) buf_printf(&av, "sp_ofloat_opnd_in(%s, \"Integer\")", ov.p ? ov.p : "");
-          else if (rgt9 == TY_INT && lft9 == TY_FLOAT) buf_printf(&av, "sp_oint_opnd_in(%s, \"Float\")", ov.p ? ov.p : "");
-          else buf_printf(&av, "%s(%s)", rgt9 == TY_INT ? "sp_oint_opnd" : "sp_ofloat_opnd", ov.p ? ov.p : "");
-          free(ov.p);
-        }
-        else emit_split_pre(c, argv[0], emit_float_operand_expr, &ap, &av);
-        buf_puts(b, "({ "); emit_ctype(c, lft9, b); buf_printf(b, " %s = ", lv);
-        if (lin || lfn) {
-          buf_printf(b, "%s(", lft9 == TY_INT ? "sp_oint_val" : "sp_ofloat_val");
-          emit_oint_expr(c, recv, lft9, b); buf_printf(b, ", \"%s\")", name);
-        }
-        else emit_scalar_operand(c, recv, "SP_FLT(0.0)", b);
-        buf_printf(b, "; %s", ap.p ? ap.p : ""); emit_ctype(c, rgt9, b);
-        buf_printf(b, " %s = %s", rv, av.p ? av.p : "0");
-        free(ap.p); free(av.p);
-        buf_puts(b, "; ");
-        buf_printf(b, "%s%s%s %s %s%s%s; })",
-                   lft9 == TY_INT ? "(sp_float)" : lft9 == TY_BIGINT ? "sp_bigint_to_double(" : "", lv,
-                   lft9 == TY_BIGINT ? ")" : "", name,
-                   rgt9 == TY_INT ? "(sp_float)" : rgt9 == TY_BIGINT ? "sp_bigint_to_double(" : "", rv,
-                   rgt9 == TY_BIGINT ? ")" : "");
-        return 1;
-      }
-      /* A Float operand that can be nil (its oint's nil flag) is tested
-         first, as every int helper tests the oint's flag; only where the
-         #3505 marking says the slot can hold it. */
-      /* An element of a Float array the loop holds the header of reads
-         nil-free in range and raises on a nil outside it (emit_nilfree_operand),
-         as op-assign does: the up-front test of both operands cost a
-         Float-array loop over 2x against `a[i] += x`. */
-      Buf lnf = {0}, rnf = {0};
-      if (lfn && emit_nilfree_operand(c, recv, name, 1, NULL, &lnf)) lfn = 0;
-      if (rfn && emit_nilfree_operand(c, argv[0], name, 0, NULL, &rnf)) rfn = 0;
-      /* an operand that may be nil is unwrapped where it is read: the
-         receiver with NoMethodError, the operand with the comparison's
-         ArgumentError (sp_ofloat_cmp_opnd) */
-      buf_puts(b, "(");
-      if (lft9 == TY_INT) buf_puts(b, "(sp_float)(");
-      else if (lft9 == TY_BIGINT) buf_puts(b, "sp_bigint_to_double(");
-      if (lnf.p) buf_puts(b, lnf.p);
-      else if (lfn) { buf_puts(b, "sp_ofloat_val("); emit_oint_expr(c, recv, TY_FLOAT, b); buf_printf(b, ", \"%s\")", name); }
-      else emit_scalar_operand(c, recv, "SP_FLT(0.0)", b);
-      if (lft9 == TY_INT || lft9 == TY_BIGINT) buf_puts(b, ")");
-      buf_printf(b, " %s ", name);
-      if (rgt9 == TY_INT) buf_puts(b, "(sp_float)(");
-      else if (rgt9 == TY_BIGINT) buf_puts(b, "sp_bigint_to_double(");
-      if (rnf.p) buf_puts(b, rnf.p);
-      /* a nil right operand: a comparison's ArgumentError, an arithmetic's TypeError */
-      else if (rfn && is_arith_op(name) && lft9 == TY_INT) { buf_puts(b, "sp_ofloat_opnd_in("); emit_oint_expr(c, argv[0], TY_FLOAT, b); buf_puts(b, ", \"Integer\")"); }
-      else if (rfn && is_arith_op(name)) { buf_puts(b, "sp_ofloat_opnd("); emit_oint_expr(c, argv[0], TY_FLOAT, b); buf_puts(b, ")"); }
-      else if (rfn) { buf_puts(b, "sp_ofloat_cmp_opnd("); emit_oint_expr(c, argv[0], TY_FLOAT, b); buf_printf(b, ", \"%s\", \"Float\")", name); }
-      else emit_scalar_operand(c, argv[0], "SP_FLT(0.0)", b);
-      if (rgt9 == TY_INT || rgt9 == TY_BIGINT) buf_puts(b, ")");
-      buf_puts(b, ")");
-      free(lnf.p); free(rnf.p);
-      return 1;
-    }
-    /* Time + int/float, Time - int/float, Time - Time */
-    if (rt == TY_TIME && (is_add_sub(name))) {
-      Repr ar = repr_of(c, argc > 0 ? argv[0] : -1);
-      TyKind at = argc > 0 ? ar.as_ty : TY_UNKNOWN;
-      int tt = ++g_tmp, tu = ++g_tmp;
-      if (sp_streq(name, "-") && (at == TY_TIME || comp_ty_is_timesub(c, at))) {
-        /* Time - Time -> Float (a Time subclass instance starts with its Time) */
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; SP_TIME_TMP(_t%d) = (sp_Time *)(", tu); emit_expr(c, argv[0], b);
-        buf_printf(b, "); sp_time_sub_t(_t%d, _t%d); })", tt, tu);
-      }
-      else if (argc > 0 && time_num_object(c, argv[0])) {
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_time_shift_obj(_t%d, ", tt); emit_boxed(c, argv[0], b);
-        buf_printf(b, ", %d); })", is_minus_op(name) ? 1 : 0);
-      }
-      else if (is_minus_op(name) && ar.kind == RK_BOXED) {
-        /* Time - poly: a Time held there gives the Float duration (#2456), a
-           number of the tower an earlier Time, anything else a TypeError --
-           the boxed subtraction's own Time arm, answering boxed. The operand
-           may be a fresh box, so it is rooted across the receiver's box. */
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_RbVal _t%d = ", tu); emit_time_num_boxed(c, argv[0], b);
-        buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_sub(sp_box_time(_t%d), _t%d); })", tu, tt, tu);
-      }
-      else if (ar.kind == RK_BOXED) {
-        /* Time + poly: the boxed addition's Time arm, which takes any real
-           number of the tower (a Rational's fraction of a second included)
-           and raises TypeError for anything else. Read as an Integer, a
-           boxed Rational(3, 4) shifted the Time by 0 seconds. */
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_RbVal _t%d = ", tu); emit_time_num_boxed(c, argv[0], b);
-        buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_as_time_chk(sp_poly_add(sp_box_time(_t%d), _t%d)); })", tu, tt, tu);
-      }
-      else if (at == TY_FLOAT) {
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_float _t%d = ", tu); emit_expr(c, argv[0], b);
-        if (sp_streq(name, "+"))
-          buf_printf(b, "; sp_time_add_f(_t%d, _t%d); })", tt, tu);
-        else
-          buf_printf(b, "; sp_time_add_f(_t%d, -_t%d); })", tt, tu);
-      }
-      else if (at == TY_RATIONAL) {
-        /* Time +/- Rational: the whole seconds and the nanoseconds the
-           fraction falls on, exactly (sp_time_add_rat), not through a Float,
-           which fell a nanosecond short */
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_Rational _t%d = ", tu); emit_expr(c, argv[0], b);
-        buf_printf(b, "; sp_time_add_rat(_t%d, _t%d.num, _t%d.den, %d); })", tt, tu, tu, sp_streq(name, "-") ? 1 : 0);
-      }
-      else if (at == TY_STRING || at == TY_NIL || at == TY_BOOL || at == TY_SYMBOL ||
-               at == TY_TIME || ty_is_array(at) || ty_is_hash(at)) {
-        /* Time shifts by a number of seconds; anything else is CRuby's
-           TypeError, not the operand read as an integer (#3695) */
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_RbVal _t%d = ", tu); emit_boxed(c, argv[0], b);
-        /* Time + Time is CRuby's TypeError; only Time - Time is a duration.
-           Reading the second Time as an integer did not compile (#3865). */
-        buf_printf(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"can't convert %%s into an exact number\", sp_poly_class_name(_t%d))); _t%d; })", tu, tt);
-      }
-      else {
-        buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", tt); emit_expr(c, recv, b);
-        buf_printf(b, "; sp_int _t%d = ", tu); emit_int_expr(c, argv[0], b);
-        if (sp_streq(name, "+"))
-          buf_printf(b, "; sp_time_add_i(_t%d, _t%d); })", tt, tu);
-        else
-          buf_printf(b, "; sp_time_sub_i(_t%d, _t%d); })", tt, tu);
-      }
-      return 1;
-    }
-    /* An operand with no static type (a reader through a slot the fixpoint
-       could not settle) still has a boxed form: do the arithmetic at run time,
-       where the value's real class decides, rather than refusing the whole
-       program (#3781).
-
-       A user object argument to a numeric receiver takes the same route when
-       the coerce path above did not claim it: at run time the object's own
-       #coerce answers, or the TypeError CRuby raises does -- refusing to
-       compile made an ordinary "can't be coerced" into a build failure. */
-    /* (a Bignum with a Rational or a Complex, and either with a Bignum, has no typed form either) */
-    if (recv >= 0 && (rt == TY_UNKNOWN || a0 == TY_UNKNOWN ||
-                      (rt == TY_BIGINT && (a0 == TY_RATIONAL || (a0 == TY_COMPLEX && !sp_streq(name, "**")))) ||
-                      (a0 == TY_BIGINT && (rt == TY_RATIONAL || rt == TY_COMPLEX)) ||
-                      (ty_is_object(a0) &&
-                       (rt == TY_INT || rt == TY_FLOAT || rt == TY_BIGINT || rt == TY_RATIONAL)) ||
-                      /* a Bignum with a Complex, and a real number's % by one: the
-                         boxed tower has the pair */
-                      (rt == TY_BIGINT && a0 == TY_COMPLEX) ||
-                      (rt == TY_BIGINT && a0 == TY_RATIONAL) || (rt == TY_RATIONAL && a0 == TY_BIGINT) ||
-                      ((rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL) && a0 == TY_COMPLEX && sp_streq(name, "%")))) {
-      const char *pf = sp_streq(name, "+") ? "sp_poly_add"
-                     : sp_streq(name, "-") ? "sp_poly_sub"
-                     : sp_streq(name, "*") ? "sp_poly_mul"
-                     : sp_streq(name, "/") ? "sp_poly_div"
-                     : sp_streq(name, "%") ? "sp_poly_mod"
-                     : sp_streq(name, "**") ? poly_pow_fn(repr_has_opt(c, recv) ? TY_POLY : rt) : NULL;
-      if (pf) {
-        /* A receiver that is a missing method's raise (the gate's
-           sp_raise_nomethod token, the value of a call typed as nothing)
-           never answers, so the operator never runs, and CRuby never
-           evaluates the argument: the expression is the receiver's raise.
-           Spelled as that token it is still one where a typed slot stores
-           it (emit_unresolved_coerced_text); held as the operand of the
-           boxed arithmetic it was a statement expression the store took
-           raw, and `missing(...) + "\n" + sb` assigned to a String subclass
-           local did not build. The receiver's text is tried first, and
-           what it hoisted is taken back when it is not the token. */
-        {
-          size_t pre_mark = g_pre ? g_pre->len : 0;
-          int saved_tmp = g_tmp;
-          Buf rb; memset(&rb, 0, sizeof rb);
-          emit_boxed(c, recv, &rb);
-          if (emitted_no_method(past_open_parens(rb.p ? rb.p : ""))) {
-            buf_puts(b, rb.p);
-            free(rb.p);
-            return 1;
-          }
-          if (g_pre && g_pre->len > pre_mark) { g_pre->len = pre_mark; g_pre->p[pre_mark] = '\0'; }
-          g_tmp = saved_tmp;
-          free(rb.p);
-        }
-        int tp2 = ++g_tmp;
-        buf_puts(b, "({ "); tp2 = hold_operand(c, recv, TY_POLY, 1, tp2, 1, " ", b);
-        buf_printf(b, "%s(_t%d, ", pf, tp2);
-        emit_boxed(c, argv[0], b); buf_puts(b, "); })");
-        return 1;
-      }
-    }
-    /* String has no `-`: the general call's missing-method gate raises
-       CRuby's NoMethodError where it runs, after the receiver and the
-       arguments. (A block argument, `s.-(2, &blk)`, which the gate does not
-       evaluate ahead of its raise, keeps the refusal.) */
-    if (rt == TY_STRING && sp_streq(name, "-") && !nt_argv_has(nt, argv, argc, NT_ARG_BLOCK) &&
-        (nt_ref(nt, id, "block") < 0 || nt_kind(nt, nt_ref(nt, id, "block")) != NK_BlockArgumentNode)) return 0;
-    /* A receiver that never answers (a method that only raises, in a class
-       no subclass overrides it for: typed as no value) is run for its raise;
-       the operator and its argument are never reached. */
-    if (recv >= 0 && rt == TY_VOID) {
-      const char *dv = default_value_from_compiler(c, repr_as_ty(c, id));
-      buf_puts(b, "({ "); emit_expr_for_effect(c, recv, b);
-      buf_printf(b, "; %s; })", dv ? dv : "0");
-      return 1;
-    }
-    /* a nil receiver (`nil + 1`, an ivar nothing sets: held as nil) whose
-       call the plan proves raises is the general call's, whose
-       missing-method gate raises CRuby's NoMethodError after the operands,
-       as for `nil.foo`; refusing made such a program a build failure */
-    if (recv >= 0 && repr_as_ty(c, recv) == TY_NIL) {
-      char own[128];
-      if (cplan_unrouted(c, id, own, sizeof own, NULL) == CU_RAISES) return 0;
-    }
-    /* A Rational with an operand that is no number (`1r / "x"`, `r + nil`):
-       CRuby's coerce fails with a TypeError naming the operand, nil, true,
-       false and a Symbol as themselves and the rest by their class */
-    if (recv >= 0 && rt == TY_RATIONAL && argc == 1 &&
-        (sp_streq(name, "+") || sp_streq(name, "-") || sp_streq(name, "*") ||
-         sp_streq(name, "/") || sp_streq(name, "%") || sp_streq(name, "**")) &&
-        (a0 == TY_STRING || a0 == TY_SYMBOL || a0 == TY_NIL || a0 == TY_BOOL ||
-         ty_is_array(a0) || a0 == TY_POLY_ARRAY || ty_is_hash(a0))) {
-      const char *dv = default_value_from_compiler(c, repr_as_ty(c, id));
-      buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
-      buf_puts(b, "); sp_RbVal _cf = "); emit_boxed(c, argv[0], b);
-      buf_puts(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Rational\", sp_cmperr_desc(_cf))); ");
-      buf_printf(b, "%s; })", dv ? dv : "0");
-      return 1;
-    }
-    unsupported(c, id, "arithmetic");
+  if (recv < 0 || argc != 1 || ty_is_object(rt) || ty_is_array(rt) || !int_arith_fn(name)) return 0;
+  if ((rt == TY_INT || rt == TY_BIGINT) && is_arith_op(name) &&
+      emit_num_non_coerce_type_error(c, id, recv, argv[0], "Integer", "sp_int", b)) return 1;
+  if (rt == TY_FLOAT && is_arith_op(name) &&
+      emit_num_non_coerce_type_error(c, id, recv, argv[0], "Float", "sp_float", b)) return 1;
+  if (rt == TY_STRING && sp_streq(name, "+")) {
+    int boxed = rr.kind == RK_BOXED;
+    if (boxed) buf_puts(b, "sp_box_str_new(");
+    emit_string_add_bytes(c, recv, argv[0], b);
+    if (boxed) buf_puts(b, ")");
+    return 1;
   }
-  return 0;
+  if (rt == TY_STRING && sp_streq(name, "*")) {
+    buf_puts(b, "sp_str_repeat("); emit_str_expr(c, recv, b); buf_puts(b, ", ");
+    emit_int_expr(c, argv[0], b); buf_puts(b, ")");
+    return 1;
+  }
+  if (res == TY_BIGINT && emit_bigint_arith_call(c, name, recv, argv[0], b)) return 1;
+  if (is_pow_op(name) && (rt == TY_INT || (rt == TY_BIGINT && sp_streq(name, "**"))) && rr.kind == RK_BOXED) {
+    buf_puts(b, "sp_poly_pow_recv("); emit_boxed(c, recv, b);
+    buf_puts(b, ", "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
+    return 1;
+  }
+  if (g_promote_mode && rt == TY_INT && a0 == TY_INT && rr.kind == RK_BOXED &&
+      (is_add_sub_mul(name) || sp_streq(name, "/") || sp_streq(name, "div"))) {
+    buf_printf(b, "sp_poly_%s(", sp_streq(name, "+") ? "add" : sp_streq(name, "-") ? "sub" : sp_streq(name, "*") ? "mul"
+                                : sp_streq(name, "/") ? "div" : "div_m");
+    emit_boxed(c, recv, b); buf_puts(b, ", "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
+    return 1;
+  }
+  int no_op = (is_add_sub_mul(name) || sp_streq(name, "/")) &&
+              (rt == TY_EXCEPTION || rt == TY_RANGE || rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE ||
+               rt == TY_REGEX || rt == TY_PROC) && !user_defines_or_reads(c, name);
+  if (a0 == TY_FLOAT && is_arith_op(name) &&
+      (ty_is_hash(rt) || rt == TY_SYMBOL || rt == TY_NIL || rt == TY_BOOL || rt == TY_EXCEPTION || rt == TY_RANGE ||
+       rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE || rt == TY_REGEX || rt == TY_PROC ||
+       (rt == TY_STRING && (sp_streq(name, "-") || sp_streq(name, "/") || sp_streq(name, "**")))) &&
+      comp_builtin_kind_reopen_mi(c, id, rt, name) < 0) no_op = 1;
+  if (no_op) {
+    int tr = ++g_tmp, ta = ++g_tmp;
+    buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tr, " ", b);
+    emit_root_boxed_node(c, argv[0], ta, " ", b);
+    buf_printf(b, "sp_raise_nomethod(sp_nomethod_msg_args(\"%s\", _t%d, 1, &_t%d)); %s; })",
+               name, tr, ta, raise_tail_value_node(c, id));
+    return 1;
+  }
+  TyKind eff_res = res;
+  if (!ty_is_numeric(eff_res) && a0 != TY_COMPLEX) {
+    if (rt == TY_FLOAT || a0 == TY_FLOAT) eff_res = TY_FLOAT;
+    else if (rt == TY_INT && (a0 == TY_INT || a0 == TY_UNKNOWN)) eff_res = TY_INT;
+  }
+  if (eff_res == TY_INT) { emit_int_arith_call(c, id, name, recv, argv[0], b); return 1; }
+  if (eff_res == TY_FLOAT && rt != TY_TIME) { emit_float_arith_call(c, name, recv, argv[0], rt, b); return 1; }
+  if (rt == TY_TIME && is_add_sub(name)) { emit_time_arith_call(c, name, recv, argv[0], b); return 1; }
+  if ((rt == TY_UNKNOWN || a0 == TY_UNKNOWN ||
+       (rt == TY_BIGINT && (a0 == TY_RATIONAL || a0 == TY_COMPLEX)) ||
+       (a0 == TY_BIGINT && (rt == TY_RATIONAL || rt == TY_COMPLEX)) ||
+       (ty_is_object(a0) && (rt == TY_INT || rt == TY_FLOAT || rt == TY_BIGINT || rt == TY_RATIONAL)) ||
+       ((rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL) && a0 == TY_COMPLEX && sp_streq(name, "%"))) &&
+      emit_poly_tower_arith_call(c, name, recv, argv[0], rt, b))
+    return 1;
+  if (rt == TY_STRING && sp_streq(name, "-") && !nt_argv_has(nt, argv, argc, NT_ARG_BLOCK) &&
+      (nt_ref(nt, id, "block") < 0 || nt_kind(nt, nt_ref(nt, id, "block")) != NK_BlockArgumentNode)) return 0;
+  if (rt == TY_VOID) {
+    const char *dv = default_value_from_compiler(c, res);
+    buf_puts(b, "({ "); emit_expr_for_effect(c, recv, b);
+    buf_printf(b, "; %s; })", dv ? dv : "0");
+    return 1;
+  }
+  if (rt == TY_NIL) {
+    char own[128];
+    if (cplan_unrouted(c, id, own, sizeof own, NULL) == CU_RAISES) return 0;
+  }
+  if (rt == TY_RATIONAL &&
+      (sp_streq(name, "+") || sp_streq(name, "-") || sp_streq(name, "*") ||
+       sp_streq(name, "/") || sp_streq(name, "%") || sp_streq(name, "**")) &&
+      (a0 == TY_STRING || a0 == TY_SYMBOL || a0 == TY_NIL || a0 == TY_BOOL ||
+       ty_is_array(a0) || a0 == TY_POLY_ARRAY || ty_is_hash(a0))) {
+    const char *dv = default_value_from_compiler(c, res);
+    buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
+    buf_puts(b, "); sp_RbVal _cf = "); emit_boxed(c, argv[0], b);
+    buf_puts(b, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Rational\", sp_cmperr_desc(_cf))); ");
+    buf_printf(b, "%s; })", dv ? dv : "0");
+    return 1;
+  }
+  unsupported(c, id, "arithmetic");
 }
 
 /* Wrap a break-carrying block call in a serial-addressed setjmp scope: the

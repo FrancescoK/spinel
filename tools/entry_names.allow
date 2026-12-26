@@ -10,7 +10,6 @@
 #   IDX   deletes by index: no String value enters
 
 IDX	src/builtin_ops.c	bop_zero_find	sp_$AArray_delete_at	3	deletes by index: no String value enters
-NUM	src/codegen_call.c	emit_array_arith_call	sp_%sArray_push	3	an Int or Float container: the entry named (_o, _nilable, _nil, oset, _on, _key, a cached-header store) has no String form
 NUM	src/codegen_call.c	emit_array_splice_1	sp_%sArray_push	2	an Int or Float container: the entry named (_o, _nilable, _nil, oset, _on, _key, a cached-header store) has no String form
 NUM+ROW	src/codegen_call_ctor.c	emit_array_new_fill	sp_%sArray_push	1	an Int or Float container: the entry named (_o, _nilable, _nil, oset, _on, _key, a cached-header store) has no String form; the suffix is the container row's (typed_elem_store_sfx, nil_store_sfx, or a variable assigned from them) in the same statement, formatted here and not routed through emit_elem_entry
 NUM+ROW	src/codegen_call_ctor.c	emit_array_new_tail	sp_%sArray_push	1	an Int or Float container: the entry named (_o, _nilable, _nil, oset, _on, _key, a cached-header store) has no String form; the suffix is the container row's (typed_elem_store_sfx, nil_store_sfx, or a variable assigned from them) in the same statement, formatted here and not routed through emit_elem_entry
