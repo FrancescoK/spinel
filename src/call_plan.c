@@ -37586,6 +37586,9 @@ int cplan_object_reopen_unkeyed_owns(Compiler *c, int id, int own, const char *v
                                  CORE_FALSECLASS, CORE_ARRAY, CORE_HASH, CORE_TIME };
   for (int k = 0; k < c->nclasses; k++) {
     if (k == own || !c->classes[k].name || k == comp_core_class(c, CORE_BASIC_OBJECT)) continue;
+    /* (nor Kernel's behind Object's own: a def of a reopened Kernel that stays the module's, a conditional one,
+       as cplan_object_reopen_builtin_owns reads it) */
+    if (own == comp_core_class(c, CORE_OBJECT) && k == comp_core_class(c, CORE_KERNEL)) continue;
     if (!class_is_builtin_reopen(c, k) && builtin_class_id(c->classes[k].name) == 0) continue;
     int is_keyed = 0;
     for (size_t i = 0; i < sizeof keyed / sizeof keyed[0] && !is_keyed; i++) is_keyed = k == comp_core_class(c, keyed[i]);

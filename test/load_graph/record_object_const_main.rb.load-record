@@ -99,7 +99,7 @@ const K3: write#14 may
 const K4: write#15
 const M: write#17
 const M1: write#18
-const M2: write#20 may
+const M2: write#20
 main#run: def#22 private end=yes
 const R1: write#24 may
 const R2: write#26 may
