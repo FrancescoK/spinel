@@ -12296,6 +12296,11 @@ static int fiber_full_params(Compiler *c, FiberParams *f, Scope *encl) {
   }
   return 1;
 }
+static void emit_fiber_param_cell(Buf *pb, const char *cty, const char *scan, const char *nm, const char *bpn) {
+  buf_printf(pb, "    %s *_cell_%s = (%s *)sp_gc_alloc(sizeof(%s), NULL, %s);\n"
+                 "    SP_GC_ROOT(_cell_%s);\n    *_cell_%s = lv_%s;\n",
+             cty, nm, cty, cty, scan, nm, nm, bpn);
+}
 /* A boxed parameter bound from `expr`, and its cell, seeded from the slot,
    where a lambda in the body captures it (as the lone parameter's is) */
 static void emit_fiber_param_slot(Compiler *c, Scope *encl, const char *nm, const char *expr, NameSet *caps, Buf *pb) {
@@ -12305,17 +12310,14 @@ static void emit_fiber_param_slot(Compiler *c, Scope *encl, const char *nm, cons
   buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
   LocalVar *lv = scope_local(encl, nm);
   if (lv && lv->is_cell && !nameset_has(caps, nm))
-    buf_printf(pb, "    sp_RbVal *_cell_%s = (sp_RbVal *)sp_gc_alloc(sizeof(sp_RbVal), NULL, sp_cell_scan_rbval);\n"
-                   "    SP_GC_ROOT(_cell_%s);\n    *_cell_%s = lv_%s;\n", nm, nm, nm, bpn);
+    emit_fiber_param_cell(pb, "sp_RbVal", "sp_cell_scan_rbval", nm, bpn);
 }
 /* A rest parameter's cell, where a lambda in the body captures it: the
    slot's array, seeded from it */
 static void emit_fiber_rest_cell(Scope *encl, const char *nm, NameSet *caps, Buf *pb) {
   LocalVar *lv = scope_local(encl, nm);
   if (!lv || !lv->is_cell || nameset_has(caps, nm)) return;
-  buf_printf(pb, "    sp_PolyArray **_cell_%s = (sp_PolyArray **)sp_gc_alloc(sizeof(void *), NULL, %s);\n"
-                 "    SP_GC_ROOT(_cell_%s);\n    *_cell_%s = lv_%s;\n",
-             nm, cell_scan_fn(TY_POLY_ARRAY), nm, nm, rename_local(nm));
+  emit_fiber_param_cell(pb, "sp_PolyArray *", cell_scan_fn(TY_POLY_ARRAY), nm, rename_local(nm));
 }
 /* A boxed parameter bound from `val` where `have` holds, else from its
    default `dflt`, which runs only then, with what its emission puts ahead
@@ -12488,6 +12490,461 @@ static int fiber_tail_str_handle(Compiler *c, int last, Buf *pre, Buf *ref) {
   return ok;
 }
 
+typedef struct {
+  Compiler *c;
+  const NodeTable *nt;
+  int id, blk, body, as_gen, is_thread;
+  Scope *encl;
+  const char *fid;
+  char fname[UNIT_TAG_MAX + 32];
+  const char *bp0, *bp_names[9], *bp_rest;
+  int nbp;
+  FiberParams fbp;
+  int full_bind, multi_bind, rest_bind;
+  NameSet caps;
+  char **cap_rn;
+  int cap_self, self_is_value, self_is_ptr, self_boxed, cap_cls;
+  const char *cap_self_class;
+  char self_raw[48];
+  const char *sv_self;
+} FiberCtx;
+
+static int fiber_is_block_param(FiberCtx *F, const char *nm) {
+  for (int bi = 0; bi < F->nbp; bi++)
+    if (sp_streq(nm, F->bp_names[bi])) return 1;
+  if (F->bp_rest && sp_streq(nm, F->bp_rest)) return 1;
+  if (F->full_bind && nameset_has(&F->fbp.names, nm)) return 1;
+  return 0;
+}
+
+static int fiber_has_capture(const FiberCtx *F) {
+  return F->caps.n > 0 || F->cap_self || F->cap_cls;
+}
+
+/* Parse the fiber/thread/generator block's parameter list and choose the
+   binding strategy (full_bind, multi_bind, rest_bind, or single bp0). */
+static void fiber_parse_params(FiberCtx *F) {
+  Compiler *c = F->c;
+  const NodeTable *nt = F->nt;
+  F->fbp.pn = -1;
+  int bp_node = nt_ref(nt, F->blk, "parameters");
+  if (bp_node >= 0 && nt_kind(nt, bp_node) == NK_NumberedParametersNode) {   /* `{ _1 }`, `{ it }` */
+    for (const char *nm; F->nbp < 9 && (nm = block_param_name(c, F->blk, F->nbp)); )
+      F->bp_names[F->nbp++] = nm;
+    if (F->nbp > 0) F->bp0 = F->bp_names[0];
+  }
+  else if (bp_node >= 0) {
+    int inner = nt_ref(nt, bp_node, "parameters");
+    int pn = inner >= 0 ? inner : bp_node;
+    int rn = 0; const int *reqs = nt_arr(nt, pn, "requireds", &rn);
+    for (int i = 0; i < rn && F->nbp < 9; i++) {
+      const char *pnm = nt_str(nt, reqs[i], "name");
+      if (pnm) F->bp_names[F->nbp++] = pnm;
+    }
+    if (F->nbp > 0) F->bp0 = F->bp_names[0];
+    /* `|*a|`: no requireds, so nothing above collected a name. The rest param
+       takes every resume argument as an array. */
+    if (F->nbp == 0) {
+      int rst = nt_ref(nt, pn, "rest");
+      const char *rnm = rst >= 0 ? nt_str(nt, rst, "name") : NULL;
+      if (rnm) { F->bp_rest = rnm; F->bp0 = rnm; }
+    }
+    F->fbp.pn = pn; F->fbp.nreq = rn;
+  }
+  /* optionals, posts, or a rest beside other parameters: bound as a proc
+     call binds them (fiber_full_params) */
+  F->encl = comp_scope_of(c, F->id);
+  F->full_bind = !F->as_gen && fiber_full_params(c, &F->fbp, F->encl);
+  if (F->full_bind) F->bp0 = NULL;
+  /* multi-param binding only for a plain fiber/thread block (not a generator's
+     yielder, which uses bp0 as `y`) */
+  F->multi_bind = !F->as_gen && !F->full_bind && F->nbp > 1;
+  F->rest_bind = !F->as_gen && !F->full_bind && F->bp_rest != NULL;
+  F->body = nt_ref(nt, F->blk, "body");
+  /* a Thread's parameters may be typed from its arguments (emit_thread_param_unbox) */
+  F->is_thread = !F->as_gen && recv_is_const(c, nt, nt_ref(nt, F->id, "receiver"), "Thread");
+}
+
+/* Collect body locals, nested-block declarations, enclosing captures (with
+   caller-side rename resolution), and self/class capture metadata. */
+static void fiber_collect_captures(FiberCtx *F, NameSet *fib_locals, NameSet *fib_decls, NameSet *fib_dlocals) {
+  Compiler *c = F->c;
+  const NodeTable *nt = F->nt;
+  Scope *encl = F->encl;
+
+  /* Collect locals written inside this fiber body (not in nested blocks). */
+  if (F->body >= 0) proc_collect_locals(c, F->body, fib_locals);
+
+  /* Compute captures: names used in the body (and optional/keyword defaults)
+     that belong to the enclosing scope and are not fiber-body-only locals. */
+  NameSet fib_used = {0};
+  if (F->body >= 0) {
+    proc_collect_used(c, F->body, &fib_used);
+    proc_collect_body_locals(c, F->body, &fib_used, fib_decls);
+  }
+  int uses_self = F->body >= 0 && (fiber_body_uses_self(c, F->body) ||
+                                   alias_chain_uses_self(c, F->body, 0, fiber_chain_uses_self, 0));
+  for (int l = 0; F->full_bind && l < 2; l++) {
+    int fdn = 0; const int *fdv = nt_arr(nt, F->fbp.pn, l ? "keywords" : "optionals", &fdn);
+    for (int k = 0; k < fdn; k++) {
+      int dv = nt_ref(nt, fdv[k], "value");
+      if (dv < 0) continue;
+      proc_collect_used(c, dv, &fib_used);
+      proc_collect_body_locals(c, dv, &fib_used, fib_dlocals);
+      if (!uses_self)
+        uses_self = fiber_body_uses_self(c, dv) || alias_chain_uses_self(c, dv, 0, fiber_chain_uses_self, 0);
+    }
+  }
+
+  /* caps: outer-scope vars referenced in the body. A var written in the body is
+     normally a fiber-body local (not captured) -- EXCEPT a celled enclosing
+     local touched outside the block, captured by its shared heap cell pointer
+     (#4410). */
+  if (encl) {
+    for (int u = 0; u < fib_used.n; u++) {
+      const char *nm = fib_used.v[u];
+      if (fiber_is_block_param(F, nm)) continue;
+      LocalVar *lv = scope_local(encl, nm);
+      if (!lv || lv->type == TY_UNKNOWN) continue;
+      if (nameset_has(fib_decls, nm)) {
+        if (!lv->is_cell) continue;
+        if (!lv->is_param && (!encl->body || encl->body < 0)) continue;
+        if (!lv->is_param && !name_used_outside(c, encl->body, F->blk, nm) &&
+            !(lv->cell_shadow && name_param_of_block_around(c, encl->body, F->blk, nm))) continue;
+      }
+      nameset_add(&F->caps, nm);
+    }
+  }
+  free(fib_used.v);
+
+  /* Resolve each capture's actual (possibly renamed) source-side identifier
+     NOW, while this call site's rename table is still active (emitting the
+     fiber body resets g_nren to 0 and overwrites low slots). */
+  if (F->caps.n > 0) {
+    F->cap_rn = sp_xcalloc((size_t)F->caps.n, sizeof *F->cap_rn);
+    for (int i = 0; i < F->caps.n; i++)
+      F->cap_rn[i] = sp_xstrdup(rename_local(F->caps.v[i]));
+  }
+
+  F->self_is_ptr = 1;
+  ScopeAbi e_abi = encl ? repr_scope_abi(c, (int)(encl - c->scopes)) : (ScopeAbi){0};
+  if (e_abi.takes_self && uses_self) {
+    F->cap_self = 1;
+    F->cap_self_class = c->classes[encl->class_id].c_name;
+    F->self_boxed = e_abi.self_kind == SA_SELF_BOXED;
+    F->self_is_value = c->classes[encl->class_id].is_value_type;
+    F->self_is_ptr = e_abi.self_kind != SA_SELF_VOBJ;
+  }
+  /* a reopened builtin whose self is its raw value (e.g. sp_Range, sp_int):
+     captured by value with no heap reference to scan */
+  if (F->cap_self && !F->self_boxed && !F->self_is_value) {
+    Buf st = {0};
+    emit_self_ctype_for_kind(c, e_abi.self_kind, encl->class_id, &st);
+    if (st.p && st.len > 0 && st.len < sizeof F->self_raw && st.p[st.len - 1] != '*')
+      snprintf(F->self_raw, sizeof F->self_raw, "%s", st.p);
+    free(st.p);
+  }
+  F->cap_cls = e_abi.takes_self_cls;
+}
+
+/* Emit the capture struct typedef and GC scan function into g_pbuf.proc_protos. */
+static void fiber_emit_cap_typedef_and_scan(const FiberCtx *F) {
+  Compiler *c = F->c;
+  Scope *encl = F->encl;
+  Buf *pp = &g_pbuf.proc_protos;
+  buf_puts(pp, "typedef struct {");
+  if (F->cap_cls) buf_puts(pp, " sp_Class self_cls;");
+  if (F->cap_self && F->self_boxed) buf_puts(pp, " sp_RbVal self_val;");
+  else if (F->cap_self && F->self_raw[0]) buf_printf(pp, " %sself_val;", F->self_raw);
+  else if (F->cap_self) buf_printf(pp, F->self_is_value ? " sp_%s self_val;" : " sp_%s *self_ptr;", F->cap_self_class);
+  for (int i = 0; i < F->caps.n; i++) {
+    LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
+    buf_puts(pp, " ");
+    if (lv && lv->is_cell) {
+      emit_cell_elem_type(c, lv, pp);
+      buf_printf(pp, " *c_%s;", F->caps.v[i]);
+    }
+    else {
+      TyKind ct = lv ? lv->type : TY_POLY;
+      if (lv) emit_slot_ctype(c, lv, pp); else emit_ctype(c, ct, pp);
+      buf_printf(pp, " c_%s;", F->caps.v[i]);
+    }
+  }
+  buf_printf(pp, " } _fib_cap_%s;\n", F->fid);
+  buf_printf(pp, "static void _fib_cap_scan_%s(void *p) {\n"
+                 "  sp_gc_mark(p);\n"
+                 "  _fib_cap_%s *_c = (_fib_cap_%s *)p;\n", F->fid, F->fid, F->fid);
+  if (F->cap_self && F->self_boxed)
+    buf_puts(pp, "  sp_mark_rbval(_c->self_val);\n");
+  else if (F->cap_self && F->self_raw[0]) { /* raw value: nothing to mark */ }
+  else if (F->cap_self && !F->self_is_value)
+    buf_puts(pp, "  if (_c->self_ptr) sp_gc_mark((void *)_c->self_ptr);\n");
+  else if (F->cap_self && class_needs_scan(&c->classes[encl->class_id]))
+    buf_printf(pp, "  sp_%s__gc_scan(&_c->self_val);\n", F->cap_self_class);
+  for (int i = 0; i < F->caps.n; i++) {
+    LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
+    TyKind ct = lv ? lv->type : TY_POLY;
+    if (lv && lv->is_cell)
+      buf_printf(pp, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", F->caps.v[i], F->caps.v[i]);
+    else if (fiber_cap_needs_root(ct)) {
+      if (ct == TY_POLY) buf_printf(pp, "  sp_mark_rbval(_c->c_%s);\n", F->caps.v[i]);
+      else buf_printf(pp, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", F->caps.v[i], F->caps.v[i]);
+    }
+  }
+  buf_puts(pp, "}\n");
+}
+
+/* Emit the fiber body prologue: capture unpacking, default-eval locals,
+   block parameter binding, and fiber-body local declarations. */
+static void fiber_emit_body_prologue(FiberCtx *F, NameSet *fib_locals,
+                                     NameSet *fib_decls, NameSet *fib_dlocals, Buf *pb) {
+  Compiler *c = F->c;
+  Scope *encl = F->encl;
+
+  if (fiber_has_capture(F)) {
+    buf_printf(pb, "    _fib_cap_%s *_fc = (_fib_cap_%s *)_fb->user_data;\n", F->fid, F->fid);
+    if (F->cap_cls) buf_puts(pb, "    sp_Class _sp_cls = _fc->self_cls;\n    (void)_sp_cls;\n");
+    const char *svar = F->sv_self ? F->sv_self : "self";
+    if (F->cap_self && F->self_boxed) {
+      buf_printf(pb, "    sp_RbVal %s = _fc->self_val;\n    SP_GC_ROOT_RBVAL(%s);\n", svar, svar);
+    }
+    else if (F->cap_self && F->self_raw[0]) {
+      buf_printf(pb, "    %s%s = _fc->self_val;\n", F->self_raw, svar);
+    }
+    else if (F->cap_self && F->self_is_value) {
+      /* value-type self: by-value copy; heap fields stay reachable via _fc */
+      buf_printf(pb, "    sp_%s %s = _fc->self_val;\n", F->cap_self_class, svar);
+    }
+    else if (F->cap_self) {
+      buf_printf(pb, "    sp_%s *%s = _fc->self_ptr;\n    SP_GC_ROOT(%s);\n", F->cap_self_class, svar, svar);
+    }
+    for (int i = 0; i < F->caps.n; i++) {
+      LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
+      if (lv && lv->is_cell) {
+        buf_puts(pb, "    ");
+        emit_cell_elem_type(c, lv, pb);
+        buf_printf(pb, " *_cell_%s = _fc->c_%s;\n    SP_GC_ROOT(_cell_%s);\n", F->caps.v[i], F->caps.v[i], F->caps.v[i]);
+        continue;
+      }
+      TyKind ct = lv ? lv->type : TY_POLY;
+      const char *rn = rename_local(F->caps.v[i]);
+      buf_puts(pb, "    ");
+      if (lv) emit_slot_ctype(c, lv, pb); else emit_ctype(c, ct, pb);
+      buf_printf(pb, " lv_%s = _fc->c_%s;\n", rn, F->caps.v[i]);
+      if (fiber_cap_needs_root(ct))
+        buf_printf(pb, ct == TY_POLY ? "    SP_GC_ROOT_RBVAL(lv_%s);\n" : "    SP_GC_ROOT(lv_%s);\n", rn);
+    }
+  }
+
+  for (int i = 0; encl && i < fib_dlocals->n; i++) {
+    LocalVar *lv = scope_local(encl, fib_dlocals->v[i]);
+    if (nameset_has(&F->fbp.names, fib_dlocals->v[i]) || nameset_has(&F->caps, fib_dlocals->v[i])) continue;
+    if (lv && lv->type != TY_UNKNOWN && !lv->is_cell)
+      declare_local(c, pb, lv, proc_local_needs_volatile(c, F->blk, lv));
+  }
+
+  /* Block param: first resume value (or nil on initial resume) */
+  if (F->full_bind) {
+    emit_fiber_full_bind(c, &F->fbp, encl, &F->caps, pb);
+  }
+  else if (F->multi_bind) {
+    /* args packed into a poly array; bind each param to an element (#2976) */
+    for (int bi = 0; bi < F->nbp; bi++) {
+      const char *bpn = rename_local(F->bp_names[bi]);
+      char ex[256];
+      snprintf(ex, sizeof ex, "(_fb->resumed_value.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_fb->resumed_value.cls_id))"
+                              " ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(%d)) : %s",
+               bi, bi == 0 ? "_fb->resumed_value" : "sp_box_nil()");
+      if (F->is_thread && emit_thread_param_unbox(c, encl ? scope_local(encl, F->bp_names[bi]) : NULL, bpn, ex, pb))
+        continue;
+      buf_printf(pb, "    sp_RbVal lv_%s = %s;\n    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn, ex, bpn);
+    }
+  }
+  else if (F->rest_bind) {
+    const char *bpn = rename_local(F->bp_rest);
+    LocalVar *rlv = encl ? scope_local(encl, F->bp_rest) : NULL;
+    int boxed = rlv && rlv->type == TY_POLY;
+    buf_printf(pb, boxed ? "    sp_RbVal lv_%s = sp_box_nullable_obj((void *)" : "    sp_PolyArray *lv_%s = ", bpn);
+    buf_printf(pb, "({ sp_RbVal _rv = _fb->resumed_value; int _pn = _fb->pass_argc;"
+                   " _pn > 1 ? sp_poly_to_poly_array(_rv)"
+                   " : _pn == 0 || (_pn < 0 && _rv.tag == SP_TAG_NIL) ? sp_PolyArray_new()"
+                   " : (_pn < 0 && _rv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_rv.cls_id))"
+                   " ? sp_poly_to_poly_array(_rv)"
+                   " : ({ sp_PolyArray *_ra = sp_PolyArray_new(); sp_PolyArray_push(_ra, _rv); _ra; }); })%s;\n",
+               boxed ? ", SP_BUILTIN_POLY_ARRAY)" : "");
+    buf_printf(pb, boxed ? "    SP_GC_ROOT_RBVAL(lv_%s);\n" : "    SP_GC_ROOT(lv_%s);\n", bpn);
+    if (boxed && rlv->is_cell && !nameset_has(&F->caps, F->bp_rest))
+      emit_fiber_param_cell(pb, "sp_RbVal", "sp_cell_scan_rbval", F->bp_rest, bpn);
+    else if (!boxed)
+      emit_fiber_rest_cell(encl, F->bp_rest, &F->caps, pb);
+  }
+  else if (F->bp0) {
+    const char *bpn = rename_local(F->bp0);
+    if (F->as_gen) buf_printf(pb, "    sp_RbVal lv_%s = sp_box_obj((void *)_fb, SP_BUILTIN_YIELDER);\n", bpn);
+    LocalVar *blv = encl ? scope_local(encl, F->bp0) : NULL;
+    const char *first = "_fb->pass_argc > 1 ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(0)) : _fb->resumed_value";
+    int typed = !F->as_gen && F->is_thread && emit_thread_param_unbox(c, blv, bpn, first, pb);
+    if (!F->as_gen && !typed) buf_printf(pb, "    sp_RbVal lv_%s = %s;\n", bpn, first);
+    if (!typed) buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
+    if (blv && blv->is_cell && !nameset_has(&F->caps, F->bp0)) {
+      Buf ct = {0};
+      if (typed) emit_slot_ctype(c, blv, &ct);
+      emit_fiber_param_cell(pb, typed ? ct.p : "sp_RbVal", typed ? "NULL" : "sp_cell_scan_rbval", F->bp0, bpn);
+      free(ct.p);
+    }
+  }
+
+  /* Declare fiber-body locals (those written in the body, not captured) */
+  if (encl) {
+    for (int i = 0; i < encl->nlocals; i++) {
+      LocalVar *lv = &encl->locals[i];
+      if (lv->is_param || !lv->name) continue;
+      if (fiber_is_block_param(F, lv->name)) continue;
+      if (nameset_has(&F->caps, lv->name)) continue;
+      if (!nameset_has(fib_locals, lv->name) && !nameset_has(fib_decls, lv->name)) continue;
+      if (nameset_has(fib_dlocals, lv->name)) continue;
+      if (lv->type == TY_UNKNOWN) continue;
+      if (lv->is_cell) { emit_cell_decl(c, encl, lv, pb); continue; }
+      declare_local(c, pb, lv, proc_local_needs_volatile(c, F->blk, lv));
+    }
+  }
+}
+
+/* Emit the fiber body statements and assign the tail value to _fb->yielded_value. */
+static void fiber_emit_body_tail(const FiberCtx *F, Buf *pb) {
+  Compiler *c = F->c;
+  const NodeTable *nt = F->nt;
+  if (F->body < 0) {
+    buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
+    return;
+  }
+  int bn = 0; const int *bb = nt_arr(nt, F->body, "body", &bn);
+  for (int k = 0; k < bn - 1; k++) emit_stmt(c, bb[k], pb, 1);
+  if (bn <= 0) {
+    buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
+    return;
+  }
+  int last = bb[bn - 1];
+  Repr lr = repr_of(c, last);
+  TyKind lty = lr.as_ty;
+  if (F->as_gen && stmt_is_yielder_push(c, last, F->bp0)) {
+    /* A generator ending in a bare `y << v` yields v, then terminates with
+       the yielder as its result, which `<<` answers. */
+    emit_stmt(c, last, pb, 1);
+    buf_printf(pb, "    _fb->yielded_value = lv_%s;\n", rename_local(F->bp0));
+    return;
+  }
+  if (ty_is_unknown_or_void(lty) || lty == TY_NIL) {
+    emit_stmt(c, last, pb, 1);
+    buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
+    return;
+  }
+  /* a String the rule shares is the thread's value itself (`Thread.new { s }.value << x`): box its handle */
+  if (ty_is_string(lty)) {
+    Buf sref_fb = {0}, pre_fb = {0};
+    int ok = fiber_tail_str_handle(c, last, &pre_fb, &sref_fb);
+    if (ok) {
+      if (pre_fb.p) buf_puts(pb, pre_fb.p);
+      buf_puts(pb, "    _fb->yielded_value = ");
+      str_box_handle(pb, sref_fb.p);
+      buf_puts(pb, ";\n");
+      free(sref_fb.p); free(pre_fb.p);
+      return;
+    }
+    free(sref_fb.p); free(pre_fb.p);
+  }
+  Buf pre2 = {0}, vb = {0};
+  CgPre sv2 = cg_pre_enter(&pre2, 1);
+  /* an Integer / Float with its nil beside the value boxes as that oint */
+  int lo2 = lr.kind != RK_BOXED && oint_kind(lty) && repr_has_opt(c, last);
+  /* (a call answering its String as a handle is read as one, and boxed as one) */
+  int lh = lty == TY_STRING && lr.kind != RK_BOXED && !arg_ran_first(last, 0) && repr_native_call_handle(c, last);
+  if (lo2) emit_oint_expr(c, last, lty, &vb);
+  else if (lh) emit_native_string_handle(c, last, &vb);
+  else emit_expr(c, last, &vb);
+  cg_pre_leave(sv2);
+  if (pre2.p) buf_puts(pb, pre2.p);
+  buf_puts(pb, "    _fb->yielded_value = ");
+  if (lr.kind == RK_BOXED) {
+    buf_puts(pb, vb.p ? vb.p : "sp_box_nil()");
+  }
+  else if (lo2) {
+    buf_printf(pb, "%s(%s)", oint_box(lty), vb.p ? vb.p : "");
+  }
+  else {
+    Buf rb2 = {0};
+    /* (a String tail is boxed by its face: the handle its slot or call answers, the bytes otherwise) */
+    emit_boxed_repr(c, repr_rendered(c, lty, lr.handle || lh), vb.p ? vb.p : "", &rb2);
+    buf_puts(pb, rb2.p ? rb2.p : "sp_box_nil()");
+    free(rb2.p);
+  }
+  buf_puts(pb, ";\n");
+  free(pre2.p); free(vb.p);
+}
+
+/* Emit the call-site creation expression (allocating/populating the capture
+   struct when needed, then producing the sp_Fiber or generator Enumerator). */
+static void fiber_emit_creation(const FiberCtx *F, int size_node, Buf *b) {
+  Compiler *c = F->c;
+  Scope *encl = F->encl;
+  int has_cap = fiber_has_capture(F);
+  int tc = -1, tf = -1;
+
+  if (has_cap) {
+    tc = ++g_tmp;
+    if (!F->as_gen) {
+      tf = ++g_tmp;
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_Fiber *_t%d = sp_Fiber_new(%s);\n", tf, F->fname);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tf);
+    }
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_gc_alloc(sizeof(_fib_cap_%s), NULL, _fib_cap_scan_%s);\n",
+               F->fid, tc, F->fid, F->fid, F->fid);
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tc);
+    if (F->cap_cls) {
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "_t%d->self_cls = %s;\n", tc, encl->yields && F->sv_self ? F->sv_self : cmethod_cls_token(c, encl));
+    }
+    if (F->cap_self) {
+      const char *svar = F->sv_self ? F->sv_self : "self";
+      emit_indent(g_pre, g_indent);
+      if (F->self_boxed || F->self_raw[0]) buf_printf(g_pre, "_t%d->self_val = %s;\n", tc, svar);
+      else buf_printf(g_pre, F->self_is_value ? (F->self_is_ptr ? "_t%d->self_val = *%s;\n" : "_t%d->self_val = %s;\n")
+                                              : "_t%d->self_ptr = %s;\n", tc, svar);
+    }
+    for (int i = 0; i < F->caps.n; i++) {
+      LocalVar *lv = encl ? scope_local(encl, F->caps.v[i]) : NULL;
+      emit_indent(g_pre, g_indent);
+      if (cg_is_captured(F->caps.v[i]) && sp_streq(F->cap_rn[i], F->caps.v[i]))
+        buf_printf(g_pre, "_t%d->c_%s = ((%s *)_cap)->c_%s;\n", tc, F->caps.v[i], g_cg.fn.cap_struct, F->caps.v[i]);
+      else if (lv && lv->is_cell)
+        buf_printf(g_pre, "_t%d->c_%s = _cell_%s;\n", tc, F->caps.v[i], F->cap_rn[i]);
+      else
+        buf_printf(g_pre, "_t%d->c_%s = lv_%s;\n", tc, F->caps.v[i], F->cap_rn[i]);
+    }
+  }
+
+  if (F->as_gen) {
+    char cap_arg[24];
+    if (has_cap) snprintf(cap_arg, sizeof cap_arg, "_t%d", tc);
+    else snprintf(cap_arg, sizeof cap_arg, "NULL");
+    buf_printf(b, "sp_enum_mark_pair(sp_Enumerator_new_gen(%s, %s, ", F->fname, cap_arg);
+    emit_enum_size_arg(c, F->id, size_node, b);
+    buf_puts(b, "))");
+  }
+  else if (has_cap) {
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "sp_gc_wb((void *)_t%d); _t%d->user_data = _t%d;\n", tf, tf, tc);
+    buf_printf(b, "_t%d", tf);
+  }
+  else {
+    buf_printf(b, "sp_Fiber_new(%s)", F->fname);
+  }
+}
+
 static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int size_node) {
   nd_stamp(nt_ref(c->nt, id, "block"), ND_BLOCK_PROC);   /* the body is a function of its own */
   const NodeTable *nt = c->nt;
@@ -12497,7 +12954,6 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
   if (blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) {
     int ex = nt_ref(nt, blk, "expression");
     if (ex < 0 || as_gen) unsupported(c, id, "&-argument form here");
-    /* (a nil one is no block: Thread's ThreadError, Fiber's ArgumentError, as without the &) */
     int rcv = nt_ref(nt, id, "receiver");
     const char *rn = rcv >= 0 && (nt_kind(nt, rcv) == NK_ConstantReadNode || nt_kind(nt, rcv) == NK_ConstantPathNode)
                      ? nt_str(nt, rcv, "name") : NULL;
@@ -12515,655 +12971,80 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
     return;
   }
 
-  const char *fid = uid_new();
-  char fname[UNIT_TAG_MAX + 32];
-  snprintf(fname, sizeof fname, "_fiber_body_%s", fid);
+  FiberCtx F = { .c = c, .nt = nt, .id = id, .blk = blk, .as_gen = as_gen, .fid = uid_new() };
+  snprintf(F.fname, sizeof F.fname, "_fiber_body_%s", F.fid);
+  fiber_parse_params(&F);
 
-  /* Block parameter names (all requireds). A Thread with multiple args passes
-     them as one poly array in resumed_value, and each param binds to an element
-     (#2976); a single param binds resumed_value directly. */
-  const char *bp0 = NULL;
-  const char *bp_names[9]; int nbp = 0;   /* (`_9` is the last numbered parameter) */
-  const char *bp_rest = NULL;
-  FiberParams fbp; memset(&fbp, 0, sizeof fbp); fbp.pn = -1;
-  int bp_node = nt_ref(nt, blk, "parameters");
-  if (bp_node >= 0 && nt_kind(nt, bp_node) == NK_NumberedParametersNode) {   /* `{ _1 }`, `{ it }` */
-    for (const char *nm; nbp < 9 && (nm = block_param_name(c, blk, nbp)); ) bp_names[nbp++] = nm;
-    if (nbp > 0) bp0 = bp_names[0];
-  }
-  else if (bp_node >= 0) {
-    int inner = nt_ref(nt, bp_node, "parameters");
-    int pn = inner >= 0 ? inner : bp_node;
-    int rn = 0; const int *reqs = nt_arr(nt, pn, "requireds", &rn);
-    for (int i = 0; i < rn && nbp < 9; i++) {
-      const char *pnm = nt_str(nt, reqs[i], "name");
-      if (pnm) bp_names[nbp++] = pnm;
-    }
-    if (nbp > 0) bp0 = bp_names[0];
-    /* `|*a|`: no requireds, so nothing above collected a name. The rest param
-       takes every resume argument as an array. */
-    if (nbp == 0) {
-      int rst = nt_ref(nt, pn, "rest");
-      const char *rnm = rst >= 0 ? nt_str(nt, rst, "name") : NULL;
-      if (rnm) { bp_rest = rnm; bp0 = rnm; }
-    }
-    fbp.pn = pn; fbp.nreq = rn;
-  }
-  /* optionals, posts, or a rest beside other parameters: bound as a proc
-     call binds them (fiber_full_params) */
-  int full_bind = !as_gen && fiber_full_params(c, &fbp, comp_scope_of(c, id));
-  if (full_bind) bp0 = NULL;
-  /* multi-param binding only for a plain fiber/thread block (not a generator's
-     yielder, which uses bp0 as `y`) */
-  int multi_bind = !as_gen && !full_bind && nbp > 1;
-  int rest_bind = !as_gen && !full_bind && bp_rest != NULL;
-  int body = nt_ref(nt, blk, "body");
-  Scope *encl = comp_scope_of(c, id);
-  /* a Thread's parameters may be typed from its arguments (emit_thread_param_unbox) */
-  int is_thread = !as_gen && recv_is_const(c, nt, nt_ref(nt, id, "receiver"), "Thread");
+  NameSet fib_locals = {0}, fib_decls = {0}, fib_dlocals = {0};
+  fiber_collect_captures(&F, &fib_locals, &fib_decls, &fib_dlocals);
 
-  /* Collect locals written inside this fiber body (not in nested blocks). */
-  NameSet fib_locals = {0};
-  if (body >= 0) proc_collect_locals(c, body, &fib_locals);
+  if (fiber_has_capture(&F)) fiber_emit_cap_typedef_and_scan(&F);
+  buf_printf(&g_pbuf.proc_protos, "static void %s(sp_Fiber *_fb);\n", F.fname);
 
-  /* Locals to declare in the flat fiber-body C function: the body's own
-     locals PLUS the params/locals of any nested blocks inlined into it
-     (a nested `3.times { |i| ... }` needs `i` declared here), and the
-     params of a lazy chain the body forces through a local, which is fused
-     into the body (proc_collect_body_locals). */
-  NameSet fib_decls = {0};
-  /* the params of a lazy chain a default forces through a local: declared
-     ahead of the binds that evaluate the defaults (emit_fiber_full_bind) */
-  NameSet fib_dlocals = {0};
-
-  /* Compute captures: names used in the body that belong to the enclosing scope
-     but are NOT defined by the fiber body itself and NOT the block param. */
-  NameSet fib_used = {0};
-  if (body >= 0) {
-    proc_collect_used(c, body, &fib_used);
-    proc_collect_body_locals(c, body, &fib_used, &fib_decls);
-  }
-  /* an optional's or keyword's default is evaluated in the body too
-     (emit_fiber_full_bind) */
-  for (int l = 0; full_bind && l < 2; l++) {
-    int fdn = 0; const int *fdv = nt_arr(nt, fbp.pn, l ? "keywords" : "optionals", &fdn);
-    for (int k = 0; k < fdn; k++) {
-      int dv = nt_ref(nt, fdv[k], "value");
-      if (dv >= 0) {
-        proc_collect_used(c, dv, &fib_used);
-        proc_collect_body_locals(c, dv, &fib_used, &fib_dlocals);
-      }
-    }
-  }
-
-  /* caps: outer-scope vars referenced in the body. A var written in the body is
-     normally a fiber-body local (not captured) -- EXCEPT a celled one, which is
-     captured by its shared heap cell pointer so the write reaches the enclosing
-     scope (matching escaping-proc capture). */
-  NameSet caps = {0};
-  if (encl) {
-    for (int u = 0; u < fib_used.n; u++) {
-      const char *nm = fib_used.v[u];
-      int is_bp = 0;
-      for (int bi = 0; bi < nbp; bi++) if (sp_streq(nm, bp_names[bi])) { is_bp = 1; break; }
-      if (bp_rest && sp_streq(nm, bp_rest)) is_bp = 1;
-      if (full_bind && nameset_has(&fbp.names, nm)) is_bp = 1;
-      if (is_bp) continue;   /* every block param is bound below, never captured */
-      LocalVar *lv = scope_local(encl, nm);
-      if (!lv || lv->type == TY_UNKNOWN) continue;
-      /* A name defined in the body (including a nested block's param/local) is
-         a body-local, not a capture -- unless it's a celled enclosing local
-         (then the write must reach the outer scope through the cell).
-
-         "Celled" alone is not enough to say the local is the enclosing
-         scope's, because block locals are flattened into that scope's table:
-         `Thread.new { steps = 0; ... }` puts `steps` there too. Captured, every
-         thread got the SAME cell -- eight threads counting to 3000 reported
-         about 24,000 between them, silently (#4410). The enclosing scope
-         TOUCHING it outside the block is what makes it shared; if it does not,
-         the cell is the body's own and is allocated in its prologue. */
-      if (nameset_has(&fib_decls, nm)) {
-        if (!lv->is_cell) continue;
-        /* A parameter of an iteration block around this one (cell_shadow:
-           the loop publishes its cell each iteration) is bound outside the
-           body even when nothing else there names it. */
-        /* (a parameter of the enclosing method is bound outside the body
-           too, the body naming it nowhere else: `def run(label)` with the
-           block writing `label`) */
-        if (!lv->is_param && (!encl->body || encl->body < 0)) continue;
-        if (!lv->is_param && !name_used_outside(c, encl->body, blk, nm) &&
-            !(lv->cell_shadow && name_param_of_block_around(c, encl->body, blk, nm))) continue;
-      }
-      nameset_add(&caps, nm);
-    }
-  }
-  free(fib_used.v);
-
-  int ncap = caps.n;
-
-  /* Resolve each capture's actual (possibly renamed) source-side identifier
-     NOW, while this call site's own rename table is still the active one:
-     emitting the fiber body below resets g_nren to 0 for the body's OWN
-     locals (a nested inline inside it, e.g. an `each { }` the body itself
-     calls, pushes its renames starting at that same index 0), overwriting
-     g_ren.from/g_ren.to at the very slots this call site's names occupy.
-     g_nren itself is saved and restored around the body, so the COUNT is
-     right afterward, but the array CONTENTS at those low indices are not --
-     a rename_local() lookup for a capture done only after the body is
-     emitted can answer the body's own unrelated renamed name, or the bare
-     source name once the body pushed fewer entries (`_cell_recv` instead of
-     `_cell__y6_recv`, an undeclared identifier at the C level). */
-  char **cap_rn = ncap > 0 ? sp_xcalloc((size_t)ncap, sizeof *cap_rn) : NULL;
-  if (ncap > 0 && !cap_rn) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-  for (int i = 0; i < ncap; i++) {
-    cap_rn[i] = sp_xstrdup(rename_local(caps.v[i]));
-  }
-
-  /* Capture self if the body accesses ivars or dispatches to self implicitly */
-  int cap_self = 0;
-  const char *cap_self_class = NULL;
-  int self_is_value = 0;   /* value-type self is captured by value (sp_X), not sp_X* */
-  int self_is_ptr = 1;     /* but a value-type `initialize` still receives self as sp_X* */
-  /* a reopened Array, Hash, Object or Numeric takes self boxed (an
-     sp_RbVal, as emit_method_signature writes it), and is captured so */
-  int self_boxed = 0;
-  int uses_self = body >= 0 && (fiber_body_uses_self(c, body) || alias_chain_uses_self(c, body, 0, fiber_chain_uses_self, 0));
-  for (int l = 0; full_bind && l < 2 && !uses_self; l++) {
-    int fdn = 0; const int *fdv = nt_arr(nt, fbp.pn, l ? "keywords" : "optionals", &fdn);
-    for (int k = 0; k < fdn && !uses_self; k++) {
-      int dv = nt_ref(nt, fdv[k], "value");
-      if (dv >= 0) uses_self = fiber_body_uses_self(c, dv) || alias_chain_uses_self(c, dv, 0, fiber_chain_uses_self, 0);
-    }
-  }
-  ScopeAbi e_abi = encl ? repr_scope_abi(c, (int)(encl - c->scopes)) : (ScopeAbi){0};
-  if (e_abi.takes_self && uses_self) {
-    cap_self = 1;
-    cap_self_class = c->classes[encl->class_id].c_name;
-    self_boxed = e_abi.self_kind == SA_SELF_BOXED;
-    self_is_value = c->classes[encl->class_id].is_value_type;
-    self_is_ptr = e_abi.self_kind != SA_SELF_VOBJ;
-  }
-  /* a reopened builtin whose self is its raw value, no pointer (a Range's
-     sp_Range, an Integer's sp_int: emit_method_self_ctype): captured by
-     value, as its signature takes it; no heap reference to scan */
-  char self_raw[48] = "";
-  if (cap_self && !self_boxed && !self_is_value) {
-    Buf st; memset(&st, 0, sizeof st);
-    emit_self_ctype_for_kind(c, e_abi.self_kind, encl->class_id, &st);
-    if (st.p && st.len > 0 && st.len < sizeof self_raw && st.p[st.len - 1] != '*') snprintf(self_raw, sizeof self_raw, "%s", st.p);
-    free(st.p);
-  }
-
-  /* A class method that takes its receiving class as _sp_cls hands it to the
-     body in the capture struct too: the body is a function of its own, where
-     _sp_cls is not in scope (a `to_enum` in such a method). */
-  int cap_cls = e_abi.takes_self_cls;
-
-  /* Emit capture struct + GC scan function when there are captured vars or self */
-  if (ncap > 0 || cap_self || cap_cls) {
-    buf_printf(&g_pbuf.proc_protos, "typedef struct {");
-    if (cap_cls) buf_puts(&g_pbuf.proc_protos, " sp_Class self_cls;");
-    if (cap_self && self_boxed) buf_puts(&g_pbuf.proc_protos, " sp_RbVal self_val;");
-    else if (cap_self && self_raw[0]) buf_printf(&g_pbuf.proc_protos, " %sself_val;", self_raw);
-    else if (cap_self) buf_printf(&g_pbuf.proc_protos, self_is_value ? " sp_%s self_val;" : " sp_%s *self_ptr;", cap_self_class);
-    for (int i = 0; i < ncap; i++) {
-      LocalVar *lv = encl ? scope_local(encl, caps.v[i]) : NULL;
-      if (lv && lv->is_cell) {
-        /* a shared cell pointer (see emit_scope_decls): float -> sp_float*,
-           poly -> sp_RbVal*, heap object -> its typed pointer, else sp_int*. */
-        buf_puts(&g_pbuf.proc_protos, " ");
-        emit_cell_elem_type(c, lv, &g_pbuf.proc_protos);
-        buf_printf(&g_pbuf.proc_protos, " *c_%s;", caps.v[i]);
-      }
-      else {
-        TyKind ct = lv ? lv->type : TY_POLY;
-        buf_printf(&g_pbuf.proc_protos, " ");
-        if (lv) emit_slot_ctype(c, lv, &g_pbuf.proc_protos); else emit_ctype(c, ct, &g_pbuf.proc_protos);
-        buf_printf(&g_pbuf.proc_protos, " c_%s;", caps.v[i]);
-      }
-    }
-    buf_printf(&g_pbuf.proc_protos, " } _fib_cap_%s;\n", fid);
-    buf_printf(&g_pbuf.proc_protos, "static void _fib_cap_scan_%s(void *p) {\n", fid);
-    buf_printf(&g_pbuf.proc_protos, "  sp_gc_mark(p);\n");
-    buf_printf(&g_pbuf.proc_protos, "  _fib_cap_%s *_c = (_fib_cap_%s *)p;\n", fid, fid);
-    if (cap_self && self_boxed)
-      buf_puts(&g_pbuf.proc_protos, "  sp_mark_rbval(_c->self_val);\n");
-    else if (cap_self && self_raw[0]) { /* (a raw value: nothing to mark) */ }
-    else if (cap_self && !self_is_value)
-      buf_printf(&g_pbuf.proc_protos, "  if (_c->self_ptr) sp_gc_mark((void *)_c->self_ptr);\n");
-    else if (cap_self && class_needs_scan(&c->classes[encl->class_id]))
-      buf_printf(&g_pbuf.proc_protos, "  sp_%s__gc_scan(&_c->self_val);\n", cap_self_class);
-    for (int i = 0; i < ncap; i++) {
-      LocalVar *lv = encl ? scope_local(encl, caps.v[i]) : NULL;
-      TyKind ct = lv ? lv->type : TY_POLY;
-      if (lv && lv->is_cell) {
-        buf_printf(&g_pbuf.proc_protos, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", caps.v[i], caps.v[i]);
-      }
-      else if (fiber_cap_needs_root(ct)) {
-        if (ct == TY_POLY) buf_printf(&g_pbuf.proc_protos, "  sp_mark_rbval(_c->c_%s);\n", caps.v[i]);
-        else buf_printf(&g_pbuf.proc_protos, "  if (_c->c_%s) sp_gc_mark((void *)_c->c_%s);\n", caps.v[i], caps.v[i]);
-      }
-    }
-    buf_printf(&g_pbuf.proc_protos, "}\n");
-  }
-
-  /* Emit fiber body function prototype before main bodies */
-  buf_printf(&g_pbuf.proc_protos, "static void %s(sp_Fiber *_fb);\n", fname);
-
-  /* Emit the fiber body function into a LOCAL buffer, not directly into
-     g_pbuf.procs. A nested `Fiber.new` in this body re-enters emit_fiber_new while
-     we are mid-emission; if both wrote to g_pbuf.procs the inner function
-     definition would land inside this one (an illegal C nested function).
-     Building into a local buffer lets the inner body append its own complete
-     definition to g_pbuf.procs first; we append ours after it (both at file
-     scope). */
+  /* Build the fiber body in a local buffer so nested Fiber.new bodies append
+     their own file-scope definitions to g_pbuf.procs ahead of ours. */
   Buf body_buf = {0};
   int literals = fzl_mark();
   Buf *pb = &body_buf;
   ahead_body_enter(c);
-  buf_printf(pb, "static void %s(sp_Fiber *_fb) {\n", fname);
-  buf_puts(pb, "    SP_GC_SAVE();\n");
+  buf_printf(pb, "static void %s(sp_Fiber *_fb) {\n    SP_GC_SAVE();\n", F.fname);
   size_t fib_frame_ins = pb->len;
 
-  /* Save global emission state */
   CgPre sv_pre = cg_pre_enter(NULL, 1);
   CgEmitState sv_cg = cg_function_enter();
   EnsureCtx *handlers = enter_function_handlers();
-  const char *sv_self = sv_cg.self.self;
-  g_cg.fn.c_ret_void = 1;   /* the C function is `static void` */
-  /* A `return` written in a fiber/thread body cannot reach its home method:
-     the body runs on its own stack, and CRuby answers the same shape with
-     LocalJumpError whether the home is still on the stack or not, at the top
-     level as well. Route it through sp_proc_return with an id no home can
-     carry (ids come from sp_proc_home_seq, which starts at 0), so it takes
-     that function's not-found tail: LocalJumpError, with the returned value
-     staged as #exit_value, exactly as a proc outliving its home does. */
+  F.sv_self = sv_cg.self.self;
+  g_cg.fn.c_ret_void = 1;
   g_cg.fn.proc_return_home = "-1"; g_cg.fn.proc_toplevel_return = 0;
-  RenPark ren_sv = ren_park(0);   /* as a proc body: park the caller's renames */
-  /* (no block is spliced here: the body's own is not the one yield and block_given? name, which is the enclosing
-     method's, captured) */
+  RenPark ren_sv = ren_park(0);
   g_cg.yield.block_id = -1; g_cg.yield.block_nren = 0;
-  /* g_block_param_name is the name of the &block a body calls through
-     (`blk.call(x)`, `blk[x]`), which is_block_call splices the active block
-     for. A Thread.new / Fiber.new block's own first parameter is not that: it
-     is a plain value, and naming it here made `ab[1]` on a yielded Array
-     splice the body into itself with ab rebound to 1 (`Thread.new([lo, hi])
-     { |ab| ab[1] - ab[0] }` answered a nonsense difference). Only the
-     Enumerator generator's yielder rides this name (`y << v` / `y.yield v`
-     lower to Fiber.yield through g_yielder_name). */
-  g_cg.yield.block_param_name = as_gen ? bp0 : NULL;
-  g_cg.fn.yielder_name = as_gen ? bp0 : NULL;   /* `y << v` -> Fiber.yield in the body */
+  g_cg.yield.block_param_name = as_gen ? F.bp0 : NULL;
+  g_cg.fn.yielder_name = as_gen ? F.bp0 : NULL;
   g_cg.fn.ret_type = TY_POLY; g_cg.fn.ret_handle = 0; g_cg.fn.ret_oint = 0; g_cg.fn.res.poly = 0; g_cg.fn.res.var = NULL;
-  /* Value-type self is captured by value (sp_X self), so ivar access in the
-     body uses `.`; a pointer self uses `->`. */
-  g_cg.self.self_deref = (cap_self && self_is_value) ? "." : "->";
+  g_cg.self.self_deref = (F.cap_self && F.self_is_value) ? "." : "->";
   g_cg.fn.fn_pr_label = NULL; g_cg.fn.fn_pr_var = NULL; g_cg.fn.fn_ret_type = TY_POLY; g_cg.fn.fn_ret_handle = 0; g_cg.fn.fn_ret_oint = 0;
-  /* The funnel itself is parked with its mirror, as the proc emitter parks
-     it: `_pr_done` and `_prret` belong to the method's C function, and an
-     `ensure` in the body ended in a `goto` to them from this one. */
   g_cg.fn.method_pr_label = NULL; g_cg.fn.method_pr_var = NULL;
-  g_cg.loop.brk_ser_var = NULL;   /* fresh function context */
-  /* the body reads its captures from its own _fc, never from an enclosing
-     proc's _cap: a fiber made inside a lifted block read `pr` through a
-     `_cap` its C function doesn't have */
+  g_cg.loop.brk_ser_var = NULL;
   g_cg.fn.cap_struct = NULL; g_cg.fn.cap_names = NULL;
-  /* A `break` written directly in a fiber/thread body -- not inside a block
-     or a C loop within it -- has nothing to deliver to and cannot reach one
-     across the body's own stack. It fell through to a bare C `break;` with no
-     loop around it, which did not compile. g_c_ret_void marks the body and
-     g_c_loop_depth tells the BreakNode emitter whether a real loop is in
-     scope; where neither holds it throws a serial no live scope carries
-     (sp_brk_seq starts at 1), taking sp_brk_throw's not-found tail: CRuby's
-     LocalJumpError "break from proc-closure", value staged as #exit_value. */
   g_cg.loop.c_depth = 0;
-  g_cg.fn.fiber_body = body;
+  g_cg.fn.fiber_body = F.body;
   g_cg.loop.brk_skip_id = -1;
   g_cg.fn.exc_frame_depth = 0; g_cg.fn.method_pr_exc_depth = 0; g_cg.fn.rescue_save_depth = 0;
   g_cg.fn.ensure_depth = 0; g_cg.loop.ensure_base = 0;
 
-  /* Unpack capture struct */
-  if (ncap > 0 || cap_self || cap_cls) {
-    buf_printf(pb, "    _fib_cap_%s *_fc = (_fib_cap_%s *)_fb->user_data;\n", fid, fid);
-    if (cap_cls) buf_puts(pb, "    sp_Class _sp_cls = _fc->self_cls;\n    (void)_sp_cls;\n");
-    if (cap_self && self_boxed) {
-      const char *svar = sv_self ? sv_self : "self";
-      buf_printf(pb, "    sp_RbVal %s = _fc->self_val;\n", svar);
-      buf_printf(pb, "    SP_GC_ROOT_RBVAL(%s);\n", svar);
-    }
-    else if (cap_self && self_raw[0]) {
-      const char *svar = sv_self ? sv_self : "self";
-      buf_printf(pb, "    %s%s = _fc->self_val;\n", self_raw, svar);
-    }
-    else if (cap_self && self_is_value) {
-      /* value-type self: a by-value copy; its heap fields stay reachable through
-         the rooted capture struct (scanned above), so no separate root. */
-      const char *svar = sv_self ? sv_self : "self";
-      buf_printf(pb, "    sp_%s %s = _fc->self_val;\n", cap_self_class, svar);
-    }
-    else if (cap_self) {
-      const char *svar = sv_self ? sv_self : "self";
-      buf_printf(pb, "    sp_%s *%s = _fc->self_ptr;\n", cap_self_class, svar);
-      buf_printf(pb, "    SP_GC_ROOT(%s);\n", svar);
-    }
-    for (int i = 0; i < ncap; i++) {
-      LocalVar *lv = encl ? scope_local(encl, caps.v[i]) : NULL;
-      if (lv && lv->is_cell) {
-        /* unpack the shared cell pointer; reads/writes go through (*_cell_<name>)
-           (emit_local_ref), so the write reaches the enclosing scope. */
-        buf_puts(pb, "    ");
-        emit_cell_elem_type(c, lv, pb);
-        buf_printf(pb, " *_cell_%s = _fc->c_%s;\n", caps.v[i], caps.v[i]);
-        buf_printf(pb, "    SP_GC_ROOT(_cell_%s);\n", caps.v[i]);
-        continue;
-      }
-      TyKind ct = lv ? lv->type : TY_POLY;
-      const char *rn = rename_local(caps.v[i]);
-      buf_printf(pb, "    ");
-      if (lv) emit_slot_ctype(c, lv, pb); else emit_ctype(c, ct, pb);
-      buf_printf(pb, " lv_%s = _fc->c_%s;\n", rn, caps.v[i]);
-      if (fiber_cap_needs_root(ct)) {
-        if (ct == TY_POLY) buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", rn);
-        else buf_printf(pb, "    SP_GC_ROOT(lv_%s);\n", rn);
-      }
-    }
-  }
+  fiber_emit_body_prologue(&F, &fib_locals, &fib_decls, &fib_dlocals, pb);
+  free(fib_locals.v); free(fib_decls.v); free(fib_dlocals.v);
 
-  /* Block param: first resume value (or nil on initial resume) */
-  for (int i = 0; encl && i < fib_dlocals.n; i++) {
-    LocalVar *lv = scope_local(encl, fib_dlocals.v[i]);
-    if (nameset_has(&fbp.names, fib_dlocals.v[i]) || nameset_has(&caps, fib_dlocals.v[i])) continue;
-    if (lv && lv->type != TY_UNKNOWN && !lv->is_cell) declare_local(c, pb, lv, proc_local_needs_volatile(c, blk, lv));
-  }
-  if (full_bind) emit_fiber_full_bind(c, &fbp, encl, &caps, pb);
-  else if (multi_bind) {
-    /* the args were packed into a poly array; bind each param to an element
-       (nil past the end), matching a positional block binding (#2976) */
-    for (int bi = 0; bi < nbp; bi++) {
-      const char *bpn = rename_local(bp_names[bi]);
-      /* one non-array value binds the first param only, as a proc does */
-      char ex[256];
-      snprintf(ex, sizeof ex, "(_fb->resumed_value.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_fb->resumed_value.cls_id))"
-                              " ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(%d)) : %s",
-               bi, bi == 0 ? "_fb->resumed_value" : "sp_box_nil()");
-      if (is_thread && emit_thread_param_unbox(c, encl ? scope_local(encl, bp_names[bi]) : NULL, bpn, ex, pb)) continue;
-      buf_printf(pb, "    sp_RbVal lv_%s = %s;\n", bpn, ex);
-      buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
-    }
-  }
-  else if (rest_bind) {
-    /* A rest param collects the resume arguments as an array. pass_argc says
-       how many there were, so resume([1, 2]) binds [[1, 2]] and resume(nil)
-       [nil]. When it isn't known (-1: a splat, or a Thread's argument) nil is
-       empty, an array is the list, and anything else a one-element list. */
-    const char *bpn = rename_local(bp_rest);
-    /* (boxed where the body writes the param a value of another kind, `|*r| r = [1]`) */
-    LocalVar *rlv = encl ? scope_local(encl, bp_rest) : NULL;
-    int boxed = rlv && rlv->type == TY_POLY;
-    buf_printf(pb, boxed ? "    sp_RbVal lv_%s = sp_box_nullable_obj((void *)" : "    sp_PolyArray *lv_%s = ", bpn);
-    buf_printf(pb, "({ sp_RbVal _rv = _fb->resumed_value; int _pn = _fb->pass_argc;"
-                   " _pn > 1 ? sp_poly_to_poly_array(_rv)"
-                   " : _pn == 0 || (_pn < 0 && _rv.tag == SP_TAG_NIL) ? sp_PolyArray_new()"
-                   " : (_pn < 0 && _rv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_rv.cls_id))"
-                   " ? sp_poly_to_poly_array(_rv)"
-                   " : ({ sp_PolyArray *_ra = sp_PolyArray_new(); sp_PolyArray_push(_ra, _rv); _ra; }); })%s;\n",
-               boxed ? ", SP_BUILTIN_POLY_ARRAY)" : "");
-    buf_printf(pb, boxed ? "    SP_GC_ROOT_RBVAL(lv_%s);\n" : "    SP_GC_ROOT(lv_%s);\n", bpn);
-    if (boxed && rlv->is_cell && !nameset_has(&caps, bp_rest))
-      buf_printf(pb, "    sp_RbVal *_cell_%s = (sp_RbVal *)sp_gc_alloc(sizeof(sp_RbVal), NULL, sp_cell_scan_rbval);\n"
-                     "    SP_GC_ROOT(_cell_%s);\n    *_cell_%s = lv_%s;\n", bp_rest, bp_rest, bp_rest, bpn);
-    else if (!boxed) emit_fiber_rest_cell(encl, bp_rest, &caps, pb);
-  }
-  else if (bp0) {
-    const char *bpn = rename_local(bp0);
-    /* a generator's parameter is the yielder: as a value (a proc inside the
-       body captured it) it is the fiber itself under the Yielder id, whose
-       `<<` the runtime answers with Fiber.yield; the body's own `y << v` is
-       lowered to Fiber.yield directly (g_yielder_name) */
-    if (as_gen) buf_printf(pb, "    sp_RbVal lv_%s = sp_box_obj((void *)_fb, SP_BUILTIN_YIELDER);\n", bpn);
-    /* |a| takes the first of several values, as a proc does */
-    LocalVar *blv = encl ? scope_local(encl, bp0) : NULL;
-    const char *first = "_fb->pass_argc > 1 ? sp_poly_index_poly(_fb->resumed_value, sp_box_int(0)) : _fb->resumed_value";
-    int typed = !as_gen && is_thread && emit_thread_param_unbox(c, blv, bpn, first, pb);
-    if (!as_gen && !typed) {
-      buf_printf(pb, "    sp_RbVal lv_%s = %s;\n", bpn, first);
-    }
-    if (!typed) buf_printf(pb, "    SP_GC_ROOT_RBVAL(lv_%s);\n", bpn);
-    /* captured by a lifted proc: it lives in a cell, seeded from the slot,
-       of the slot's own kind where the slot is typed */
-    if (blv && blv->is_cell && !nameset_has(&caps, bp0)) {
-      Buf ct; memset(&ct, 0, sizeof ct);
-      if (typed) emit_slot_ctype(c, blv, &ct);
-      const char *cty = typed ? ct.p : "sp_RbVal";
-      buf_printf(pb, "    %s *_cell_%s = (%s *)sp_gc_alloc(sizeof(%s), NULL, %s);\n", cty, bp0, cty, cty,
-                 typed ? "NULL" : "sp_cell_scan_rbval");
-      buf_printf(pb, "    SP_GC_ROOT(_cell_%s);\n", bp0);
-      buf_printf(pb, "    *_cell_%s = lv_%s;\n", bp0, bpn);
-      free(ct.p);
-    }
-  }
-
-  /* Declare fiber-body locals (those written in the body, not captured) */
-  if (encl) {
-    for (int i = 0; i < encl->nlocals; i++) {
-      LocalVar *lv = &encl->locals[i];
-      if (lv->is_param) continue;
-      if (!lv->name) continue;
-      { int is_bp = full_bind && nameset_has(&fbp.names, lv->name);
-        for (int bi = 0; bi < nbp; bi++) if (sp_streq(lv->name, bp_names[bi])) { is_bp = 1; break; }
-        /* (and the rest param a body writes, `|*r| r = t`) */
-        if (rest_bind && bp_rest && sp_streq(lv->name, bp_rest)) is_bp = 1;
-        if (is_bp) continue; }   /* block params declared above */
-      if (nameset_has(&caps, lv->name)) continue;
-      if (!nameset_has(&fib_locals, lv->name) && !nameset_has(&fib_decls, lv->name)) continue;
-      if (nameset_has(&fib_dlocals, lv->name)) continue;
-      if (lv->type == TY_UNKNOWN) continue;
-      /* A celled local that is NOT in caps is the body's own (see the capture
-         rule above): allocate its cell here, once per fiber, rather than
-         unpacking a shared one from the capture struct. */
-      if (lv->is_cell) { emit_cell_decl(c, encl, lv, pb); continue; }
-      declare_local(c, pb, lv, proc_local_needs_volatile(c, blk, lv));
-    }
-  }
-  free(fib_locals.v);
-  free(fib_decls.v);
-  free(fib_dlocals.v);
-
-  /* Emit body: all-but-last as side-effect statements, last sets yielded_value.
-     For void/nil last statements emit as stmt first then set yielded=nil. A
-     generator (as_gen) yields imperatively via `y << v` mid-body, but its final
-     body value still lands in yielded_value: that is the value read on the
-     terminating resume, which sp_enum_gen_pull surfaces as StopIteration#result. */
-  /* A yield in this body reaches the lowered method's block through the cell
-     the frame carries, not a local (#3355). */
+  /* A yield in this body reaches the lowered method's block through the cell (#3355). */
   g_cg.loop.c_depth = 0;
   g_cg.fn.ensure_depth = 0; g_cg.loop.ensure_base = 0;
   int sv_yblkc = g_cg.fn.yblk_celled;
   {
     const char *ybn = (g_cg.fn.lowered_blk_name && g_cg.fn.lowered_blk_name[0]) ? g_cg.fn.lowered_blk_name : "__yblk__";
-    LocalVar *yblv = encl ? scope_local(encl, ybn) : NULL;
-    if (yblv && yblv->is_cell && nameset_has(&caps, ybn)) g_cg.fn.yblk_celled = 1;
+    LocalVar *yblv = F.encl ? scope_local(F.encl, ybn) : NULL;
+    if (yblv && yblv->is_cell && nameset_has(&F.caps, ybn)) g_cg.fn.yblk_celled = 1;
   }
-  if (body >= 0) {
-    int bn = 0; const int *bb = nt_arr(nt, body, "body", &bn);
-    for (int k = 0; k < bn - 1; k++) emit_stmt(c, bb[k], pb, 1);
-    if (bn > 0) {
-      int last = bb[bn - 1];
-      Repr lr = repr_of(c, last);
-      TyKind lty = lr.as_ty;
-      Buf sref_fb; memset(&sref_fb, 0, sizeof sref_fb);
-      Buf pre_fb; memset(&pre_fb, 0, sizeof pre_fb);
-      if (as_gen && stmt_is_yielder_push(c, last, bp0)) {
-        /* A generator ending in a bare `y << v` yields v, then terminates with
-           the yielder as its result, which `<<` answers. */
-        emit_stmt(c, last, pb, 1);
-        buf_printf(pb, "    _fb->yielded_value = lv_%s;\n", rename_local(bp0));
-      }
-      else if (ty_is_unknown_or_void(lty)) {
-        emit_stmt(c, last, pb, 1);
-        buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
-      }
-      else if (lty == TY_NIL) {
-        emit_stmt(c, last, pb, 1);
-        buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
-      }
-      /* a String the rule shares is the thread's value
-         itself (`Thread.new { s }.value << x` changes s): its handle, boxed */
-      else if ((ty_is_string(lty)) && fiber_tail_str_handle(c, last, &pre_fb, &sref_fb)) {
-        if (pre_fb.p) buf_puts(pb, pre_fb.p);
-        buf_puts(pb, "    _fb->yielded_value = ");
-        str_box_handle(pb, sref_fb.p);
-        buf_puts(pb, ";\n");
-        free(sref_fb.p);
-        free(pre_fb.p);
-      }
-      else {
-        free(pre_fb.p);
-        Buf pre2 = {0}, vb = {0};
-        CgPre sv2 = cg_pre_enter(&pre2, 1);
-        /* an Integer / Float with its nil beside the value boxes as that oint */
-        int lo2 = lr.kind != RK_BOXED && oint_kind(lty) && repr_has_opt(c, last);
-        /* (a call answering its String as a handle is read as one, and boxed as one) */
-        int lh = lty == TY_STRING && lr.kind != RK_BOXED && !arg_ran_first(last, 0) && repr_native_call_handle(c, last);
-        if (lo2) emit_oint_expr(c, last, lty, &vb);
-        else if (lh) emit_native_string_handle(c, last, &vb);
-        else emit_expr(c, last, &vb);
-        cg_pre_leave(sv2);
-        if (pre2.p) buf_puts(pb, pre2.p);
-        buf_printf(pb, "    _fb->yielded_value = ");
-        if (lr.kind == RK_BOXED) {
-          buf_puts(pb, vb.p ? vb.p : "sp_box_nil()");
-        }
-        else if (lo2) buf_printf(pb, "%s(%s)", oint_box(lty), vb.p ? vb.p : "");
-        else {
-          /* Everything else goes through the generic boxer. The open/close pair
-             that used to stand here knows the scalars, the arrays and the
-             objects, and NOT the hashes -- so a `Thread.new { h.each { } }`,
-             whose tail answers the hash, emitted a bare `_fb->yielded_value =
-             <sp_StrIntHash *>` with an unbalanced close paren after it (#4081).
-             A by-value struct tail (`(1..3).each { }` answers its Range) had
-             already needed the generic form for the same reason (#3587). */
-          Buf rb2 = {0};
-          /* (a String tail is boxed by its face: the handle its slot or call answers, the bytes otherwise) */
-          emit_boxed_repr(c, repr_rendered(c, lty, lr.handle || lh), vb.p ? vb.p : "", &rb2);
-          buf_puts(pb, rb2.p ? rb2.p : "sp_box_nil()");
-          free(rb2.p);
-        }
-        buf_puts(pb, ";\n");
-        free(pre2.p); free(vb.p);
-      }
-    }
-    else {
-      buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
-    }
-  }
-  else {
-    buf_puts(pb, "    _fb->yielded_value = sp_box_nil();\n");
-  }
+  fiber_emit_body_tail(&F, pb);
 
   buf_puts(pb, "}\n");
   if (!g_no_root_frame) gc_frame_build(c, pb, fib_frame_ins, decide_node_site(c->nt, id));
 
-  /* Append the completed body to g_pbuf.procs. Any nested fiber bodies emitted
-     while building body_buf already appended themselves to g_pbuf.procs, so they
-     precede this definition there; both sit at file scope. */
   buf_drain_to(&body_buf, &g_pbuf.procs);
   fzl_publish(literals);
   ahead_body_leave(c);
 
-  /* Restore emission state */
   ren_unpark(&ren_sv);
   cg_pre_leave(sv_pre);
   cg_frame_leave(&sv_cg);
   restore_function_handlers(handlers);
 
-  /* Emit creation expression:
-     If there are captures, allocate a GC-managed capture struct, fill it,
-     assign to fiber->user_data, then return the fiber.
-     Without captures: just sp_Fiber_new(fname). */
-  if (ncap > 0 || cap_self || cap_cls) {
-    int tc = ++g_tmp;
-    /* For a generator the fiber is created lazily by the enumerator, so only the
-       capture struct is built here and handed to sp_Enumerator_new_gen. */
-    int tf = as_gen ? -1 : ++g_tmp;
-    if (!as_gen) {
-      emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_Fiber *_t%d = sp_Fiber_new(%s);\n", tf, fname);
-      emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tf);
-    }
-    emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "_fib_cap_%s *_t%d = (_fib_cap_%s *)sp_gc_alloc(sizeof(_fib_cap_%s), NULL, _fib_cap_scan_%s);\n",
-               fid, tc, fid, fid, fid);
-    /* Root the capture struct before it is handed off: for a generator it goes
-       straight into sp_Enumerator_new_gen, whose enumerator allocation can
-       trigger a GC while the struct is reachable only through this unrooted C
-       local (the !as_gen path links it into the already-rooted fiber below, but
-       rooting here covers both uniformly). */
-    emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", tc);
-    if (cap_cls) {
-      /* a spliced class method has its receiving class in self */
-      emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "_t%d->self_cls = %s;\n", tc, encl->yields && sv_self ? sv_self : cmethod_cls_token(c, encl));
-    }
-    if (cap_self) {
-      emit_indent(g_pre, g_indent);
-      if (self_boxed || self_raw[0]) buf_printf(g_pre, "_t%d->self_val = %s;\n", tc, sv_self ? sv_self : "self");
-      else buf_printf(g_pre, self_is_value ? (self_is_ptr ? "_t%d->self_val = *%s;\n"
-                                                      : "_t%d->self_val = %s;\n")
-                                      : "_t%d->self_ptr = %s;\n",
-                 tc, sv_self ? sv_self : "self");
-    }
-    for (int i = 0; i < ncap; i++) {
-      LocalVar *lv = encl ? scope_local(encl, caps.v[i]) : NULL;
-      /* No shadow publish here: the cell was published at the binding, at
-         the top of the body, and the body may have REASSIGNED it since --
-         `keep { i }; i += 100; keep { i }` had the second fill copy the
-         loop's stale slot over the 100 the first proc was to see. */
-      emit_indent(g_pre, g_indent);
-      /* The enclosing proc's capture of the name is this proc's too -- unless
-         the name is renamed here: then it is an INLINED callee's local that
-         only shares the spelling. A yielding `scope` method with a local
-         `block` inlined inside a proc capturing the caller's `&block` had
-         its nested `each` proc filled from the enclosing capture's cell, a
-         Proc's where a boxed value's was declared (incompatible pointer
-         types in the C), and a read of the wrong variable. */
-      if (cg_is_captured(caps.v[i]) && sp_streq(cap_rn[i], caps.v[i]))
-        buf_printf(g_pre, "_t%d->c_%s = ((%s *)_cap)->c_%s;\n", tc, caps.v[i], g_cg.fn.cap_struct, caps.v[i]);
-      else if (lv && lv->is_cell)
-        /* the rename resolved above, before the fiber body's own emission
-           could clobber the table: an INLINED callee's locals are renamed
-           (`only` -> `_y1234_only`) and the cell is DECLARED under the
-           renamed name by emit_scope_decls, so capturing under the source
-           name emits a reference to an identifier that does not exist. */
-        buf_printf(g_pre, "_t%d->c_%s = _cell_%s;\n", tc, caps.v[i], cap_rn[i]);   /* the shared cell pointer */
-      else
-        buf_printf(g_pre, "_t%d->c_%s = lv_%s;\n", tc, caps.v[i], cap_rn[i]);
-    }
-    for (int i = 0; i < ncap; i++) free(cap_rn[i]);
-    free(cap_rn);
-    if (as_gen) {
-      buf_printf(b, "sp_enum_mark_pair(sp_Enumerator_new_gen(%s, _t%d, ", fname, tc);
-      emit_enum_size_arg(c, id, size_node, b);
-      buf_puts(b, "))");
-    }
-    else {
-      emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_gc_wb((void *)_t%d); _t%d->user_data = _t%d;\n", tf, tf, tc);
-      buf_printf(b, "_t%d", tf);
-    }
-  }
-  else if (as_gen) {
-    buf_printf(b, "sp_enum_mark_pair(sp_Enumerator_new_gen(%s, NULL, ", fname);
-    emit_enum_size_arg(c, id, size_node, b);
-    buf_puts(b, "))");
-  }
-  else {
-    buf_printf(b, "sp_Fiber_new(%s)", fname);
-  }
+  fiber_emit_creation(&F, size_node, b);
+
   g_cg.fn.yblk_celled = sv_yblkc;
-  free(caps.v);
-  free(fbp.names.v);
+  for (int i = 0; i < F.caps.n; i++) free(F.cap_rn[i]);
+  free(F.cap_rn);
+  free(F.caps.v);
+  free(F.fbp.names.v);
 }
 
 /* Does a proc body reference `self` -- explicitly, via an ivar, via `super`, or
