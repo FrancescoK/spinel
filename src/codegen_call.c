@@ -7807,187 +7807,156 @@ static int emit_boxed_each_enum(Compiler *c, int id, int ea, const char *lab, in
   buf_printf(b, "} _t%d ? sp_box_nullable_obj((void *)_t%d, SP_BUILTIN_ENUMERATOR) : _t%d; })", te, te, tr);
   return 1;
 }
-static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
+/* Desugared internal Enumerable / exception / instance_eval / runtime helpers. */
+static int emit_internal_enum_helper_call(Compiler *c, int id, int recv, const char *name,
+                                          int argc, const int *argv, Buf *b) {
   const NodeTable *nt = c->nt;
-  const char *name = nt_str(nt, id, "name");
-  int recv = nt_ref(nt, id, "receiver");
-  int argc;
-  const int *argv = call_args(nt, id, &argc);
-  /* __enum_chain(arr): the desugared Enumerable#chain / Enumerator#+. The arg is
-     already the concatenation of every source's #to_a, so the chain enumerator
-     just snapshots it. #2545 / #2548 / #2551 */
-  /* a class value a desugared `exception` is sent to */
-  if (recv < 0 && sp_streq(name, "__exc_class") && argc == 1) {
-    if (repr_as_ty(c, argv[0]) == TY_CLASS) { buf_puts(b, "sp_exc_class("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-    else { buf_puts(b, "sp_exc_class(sp_unbox_class("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); }
-    return 1;
-  }
-  /* a Proc with the self its body reads at run time bound to argv[1]
-     (dmp_runtime_proc): the binding is taken by the call that follows */
-  if (recv < 0 && sp_streq(name, "__ie_bind") && argc == 2) {
-    buf_puts(b, "sp_ie_bind_lambda(");
-    if (repr_as_ty(c, argv[0]) == TY_PROC && repr_of(c, argv[0]).kind != RK_BOXED) emit_expr(c, argv[0], b);
-    else { buf_puts(b, "sp_dmp_proc("); emit_boxed(c, argv[0], b); buf_puts(b, ")"); }
-    buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_puts(b, ")");
-    return 1;
-  }
-  /* whether an instance_eval bound the runtime self of the proc around it
-     (ie_rself_give_self): its prologue's _sp_rself_bound, false elsewhere */
-  if (recv < 0 && sp_streq(name, "__rself_bound") && argc == 0) {
-    buf_puts(b, g_cg.self.ie_rself_on ? "_sp_rself_bound" : g_cg.self.ie_nil_ivars ? "1" : "0");
-    return 1;
-  }
-  if (recv < 0 && sp_streq(name, "__enum_chain") && argc == 1) {
-    buf_puts(b, "sp_enum_chain_new("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-    return 1;
-  }
-  /* __enum_chain_of([*sources]): the desugared Enumerator::Chain.new */
-  if (recv < 0 && sp_streq(name, "__enum_chain_of") && argc == 1) {
-    if (nt_int(nt, id, "chain_live", 0)) buf_puts(b, "sp_enum_chain_live(");
-    else buf_puts(b, "sp_enum_chain_of(");
-    emit_boxed(c, argv[0], b); buf_puts(b, ")");
-    return 1;
-  }
-  /* __aseq_step(recv, limit, step): a blockless step's Enumerator::ArithmeticSequence
-     (desugar_arith_seq_step), from the receiver and the arguments in the order written */
-  if (recv < 0 && sp_streq(name, "__aseq_step") && argc == 3) {
-    int t0 = ++g_tmp, t1 = ++g_tmp, t2 = ++g_tmp;
-    buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t0, " ", b);
-    emit_root_boxed_node(c, argv[1], t1, " ", b);
-    buf_printf(b, "sp_RbVal _t%d = ", t2); emit_boxed(c, argv[2], b);
-    buf_printf(b, "; sp_aseq_new(_t%d, _t%d, _t%d, %d); })", t0, t1, t2, (int)nt_int(nt, id, "aseq_form", 0));
-    return 1;
-  }
-  if (recv < 0 && sp_streq(name, "__enum_pairs") && argc == 1) {
-    buf_puts(b, "sp_enum_pairs_new("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-    return 1;
-  }
-  /* __enum_as_call(e, recv, :m): the generator e of a blockless method's
-     copy, inspecting as the call it stands for, `#<Enumerator: recv:m>` */
-  if (recv < 0 && sp_streq(name, "__enum_as_call") && argc == 3 &&
-      repr_as_ty(c, argv[0]) == TY_ENUMERATOR && nt_kind(nt, argv[2]) == NK_SymbolNode) {
-    int ts = ++g_tmp;
-    buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ts, " ", b);
-    buf_puts(b, "sp_enum_set_insp("); emit_expr(c, argv[0], b);
-    buf_printf(b, ", _t%d, ", ts);
-    emit_str_literal(b, nt_str(nt, argv[2], "value"));
-    buf_puts(b, ", 0, sp_box_nil()); })");
-    return 1;
-  }
-  /* __enum_sizeless(each, ifnone): find(ifnone)'s Enumerator, the plain each
-     whose size is nil, as a search's is, and which keeps ifnone */
-  if (recv < 0 && sp_streq(name, "__enum_sizeless") && argc == 2) {
-    if (repr_as_ty(c, argv[0]) == TY_ENUMERATOR) {
-      int ti = ++g_tmp;
-      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ti, " ", b);
-      buf_puts(b, "sp_enum_sizeless_copy("); emit_expr(c, argv[0], b); buf_printf(b, ", _t%d); })", ti);
+  if (recv < 0) {
+    if (sp_streq(name, "__exc_class") && argc == 1) {
+      if (repr_as_ty(c, argv[0]) == TY_CLASS) { buf_puts(b, "sp_exc_class("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
+      else { buf_puts(b, "sp_exc_class(sp_unbox_class("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); }
+      return 1;
     }
-    else if (repr_as_ty(c, argv[0]) == TY_POLY && repr_as_ty(c, id) == TY_POLY) {
-      if (emit_boxed_each_enum(c, id, argv[0], NULL, argv[1], b)) return 1;
-      int te = ++g_tmp, ti = ++g_tmp;
-      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], te, " ", b); emit_root_boxed_node(c, argv[1], ti, " ", b);
-      buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_ENUMERATOR && _t%d.v.p) ? sp_box_nullable_obj((void *)sp_enum_sizeless_copy((sp_Enumerator *)_t%d.v.p, _t%d), SP_BUILTIN_ENUMERATOR) : _t%d; })", te, te, te, te, ti, te);
+    if (sp_streq(name, "__ie_bind") && argc == 2) {
+      buf_puts(b, "sp_ie_bind_lambda(");
+      if (repr_as_ty(c, argv[0]) == TY_PROC && repr_of(c, argv[0]).kind != RK_BOXED) emit_expr(c, argv[0], b);
+      else { buf_puts(b, "sp_dmp_proc("); emit_boxed(c, argv[0], b); buf_puts(b, ")"); }
+      buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_puts(b, ")");
+      return 1;
     }
-    else emit_expr(c, argv[0], b);
-    return 1;
+    if (sp_streq(name, "__rself_bound") && argc == 0) {
+      buf_puts(b, g_cg.self.ie_rself_on ? "_sp_rself_bound" : g_cg.self.ie_nil_ivars ? "1" : "0");
+      return 1;
+    }
+    if (argc == 1 && (sp_streq(name, "__enum_chain") || sp_streq(name, "__enum_chain_of") || sp_streq(name, "__enum_pairs"))) {
+      const char *fn = sp_streq(name, "__enum_chain") ? "sp_enum_chain_new"
+                     : sp_streq(name, "__enum_pairs") ? "sp_enum_pairs_new"
+                     : nt_int(nt, id, "chain_live", 0) ? "sp_enum_chain_live" : "sp_enum_chain_of";
+      buf_printf(b, "%s(", fn); emit_boxed(c, argv[0], b); buf_puts(b, ")");
+      return 1;
+    }
+    if (sp_streq(name, "__aseq_step") && argc == 3) {
+      int t0 = ++g_tmp, t1 = ++g_tmp, t2 = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t0, " ", b);
+      emit_root_boxed_node(c, argv[1], t1, " ", b);
+      buf_printf(b, "sp_RbVal _t%d = ", t2); emit_boxed(c, argv[2], b);
+      buf_printf(b, "; sp_aseq_new(_t%d, _t%d, _t%d, %d); })", t0, t1, t2, (int)nt_int(nt, id, "aseq_form", 0));
+      return 1;
+    }
+    if (sp_streq(name, "__enum_as_call") && argc == 3 &&
+        repr_as_ty(c, argv[0]) == TY_ENUMERATOR && nt_kind(nt, argv[2]) == NK_SymbolNode) {
+      int ts = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ts, " ", b);
+      buf_puts(b, "sp_enum_set_insp("); emit_expr(c, argv[0], b);
+      buf_printf(b, ", _t%d, ", ts);
+      emit_str_literal(b, nt_str(nt, argv[2], "value"));
+      buf_puts(b, ", 0, sp_box_nil()); })");
+      return 1;
+    }
+    if (sp_streq(name, "__enum_sizeless") && argc == 2) {
+      if (repr_as_ty(c, argv[0]) == TY_ENUMERATOR) {
+        int ti = ++g_tmp;
+        buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ti, " ", b);
+        buf_puts(b, "sp_enum_sizeless_copy("); emit_expr(c, argv[0], b); buf_printf(b, ", _t%d); })", ti);
+      }
+      else if (repr_as_ty(c, argv[0]) == TY_POLY && repr_as_ty(c, id) == TY_POLY) {
+        if (emit_boxed_each_enum(c, id, argv[0], NULL, argv[1], b)) return 1;
+        int te = ++g_tmp, ti = ++g_tmp;
+        buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], te, " ", b); emit_root_boxed_node(c, argv[1], ti, " ", b);
+        buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_ENUMERATOR && _t%d.v.p) ? sp_box_nullable_obj((void *)sp_enum_sizeless_copy((sp_Enumerator *)_t%d.v.p, _t%d), SP_BUILTIN_ENUMERATOR) : _t%d; })", te, te, te, te, ti, te);
+      }
+      else emit_expr(c, argv[0], b);
+      return 1;
+    }
+    if (sp_streq(name, "__enum_named") && argc == 2) {
+      const char *lab = nt_str(nt, id, "enum_label");
+      if (repr_as_ty(c, argv[0]) != TY_ENUMERATOR || !lab) { emit_expr(c, argv[0], b); return 1; }
+      TyKind st = repr_as_ty(c, argv[1]);
+      if ((sp_streq(lab, "take_while") || sp_streq(lab, "drop_while")) && (ty_is_array(st) || ty_is_hash(st) || st == TY_RANGE)) {
+        buf_puts(b, "sp_poly_enum_named("); emit_boxed(c, argv[1], b);
+        buf_printf(b, ", SPL(\"%s\"))", lab);
+        return 1;
+      }
+      int te = ++g_tmp;
+      buf_printf(b, "({ sp_Enumerator *_t%d = ", te); emit_expr(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT(_t%d); sp_enum_with_src(_t%d, ", te, te); emit_boxed(c, argv[1], b);
+      buf_printf(b, ", SPL(\"%s\")); _t%d; })", lab, te);
+      return 1;
+    }
+    if (sp_streq(name, "__enum_named") && argc == 1) {
+      const char *lab = nt_str(nt, id, "enum_label");
+      if (lab && repr_as_ty(c, argv[0]) == TY_POLY && repr_as_ty(c, id) == TY_POLY) {
+        if (emit_boxed_each_enum(c, id, argv[0], lab, -1, b)) return 1;
+        int te = ++g_tmp;
+        buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], te, " ", b);
+        buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_ENUMERATOR && _t%d.v.p) ? sp_box_nullable_obj((void *)sp_enum_named((sp_Enumerator *)_t%d.v.p, SPL(\"%s\")), SP_BUILTIN_ENUMERATOR) : _t%d; })", te, te, te, te, lab, te);
+        return 1;
+      }
+      if (repr_as_ty(c, argv[0]) != TY_ENUMERATOR || !lab) { emit_expr(c, argv[0], b); return 1; }
+      int ea = argv[0], er = nt_kind(nt, ea) == NK_CallNode ? nt_ref(nt, ea, "receiver") : -1;
+      int ec = 0; (void)nt_call_args(nt, ea, &ec);
+      if (er >= 0 && ec == 0 && nt_ref(nt, ea, "block") < 0 && sp_streq(nt_str(nt, ea, "name"), "each")) {
+        if (repr_of(c, er).kind == RK_BOXED) {
+          buf_puts(b, "sp_poly_enum_named("); emit_boxed(c, er, b);
+          buf_printf(b, ", SPL(\"%s\"))", lab);
+          return 1;
+        }
+        if (repr_as_ty(c, er) == TY_ENUMERATOR) {
+          buf_puts(b, "sp_enum_reenum_named("); emit_expr(c, er, b);
+          buf_printf(b, ", SPL(\"%s\"))", lab);
+          return 1;
+        }
+      }
+      buf_puts(b, "sp_enum_named("); emit_expr(c, argv[0], b);
+      buf_printf(b, ", SPL(\"%s\"))", lab);
+      return 1;
+    }
+    if (sp_streq(name, "__enum_each_answer") && argc == 0) {
+      LocalVar *sv = scope_local(comp_scope_of(c, id), "__self");
+      if (!sv) { unsupported_feature(c, id, "__enum_each_answer outside a builtin's copy"); buf_puts(b, "sp_box_nil()"); return 1; }
+      if (sv->type == TY_POLY) buf_printf(b, "sp_poly_each_answer(lv_%s)", rename_local("__self"));
+      else buf_printf(b, "lv_%s", rename_local("__self"));
+      return 1;
+    }
+    if (sp_streq(name, "__enum_pairs") && argc == 3) {
+      int tp = ++g_tmp, ts = ++g_tmp, tm = ++g_tmp;
+      if (repr_as_ty(c, argv[1]) == TY_ENUMERATOR) {
+        buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Enumerator", argv[1], ts, " ", b);
+        buf_printf(b, "sp_RbVal _t%d = ", tm); emit_boxed(c, argv[2], b);
+        buf_printf(b, "; sp_Enumerator_with_object_enum(_t%d, _t%d); })", ts, tm);
+        return 1;
+      }
+      buf_printf(b, "({ sp_RbVal _t%d = ", tp); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", tp, ts); emit_boxed(c, argv[1], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ts, tm); emit_boxed(c, argv[2], b);
+      if (repr_of(c, argv[1]).kind == RK_BOXED && some_class_sizeless(c, id)) {
+        int te = ++g_tmp;
+        buf_printf(b, "; sp_Enumerator *_t%d = sp_enum_pairs_ewo(_t%d, _t%d, _t%d); ", te, tp, ts, tm);
+        emit_user_nosize_mark(c, id, NULL, ts, te, b);
+        buf_printf(b, "_t%d; })", te);
+      }
+      else buf_printf(b, "; sp_enum_pairs_ewo(_t%d, _t%d, _t%d); })", tp, ts, tm);
+      return 1;
+    }
+    if (argc == 1 && sp_streq(name, "__rtm_method_name") && cplan_builtin_call(c, id)) {
+      int t = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t, " ", b);
+      buf_printf(b, "_t%d.tag == SP_TAG_SYM ? (sp_sym)_t%d.v.i : "
+                    "({ const char *_name = sp_poly_to_name(_t%d); sp_sym_intern_n(_name, sp_str_byte_len(_name)); }); })", t, t, t);
+      return 1;
+    }
+    if (sp_streq(name, "__enum_count_int") && argc == 1) {
+      int t = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t, " ", b);
+      buf_printf(b, "sp_poly_arg_int_chk(_t%d); })", t);
+      return 1;
+    }
   }
   /* e.detect with no block: find's row, under the name the call was written with */
   if (recv >= 0 && argc == 0 && nt_ref(nt, id, "block") < 0 && sp_streq(name, "find") &&
       nt_str(nt, id, "orig_name") && repr_as_ty(c, recv) == TY_ENUMERATOR && repr_as_ty(c, id) == TY_ENUMERATOR) {
     buf_puts(b, "sp_enum_reenum_named("); emit_expr(c, recv, b);
     buf_printf(b, ", SPL(\"%s\"))", nt_str(nt, id, "orig_name"));
-    return 1;
-  }
-  /* __enum_named(each): a blockless Enumerable method's Enumerator over its
-     receiver's each, labeled with the method the call names (enum_label,
-     which desugar_builtin_enum_calls sets in the method's copy for the
-     call), as CRuby's #inspect shows it and with_index answers by it */
-  /* (__enum_named(e, self): a generator the definition made, over the receiver) */
-  if (recv < 0 && sp_streq(name, "__enum_named") && argc == 2) {
-    const char *lab = nt_str(nt, id, "enum_label");
-    if (repr_as_ty(c, argv[0]) != TY_ENUMERATOR || !lab) { emit_expr(c, argv[0], b); return 1; }
-    /* (a builtin collection's own steps, walked as an Enumerator's are, with the consumer's answers) */
-    TyKind st = repr_as_ty(c, argv[1]);
-    if ((sp_streq(lab, "take_while") || sp_streq(lab, "drop_while")) && (ty_is_array(st) || ty_is_hash(st) || st == TY_RANGE)) {
-      buf_puts(b, "sp_poly_enum_named("); emit_boxed(c, argv[1], b);
-      buf_printf(b, ", SPL(\"%s\"))", lab);
-      return 1;
-    }
-    int te = ++g_tmp;
-    buf_printf(b, "({ sp_Enumerator *_t%d = ", te); emit_expr(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_enum_with_src(_t%d, ", te, te); emit_boxed(c, argv[1], b);
-    buf_printf(b, ", SPL(\"%s\")); _t%d; })", lab, te);
-    return 1;
-  }
-  if (recv < 0 && sp_streq(name, "__enum_named") && argc == 1) {
-    const char *lab = nt_str(nt, id, "enum_label");
-    /* (a receiver's own each, a user class's, answers what it answers) */
-    /* (a boxed each, as in a copy two calls share, one with a block: an
-       Enumerator it returns is labeled at run time, so its each runs the
-       method, where an Enumerator over `each` walked the receiver) */
-    if (lab && repr_as_ty(c, argv[0]) == TY_POLY && repr_as_ty(c, id) == TY_POLY) {
-      if (emit_boxed_each_enum(c, id, argv[0], lab, -1, b)) return 1;
-      int te = ++g_tmp;
-      buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], te, " ", b);
-      buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_ENUMERATOR && _t%d.v.p) ? sp_box_nullable_obj((void *)sp_enum_named((sp_Enumerator *)_t%d.v.p, SPL(\"%s\")), SP_BUILTIN_ENUMERATOR) : _t%d; })", te, te, te, te, lab, te);
-      return 1;
-    }
-    if (repr_as_ty(c, argv[0]) != TY_ENUMERATOR || !lab) { emit_expr(c, argv[0], b); return 1; }
-    /* (a boxed receiver's blockless each: one that is no collection raises the NoMethodError of the method the
-       call names, `"abc".max_by`, not of each) */
-    { int ea = argv[0], er = nt_kind(nt, ea) == NK_CallNode ? nt_ref(nt, ea, "receiver") : -1;
-      int ec = 0; (void)nt_call_args(nt, ea, &ec);
-      if (er >= 0 && ec == 0 && nt_ref(nt, ea, "block") < 0 && sp_streq(nt_str(nt, ea, "name"), "each") &&
-          repr_of(c, er).kind == RK_BOXED) {
-        buf_puts(b, "sp_poly_enum_named(");
-        emit_boxed(c, er, b);
-        buf_printf(b, ", SPL(\"%s\"))", lab);
-        return 1;
-      }
-      /* (an Enumerator's each is itself: the call's is a new one over it) */
-      TyKind et = er >= 0 ? repr_as_ty(c, er) : TY_UNKNOWN;
-      if (et == TY_ENUMERATOR && ec == 0 && nt_ref(nt, ea, "block") < 0 && sp_streq(nt_str(nt, ea, "name"), "each")) {
-        buf_puts(b, "sp_enum_reenum_named("); emit_expr(c, er, b);
-        buf_printf(b, ", SPL(\"%s\"))", lab);
-        return 1;
-      } }
-    buf_puts(b, "sp_enum_named("); emit_expr(c, argv[0], b);
-    buf_printf(b, ", SPL(\"%s\"))", lab);
-    return 1;
-  }
-  /* __enum_each_answer: what the copy's receiver (__self) answered for its each with a block, itself, but a boxed
-     Enumerator's walk's result (sp_poly_each_answer: the collection an `each` Enumerator was made from, a
-     generator's value), as Enumerator#each_with_index answers */
-  if (recv < 0 && sp_streq(name, "__enum_each_answer") && argc == 0) {
-    LocalVar *sv = scope_local(comp_scope_of(c, id), "__self");
-    /* (every copy of a Ruby-written builtin has its receiver as __self) */
-    if (!sv) { unsupported_feature(c, id, "__enum_each_answer outside a builtin's copy"); buf_puts(b, "sp_box_nil()"); return 1; }
-    if (sv->type == TY_POLY) buf_printf(b, "sp_poly_each_answer(lv_%s)", rename_local("__self"));
-    else buf_printf(b, "lv_%s", rename_local("__self"));
-    return 1;
-  }
-  /* __enum_pairs(pairs, receiver, memo): a blockless each_with_object's */
-  if (recv < 0 && sp_streq(name, "__enum_pairs") && argc == 3) {
-    int tp = ++g_tmp, ts = ++g_tmp, tm = ++g_tmp;
-    /* over an Enumerator, the pairs are made from it as they are pulled
-       (sp_Enumerator_with_object_enum), and the eager pair walk of the first
-       argument is not run: a generator runs only as far as it is read */
-    if (repr_as_ty(c, argv[1]) == TY_ENUMERATOR) {
-      buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Enumerator", argv[1], ts, " ", b);
-      buf_printf(b, "sp_RbVal _t%d = ", tm); emit_boxed(c, argv[2], b);
-      buf_printf(b, "; sp_Enumerator_with_object_enum(_t%d, _t%d); })", ts, tm);
-      return 1;
-    }
-    buf_printf(b, "({ sp_RbVal _t%d = ", tp); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", tp, ts); emit_boxed(c, argv[1], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ts, tm); emit_boxed(c, argv[2], b);
-    if (repr_of(c, argv[1]).kind == RK_BOXED && some_class_sizeless(c, id)) {
-      int te = ++g_tmp;
-      buf_printf(b, "; sp_Enumerator *_t%d = sp_enum_pairs_ewo(_t%d, _t%d, _t%d); ", te, tp, ts, tm);
-      emit_user_nosize_mark(c, id, NULL, ts, te, b);
-      buf_printf(b, "_t%d; })", te);
-    }
-    else buf_printf(b, "; sp_enum_pairs_ewo(_t%d, _t%d, _t%d); })", tp, ts, tm);
     return 1;
   }
   if (argc == 2 && an_builtin_enum_item_call(nt, id)) {
@@ -7998,27 +7967,16 @@ static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
     buf_puts(b, ")");
     return 1;
   }
-  if (recv < 0 && argc == 1 && sp_streq(name, "__rtm_method_name") && cplan_builtin_call(c, id)) {
-    int t = ++g_tmp;
-    buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t, " ", b);
-    buf_printf(b, "_t%d.tag == SP_TAG_SYM ? (sp_sym)_t%d.v.i : "
-                  "({ const char *_name = sp_poly_to_name(_t%d); sp_sym_intern_n(_name, sp_str_byte_len(_name)); }); })", t, t, t);
-    return 1;
-  }
-  /* Enumerable count arguments use the same strict conversion as native counts. */
-  if (recv < 0 && sp_streq(name, "__enum_count_int") && argc == 1) {
-    int t = ++g_tmp;
-    buf_puts(b, "({ "); emit_root_boxed_node(c, argv[0], t, " ", b);
-    buf_printf(b, "sp_poly_arg_int_chk(_t%d); })", t);
-    return 1;
-  }
-  /* ---- Complex / Rational value types ---- */
-  if (emit_kernel_fn(c, id, recv, name, 3, b)) return 1;
-  if (recv >= 0) {
-    NodeKind rrk = nt_kind(nt, recv);
-    /* Complex.polar(magnitude, angle) */
-    if (rrk == NK_ConstantReadNode && key_name(c, recv) &&
-        sp_streq(key_name(c, recv), "Complex") && sp_streq(name, "polar") && argc >= 1) {
+  return 0;
+}
+
+/* Complex.polar / Complex.rect, TY_COMPLEX builtin ops, and Int/Float <op> Complex. */
+static int emit_complex_ctor_and_ops(Compiler *c, int id, int recv, TyKind crt, const char *name,
+                                     int argc, const int *argv, Buf *b) {
+  const NodeTable *nt = c->nt;
+  NodeKind rrk = nt_kind(nt, recv);
+  if (rrk == NK_ConstantReadNode && key_name(c, recv) && sp_streq(key_name(c, recv), "Complex")) {
+    if (sp_streq(name, "polar") && argc >= 1) {
       if (emit_complex_not_real(c, argv, argc, b)) return 1;
       if (emit_complex_real_args(c, argv, argc, 1, b)) return 1;
       buf_puts(b, "sp_complex_polar(");
@@ -8029,106 +7987,81 @@ static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
       buf_printf(b, ", %d)", complex_part_is_f(c, argv[0]));
       return 1;
     }
-    /* Complex.rect(re[, im]) / .rectangular: the component-pair constructor. */
-    if (rrk == NK_ConstantReadNode && key_name(c, recv) &&
-        sp_streq(key_name(c, recv), "Complex") &&
-        (is_rectangular_alias(name)) && argc >= 1 && argc <= 2) {
+    if (is_rectangular_alias(name) && argc >= 1 && argc <= 2) {
       if (emit_complex_not_real(c, argv, argc, b)) return 1;
       if (emit_complex_real_args(c, argv, argc, 0, b)) return 1;
       emit_complex_pair(c, argv[0], argc == 2 ? argv[1] : -1, b);
       return 1;
     }
-    TyKind crt = repr_as_ty(c, recv);
-    /* Complex: builtin-op rows (builtin_ops.c) */
-    if (crt == TY_COMPLEX && emit_builtin_op(c, id, recv, crt, name, b)) return 1;
-    /* Integer/Float <op> Complex: lift the scalar to re+0i. */
-    if ((ty_is_int_or_float(crt)) && argc == 1 && repr_as_ty(c, argv[0]) == TY_COMPLEX) {
-      if (is_basic_arith(name)) {
-        const char *fn = name[0] == '+' ? "add" : name[0] == '-' ? "sub" : name[0] == '*' ? "mul" : "div";
-        /* a real times a Complex multiplies each part (Complex#* with a
-           real), so each part keeps its kind: 3 * Complex(1.0, 2) is (3.0+6i);
-           see sp_complex_imul for a Bignum-sized Integer */
-        if (name[0] == '*') {
-          buf_puts(b, crt == TY_FLOAT ? "sp_complex_fmul((sp_float)(" : "sp_complex_imul((int64_t)(");
-          emit_expr(c, recv, b); buf_puts(b, "), "); emit_expr(c, argv[0], b); buf_puts(b, ")");
-          return 1;
-        }
-        buf_printf(b, "sp_complex_%s(", fn); emit_complex_coerce(c, recv, b);
-        buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, ")");
+  }
+  if (crt == TY_COMPLEX && emit_builtin_op(c, id, recv, crt, name, b)) return 1;
+  if (ty_is_int_or_float(crt) && argc == 1 && repr_as_ty(c, argv[0]) == TY_COMPLEX) {
+    if (is_basic_arith(name)) {
+      if (name[0] == '*') {
+        buf_puts(b, crt == TY_FLOAT ? "sp_complex_fmul((sp_float)(" : "sp_complex_imul((int64_t)(");
+        emit_expr(c, recv, b); buf_puts(b, "), "); emit_expr(c, argv[0], b); buf_puts(b, ")");
         return 1;
       }
-      if (is_eq_or_ne(name)) {
-        buf_printf(b, "(%ssp_complex_eq(", name[0] == '!' ? "!" : ""); emit_complex_coerce(c, recv, b);
-        buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, "))");
-        return 1;
-      }
-    }
-    /* Proc#curry and curry application. curry(nil) -- literal or a nil-typed
-       variable -- is CRuby's spelling of no count; a real count rides into
-       the accumulator (sp_curry_new_n), whose constructor raises CRuby's
-       ArgumentError when the count leaves the lambda's min..max -- literal
-       and computed counts take the same path, and the AST supplies the max
-       the runtime meta cannot see. */
-    if (crt == TY_PROC && sp_streq(name, "curry") &&
-        (argc == 0 ||
-         (argc == 1 && (repr_as_ty(c, argv[0]) == TY_INT ||
-                        repr_as_ty(c, argv[0]) == TY_NIL ||
-                        repr_of(c, argv[0]).kind == RK_BOXED ||
-                        nt_kind(nt, argv[0]) == NK_NilNode)))) {
-      if (argc == 1 && nt_kind(nt, argv[0]) != NK_NilNode) {
-        /* the receiver is usually built right here; root it while the count
-           expression runs, which may allocate (the compose-operand hazard).
-           An int-typed count validates directly; a nil-typed or boxed one is
-           decided at run time, exactly as CRuby's proc_curry reads it. */
-        Repr cr = repr_of(c, argv[0]);
-        /* an Integer count that can be nil goes boxed, nil included: the
-           boxed constructor reads nil as no count */
-        int plain = cr.kind == RK_SCALAR && cr.as_ty == TY_INT;
-        int tcn = ++g_tmp;
-        buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Proc", recv, tcn, " ", b);
-        buf_printf(b, "sp_curry_new_%s(_t%d, ", plain ? "n" : "v", tcn);
-        /* a NILABLE Integer count went boxed above: sp_curry_new_v reads
-           its nil as CRuby's nil count (no count at all), which is what
-           `curry(h[:missing])` means, so it must not be refused (#4896) */
-        if (plain) emit_int_expr_nilable(c, argv[0], b);
-        else emit_boxed(c, argv[0], b);
-        buf_printf(b, ", %d); })", curry_count_max(c, recv));
-        return 1;
-      }
-      buf_puts(b, "sp_curry_new("); emit_expr(c, recv, b); buf_puts(b, ")");
+      const char *fn = name[0] == '+' ? "add" : name[0] == '-' ? "sub" : "div";
+      buf_printf(b, "sp_complex_%s(", fn); emit_complex_coerce(c, recv, b);
+      buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, ")");
       return 1;
     }
-    /* A curried proc reports as a lambda Proc: #arity -1 (variadic), #lambda?
-       true, #class Proc. #2651 */
-    if (crt == TY_CURRY && argc == 0 && sp_streq(name, "arity")) {
-      buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), (sp_int)-1)");
+    if (is_eq_or_ne(name)) {
+      buf_printf(b, "(%ssp_complex_eq(", name[0] == '!' ? "!" : ""); emit_complex_coerce(c, recv, b);
+      buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, "))");
       return 1;
     }
-    if (crt == TY_CURRY && argc == 0 && sp_streq(name, "source_location")) {
-      buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), sp_box_nil())");
+  }
+  return 0;
+}
+
+/* Proc#curry and all TY_CURRY introspection/application methods. */
+static int emit_curry_call(Compiler *c, int id, int recv, TyKind crt, const char *name,
+                           int argc, const int *argv, Buf *b) {
+  const NodeTable *nt = c->nt;
+  if (crt == TY_PROC && sp_streq(name, "curry") &&
+      (argc == 0 ||
+       (argc == 1 && (repr_as_ty(c, argv[0]) == TY_INT ||
+                      repr_as_ty(c, argv[0]) == TY_NIL ||
+                      repr_of(c, argv[0]).kind == RK_BOXED ||
+                      nt_kind(nt, argv[0]) == NK_NilNode)))) {
+    if (argc == 1 && nt_kind(nt, argv[0]) != NK_NilNode) {
+      Repr cr = repr_of(c, argv[0]);
+      int plain = cr.kind == RK_SCALAR && cr.as_ty == TY_INT;
+      int tcn = ++g_tmp;
+      buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Proc", recv, tcn, " ", b);
+      buf_printf(b, "sp_curry_new_%s(_t%d, ", plain ? "n" : "v", tcn);
+      if (plain) emit_int_expr_nilable(c, argv[0], b);
+      else emit_boxed(c, argv[0], b);
+      buf_printf(b, ", %d); })", curry_count_max(c, recv));
       return 1;
     }
-    if (crt == TY_CURRY && argc == 0 && sp_streq(name, "lambda?")) {
-      /* curry preserves the source proc's lambda-ness (#3052) */
+    buf_puts(b, "sp_curry_new("); emit_expr(c, recv, b); buf_puts(b, ")");
+    return 1;
+  }
+  if (crt != TY_CURRY) return 0;
+  if (argc == 0) {
+    if (sp_streq(name, "arity") || sp_streq(name, "source_location")) {
+      buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
+      buf_puts(b, sp_streq(name, "arity") ? "), (sp_int)-1)" : "), sp_box_nil())");
+      return 1;
+    }
+    if (sp_streq(name, "lambda?")) {
       int tcl = ++g_tmp;
       buf_printf(b, "({ sp_Curry *_t%d = ", tcl); emit_expr(c, recv, b);
-      buf_printf(b, "; (sp_bool)(_t%d && _t%d->target ? _t%d->target->lambda_p : 0); })",
-                 tcl, tcl, tcl);
+      buf_printf(b, "; (sp_bool)(_t%d && _t%d->target ? _t%d->target->lambda_p : 0); })", tcl, tcl, tcl);
       return 1;
     }
-    /* a curried Proc renders as the lambda it reports itself as */
-    if (crt == TY_CURRY && argc == 0 && (sp_streq(name, "to_s") || sp_streq(name, "inspect"))) {
+    if (sp_streq(name, "to_s") || sp_streq(name, "inspect")) {
       buf_puts(b, "sp_curry_inspect("); emit_expr(c, recv, b); buf_puts(b, ")");
       return 1;
     }
-    if (crt == TY_CURRY && argc == 0 && sp_streq(name, "to_proc")) {
-      /* the wrapping proc applies its call's arguments and realizes (#3864) */
+    if (sp_streq(name, "to_proc")) {
       buf_puts(b, "sp_curry_to_proc("); emit_expr(c, recv, b); buf_puts(b, ")");
       return 1;
     }
-    if (crt == TY_CURRY && argc == 0 && sp_streq(name, "parameters")) {
-      /* a curried proc's parameters are CRuby's [[:rest]], whatever the base.
-         The sym table is sealed by now, so :rest interns at run time. */
+    if (sp_streq(name, "parameters")) {
       int tro = ++g_tmp, tri = ++g_tmp;
       buf_puts(b, "({ (void)("); emit_expr_for_effect(c, recv, b);
       buf_printf(b, "); sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);"
@@ -8138,352 +8071,294 @@ static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
                  tro, tro, tri, tri, tri, tro, tri, tro);
       return 1;
     }
-    /* A zero-argument application is legal: it applies nothing, and on a
-       zero-arity base it is the call that realizes the curry (#3654). */
-    if (crt == TY_CURRY && is_proc_invoke(name) && argc == 0) {
-      int complete0 = 0; TyKind cret0 = TY_UNKNOWN;
-      int traced0 = curry_apply_info(c, id, &complete0, &cret0);
-      if (!traced0) {   /* run-time saturation, as above */
-        int tb = nt_ref(nt, id, "block") >= 0 ? poly_call_blk_proc(c, id, -1) : -1;
-        buf_puts(b, tb >= 0 ? "sp_curry_call_poly_blk(" : "sp_curry_call_poly("); emit_expr(c, recv, b);
-        buf_puts(b, ", 0, (sp_RbVal[]){sp_box_nil()}");
-        if (tb >= 0) buf_printf(b, ", _t%d", tb);
-        buf_puts(b, ")");
-        return 1;
-      }
-      emit_curry_apply_chain(c, id, recv, NULL, 0, complete0, cret0, b);
-      return 1;
-    }
-    if (crt == TY_CURRY && is_proc_invoke(name) && argc >= 1) {
-      /* The application that reaches the proc's arity realizes the curry to its
-         (int) result; earlier applications return another curry. curry[a, b]
-         chains one apply per argument. */
-      int complete = 0; TyKind cret = TY_UNKNOWN;
-      int traced = curry_apply_info(c, id, &complete, &cret);
-      /* The base's arity is unknown -- the curry came through a parameter, a
-         container, an untyped slot -- so whether THIS call saturates it is a
-         run-time property. Deciding it statically as "not yet" answered a Proc
-         where CRuby answers the value (#4068). */
-      if (!traced) {
-        int tb = nt_ref(nt, id, "block") >= 0 ? poly_call_blk_proc(c, id, -1) : -1;
-        int spread = 0;
-        for (int k = 0; k < argc; k++) spread |= nt_kind(nt, argv[k]) == NK_SplatNode;
-        if (spread) {
-          /* `curry.(*args)`: gathered first, then applied at once */
-          int tr = ++g_tmp, ta = ++g_tmp;
-          buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Curry", recv, tr, " ", b);
-          emit_root_new(b, "sp_PolyArray", ta, " ");
-          for (int k = 0; k < argc; k++) {
-            if (emit_poly_concat_splat(c, ta, argv[k], b)) { buf_puts(b, " "); continue; }
-            buf_printf(b, "sp_PolyArray_push(_t%d, ", ta);
-            emit_boxed(c, argv[k], b);
-            buf_puts(b, "); ");
-          }
-          buf_printf(b, "sp_curry_call_ary(_t%d, _t%d, ", tr, ta);
-          if (tb >= 0) buf_printf(b, "_t%d); })", tb);
-          else buf_puts(b, "NULL); })");
-          return 1;
+  }
+  if (is_proc_invoke(name)) {
+    int complete = 0; TyKind cret = TY_UNKNOWN;
+    int traced = curry_apply_info(c, id, &complete, &cret);
+    if (!traced) {
+      int tb = nt_ref(nt, id, "block") >= 0 ? poly_call_blk_proc(c, id, -1) : -1;
+      int spread = 0;
+      for (int k = 0; k < argc; k++) spread |= nt_kind(nt, argv[k]) == NK_SplatNode;
+      if (spread) {
+        int tr = ++g_tmp, ta = ++g_tmp;
+        buf_puts(b, "({ "); emit_root_ptr_node(c, "sp_Curry", recv, tr, " ", b);
+        emit_root_new(b, "sp_PolyArray", ta, " ");
+        for (int k = 0; k < argc; k++) {
+          if (emit_poly_concat_splat(c, ta, argv[k], b)) { buf_puts(b, " "); continue; }
+          buf_printf(b, "sp_PolyArray_push(_t%d, ", ta);
+          emit_boxed(c, argv[k], b);
+          buf_puts(b, "); ");
         }
-        buf_puts(b, tb >= 0 ? "sp_curry_call_poly_blk(" : "sp_curry_call_poly("); emit_expr(c, recv, b);
-        buf_printf(b, ", %d, (sp_RbVal[]){", argc);
-        for (int k = 0; k < argc; k++) { if (k) buf_puts(b, ", "); emit_boxed(c, argv[k], b); }
-        buf_puts(b, "}");
-        if (tb >= 0) buf_printf(b, ", _t%d", tb);
-        buf_puts(b, ")");
+        buf_printf(b, "sp_curry_call_ary(_t%d, _t%d, ", tr, ta);
+        if (tb >= 0) buf_printf(b, "_t%d); })", tb);
+        else buf_puts(b, "NULL); })");
         return 1;
       }
-      emit_curry_apply_chain(c, id, recv, argv, argc, complete, cret, b);
+      buf_puts(b, tb >= 0 ? "sp_curry_call_poly_blk(" : "sp_curry_call_poly("); emit_expr(c, recv, b);
+      buf_printf(b, ", %d, (sp_RbVal[]){", argc);
+      if (argc == 0) buf_puts(b, "sp_box_nil()");
+      else for (int k = 0; k < argc; k++) { if (k) buf_puts(b, ", "); emit_boxed(c, argv[k], b); }
+      buf_puts(b, "}");
+      if (tb >= 0) buf_printf(b, ", _t%d", tb);
+      buf_puts(b, ")");
       return 1;
     }
-    if (crt == TY_INT && sp_streq(name, "quo") && argc == 1) {
-      /* a Float argument makes quo a Float division (#2334); an int arg
-         yields the exact Rational */
-      if (repr_as_ty(c, argv[0]) == TY_FLOAT) {
-        buf_puts(b, "((sp_float)(");
-        emit_expr(c, recv, b); buf_puts(b, ") / (");
-        emit_float_expr(c, argv[0], b); buf_puts(b, "))");
-        return 1;
-      }
-      /* a quo the analysis typed boxed: by a Rational, a Bignum or a value
-         known only at run time, which the cast below read as an Integer (a C
-         error, or a Bignum's address as the denominator) */
-      if (repr_of(c, id).kind == RK_BOXED) {
-        buf_puts(b, "sp_poly_quo(sp_box_int(");
-        emit_expr(c, recv, b); buf_puts(b, "), ");
-        emit_boxed(c, argv[0], b); buf_puts(b, ")");
-        return 1;
-      }
-      int tq9 = ++g_tmp;
-      buf_printf(b, "({ sp_int _t%d = (sp_int)(", tq9);
-      emit_expr(c, argv[0], b);
-      buf_printf(b, "); if (_t%d == 0) sp_raise_cls(\"ZeroDivisionError\", \"divided by 0\");"
-                    " sp_rational_new((sp_int)(", tq9);
-      emit_expr(c, recv, b);
-      buf_printf(b, "), _t%d); })", tq9);
+    emit_curry_apply_chain(c, id, recv, argc ? argv : NULL, argc, complete, cret, b);
+    return 1;
+  }
+  return 0;
+}
+
+static void emit_float_or_rat_as_f(Compiler *c, int node, int is_rat, Buf *b) {
+  if (is_rat) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, node, b); buf_puts(b, ")"); }
+  else emit_float_expr(c, node, b);
+}
+
+/* Float <op> Rational or Rational <op> Float: coerce to Float. */
+static void emit_float_rat_mixed_op(Compiler *c, int recv, TyKind crt, const char *name, int arg0, Buf *b) {
+  int lft_rat = (crt == TY_RATIONAL);
+  if (sp_streq(name, "%") || sp_streq(name, "**")) {
+    const char *fn = sp_streq(name, "**") ? "sp_float_pow" : (lft_rat ? "sp_rat_fmod_f" : "sp_fmod");
+    buf_printf(b, "%s(", fn);
+    emit_float_or_rat_as_f(c, recv, lft_rat, b);
+    buf_puts(b, ", ");
+    emit_float_or_rat_as_f(c, arg0, !lft_rat, b);
+    buf_puts(b, ")");
+    return;
+  }
+  const char *cop = (sp_streq(name, "quo") || sp_streq(name, "fdiv")) ? "/" : name;
+  buf_puts(b, "((");
+  emit_float_or_rat_as_f(c, recv, lft_rat, b);
+  buf_printf(b, ") %s (", cop);
+  emit_float_or_rat_as_f(c, arg0, !lft_rat, b);
+  if (lft_rat && sp_streq(name, "fdiv")) buf_puts(b, " + SP_FLT(0.0)");
+  buf_puts(b, "))");
+}
+
+/* Integer <op> Rational: lift the Integer to n/1. */
+static int emit_int_rat_mixed_op(Compiler *c, int id, int recv, const char *name, int arg0, Buf *b) {
+  if (is_modulo_alias(name)) {
+    buf_puts(b, "sp_int_rat_mod("); emit_expr(c, recv, b);
+    buf_puts(b, ", "); emit_expr(c, arg0, b); buf_puts(b, ")");
+    return 1;
+  }
+  const char *pre = NULL, *suf = ")";
+  char prebuf[48], sufbuf[24];
+  if (is_basic_arith(name)) {
+    const char *fn = name[0] == '+' ? "add" : name[0] == '-' ? "sub" : name[0] == '*' ? "mul" : "div";
+    snprintf(prebuf, sizeof prebuf, "sp_rational_%s(", fn);
+    pre = prebuf;
+  }
+  else if (is_cmp_op(name)) {
+    pre = "(sp_rational_cmp(";
+    snprintf(sufbuf, sizeof sufbuf, ") %s 0)", name);
+    suf = sufbuf;
+  }
+  else if (sp_streq(name, "<=>")) {
+    int lift = repr_has_opt(c, id);
+    pre = lift ? "sp_oint_of(sp_rational_cmp(" : "sp_rational_cmp(";
+    suf = lift ? "))" : ")";
+  }
+  else if (sp_streq(name, "==") || sp_streq(name, "===") || sp_streq(name, "!=")) {
+    pre = name[0] == '!' ? "(!sp_rational_eq(" : "(sp_rational_eq(";
+    suf = "))";
+  }
+  if (!pre) return 0;
+  buf_printf(b, "%ssp_rational_new((sp_int)(", pre); emit_expr(c, recv, b);
+  buf_puts(b, "), 1), "); emit_expr(c, arg0, b); buf_puts(b, suf);
+  return 1;
+}
+
+/* Integer / Float / Rational mixed arithmetic, conversions, and Rational builtin ops. */
+static int emit_scalar_complex_rat_call(Compiler *c, int id, int recv, TyKind crt, const char *name,
+                                        int argc, const int *argv, Buf *b) {
+  if (crt == TY_INT && sp_streq(name, "quo") && argc == 1) {
+    if (repr_as_ty(c, argv[0]) == TY_FLOAT) {
+      buf_puts(b, "((sp_float)("); emit_expr(c, recv, b); buf_puts(b, ") / (");
+      emit_float_expr(c, argv[0], b); buf_puts(b, "))");
       return 1;
     }
-    /* Float <op> Rational (either side): CRuby coerces to Float. Arithmetic
-       stays float; comparisons are bool. */
-    if (argc == 1 &&
-        ((crt == TY_FLOAT && repr_as_ty(c, argv[0]) == TY_RATIONAL) ||
-         (crt == TY_RATIONAL && repr_as_ty(c, argv[0]) == TY_FLOAT)) &&
-        (is_arith_op(name) || is_cmp_op(name) || sp_streq(name, "==") ||
-         sp_streq(name, "!=") || sp_streq(name, "quo") || sp_streq(name, "fdiv"))) {
-      const char *cop = (sp_streq(name, "quo") || sp_streq(name, "fdiv")) ? "/" : name;
-      int lft_rat = (crt == TY_RATIONAL);
-      if (sp_streq(name, "%")) {
-        /* C's % is integer-only: modulo via fmod, floor-adjusted like Ruby;
-           a Rational's is Numeric#%, x - y * x.div(y) (sp_rat_fmod_f) */
-        buf_puts(b, lft_rat ? "sp_rat_fmod_f(" : "sp_fmod(");
-        if (lft_rat) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-        else emit_float_expr(c, recv, b);
-        buf_puts(b, ", ");
-        if (lft_rat) emit_float_expr(c, argv[0], b);
-        else { buf_puts(b, "sp_rational_to_f("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-        buf_puts(b, ")");
-        return 1;
-      }
-      if (sp_streq(name, "**")) {
-        buf_puts(b, "sp_float_pow(");
-        if (lft_rat) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-        else emit_float_expr(c, recv, b);
-        buf_puts(b, ", ");
-        if (lft_rat) emit_float_expr(c, argv[0], b);
-        else { buf_puts(b, "sp_rational_to_f("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-        buf_puts(b, ")");
-        return 1;
-      }
-      buf_puts(b, "((");
-      if (lft_rat) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, recv, b); buf_puts(b, ")"); }
-      else emit_float_expr(c, recv, b);
-      buf_printf(b, ") %s (", cop);
-      if (lft_rat) emit_float_expr(c, argv[0], b);
-      else { buf_puts(b, "sp_rational_to_f("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      /* Rational#fdiv divides by 0.0 for a zero of either sign, so the
-         quotient's sign is the receiver's: -0.0 + 0.0 is 0.0 */
-      if (lft_rat && sp_streq(name, "fdiv")) buf_puts(b, " + SP_FLT(0.0)");
-      buf_puts(b, "))");
+    if (repr_of(c, id).kind == RK_BOXED) {
+      buf_puts(b, "sp_poly_quo(sp_box_int("); emit_expr(c, recv, b); buf_puts(b, "), ");
+      emit_boxed(c, argv[0], b); buf_puts(b, ")");
       return 1;
     }
-    if (crt == TY_FLOAT && sp_streq(name, "quo") && argc == 1) {
-      /* Float#quo == / (float division); a non-numeric operand is the
-         arithmetic coercion failure, not the float slot's conversion one */
-      buf_puts(b, "((");
-      emit_expr(c, recv, b); buf_puts(b, ") / (sp_float)(");
-      emit_float_coerce_expr(c, argv[0], b); buf_puts(b, "))");
-      return 1;
+    int tq9 = ++g_tmp;
+    buf_printf(b, "({ sp_int _t%d = (sp_int)(", tq9); emit_expr(c, argv[0], b);
+    buf_printf(b, "); if (_t%d == 0) sp_raise_cls(\"ZeroDivisionError\", \"divided by 0\");"
+                  " sp_rational_new((sp_int)(", tq9);
+    emit_expr(c, recv, b); buf_printf(b, "), _t%d); })", tq9);
+    return 1;
+  }
+  if (argc == 1 &&
+      ((crt == TY_FLOAT && repr_as_ty(c, argv[0]) == TY_RATIONAL) ||
+       (crt == TY_RATIONAL && repr_as_ty(c, argv[0]) == TY_FLOAT)) &&
+      (is_arith_op(name) || is_cmp_op(name) || sp_streq(name, "==") ||
+       sp_streq(name, "!=") || sp_streq(name, "quo") || sp_streq(name, "fdiv"))) {
+    emit_float_rat_mixed_op(c, recv, crt, name, argv[0], b);
+    return 1;
+  }
+  if (crt == TY_FLOAT && sp_streq(name, "quo") && argc == 1) {
+    buf_puts(b, "(("); emit_expr(c, recv, b); buf_puts(b, ") / (sp_float)(");
+    emit_float_coerce_expr(c, argv[0], b); buf_puts(b, "))");
+    return 1;
+  }
+  if (crt == TY_INT && argc == 1 && is_pow_op(name) &&
+      emit_negative_int_power(c, id, recv, argv[0], NULL, b)) return 1;
+  if ((crt == TY_INT || crt == TY_FLOAT) && argc == 1 && sp_streq(name, "**") &&
+      repr_as_ty(c, argv[0]) == TY_COMPLEX) {
+    int tb = ++g_tmp;
+    if (crt == TY_FLOAT) {
+      buf_printf(b, "({ sp_Complex _t%d = sp_complex_new((", tb); emit_expr(c, recv, b);
+      buf_printf(b, "), 0.0, SP_CPLX_RE_F); sp_complex_pow_c(_t%d, ", tb);
     }
-    if (crt == TY_INT && argc == 1 && is_pow_op(name) &&
-        emit_negative_int_power(c, id, recv, argv[0], NULL, b)) return 1;
-    /* Integer ** Complex = the complex power (real base, complex exponent). */
-    if ((crt == TY_INT || crt == TY_FLOAT) && argc == 1 && sp_streq(name, "**") &&
-        repr_as_ty(c, argv[0]) == TY_COMPLEX) {
-      /* (CRuby's coerce: Complex(n, 0) ** e, exact for an exact e) */
-      int tb = ++g_tmp;
-      if (crt == TY_FLOAT) {
-        buf_printf(b, "({ sp_Complex _t%d = sp_complex_new((", tb); emit_expr(c, recv, b);
-        buf_printf(b, "), 0.0, SP_CPLX_RE_F); sp_complex_pow_c(_t%d, ", tb); emit_expr(c, argv[0], b); buf_puts(b, "); })");
-        return 1;
-      }
+    else {
       buf_printf(b, "({ sp_Complex _t%d = sp_complex_ii((sp_int)(", tb); emit_expr(c, recv, b);
-      buf_printf(b, "), 0); sp_complex_pow_c(_t%d, ", tb); emit_expr(c, argv[0], b); buf_puts(b, "); })");
-      return 1;
+      buf_printf(b, "), 0); sp_complex_pow_c(_t%d, ", tb);
     }
-    /* Integer ** Rational: the exact Rational for an exponent with
-       denominator 1, else a Float, or a Complex for a negative base, which
-       sp_poly_pow picks at run time (the operands in order, the base's box
-       rooted before the exponent's allocates) */
-    if (crt == TY_INT && argc == 1 && sp_streq(name, "**") &&
-        repr_as_ty(c, argv[0]) == TY_RATIONAL) {
-      int tb = ++g_tmp, te = ++g_tmp;
-      buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tb, " ", b);
-      buf_printf(b, "sp_Rational _t%d = ", te); emit_expr(c, argv[0], b);
-      buf_printf(b, "; sp_poly_pow(_t%d, sp_box_rational(_t%d)); })", tb, te);
-      return 1;
-    }
-    /* Integer#div with a Complex is a NoMethodError (#2619). */
-    if (crt == TY_INT && argc == 1 && sp_streq(name, "div") &&
-        repr_as_ty(c, argv[0]) == TY_COMPLEX) {
-      buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), (void)(");
-      emit_expr_for_effect(c, argv[0], b);
-      buf_puts(b, "), (sp_raise_cls(\"NoMethodError\", \"undefined method 'div' for an instance of Complex\"), 0))");
-      return 1;
-    }
-    /* Integer#fdiv(Rational) is the float quotient; #div(Rational) is the floor. */
-    if (crt == TY_INT && argc == 1 && sp_streq(name, "fdiv") &&
-        repr_as_ty(c, argv[0]) == TY_RATIONAL) {
+    emit_expr(c, argv[0], b); buf_puts(b, "); })");
+    return 1;
+  }
+  if (crt == TY_INT && argc == 1 && sp_streq(name, "**") && repr_as_ty(c, argv[0]) == TY_RATIONAL) {
+    int tb = ++g_tmp, te = ++g_tmp;
+    buf_puts(b, "({ "); emit_root_boxed_node(c, recv, tb, " ", b);
+    buf_printf(b, "sp_Rational _t%d = ", te); emit_expr(c, argv[0], b);
+    buf_printf(b, "; sp_poly_pow(_t%d, sp_box_rational(_t%d)); })", tb, te);
+    return 1;
+  }
+  if (crt == TY_INT && argc == 1 && sp_streq(name, "div") && repr_as_ty(c, argv[0]) == TY_COMPLEX) {
+    buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), (void)(");
+    emit_expr_for_effect(c, argv[0], b);
+    buf_puts(b, "), (sp_raise_cls(\"NoMethodError\", \"undefined method 'div' for an instance of Complex\"), 0))");
+    return 1;
+  }
+  if (crt == TY_INT && argc == 1 && repr_as_ty(c, argv[0]) == TY_RATIONAL) {
+    if (sp_streq(name, "fdiv")) {
       buf_puts(b, "((sp_float)("); emit_expr(c, recv, b);
       buf_puts(b, ") / sp_rational_to_f("); emit_expr(c, argv[0], b); buf_puts(b, "))");
       return 1;
     }
-    /* in the boxed slot promote gives the call, the exact floor, which can
-       pass the word (sp_poly_div_m) */
-    if (crt == TY_INT && argc == 1 && is_div_name(name) &&
-        repr_as_ty(c, argv[0]) == TY_RATIONAL && repr_of(c, id).kind == RK_BOXED) {
+    if (is_div_name(name) && repr_of(c, id).kind == RK_BOXED) {
       buf_puts(b, "sp_poly_div_m(sp_box_int("); emit_expr(c, recv, b);
       buf_puts(b, "), sp_box_rational("); emit_expr(c, argv[0], b); buf_puts(b, "))");
       return 1;
     }
-    if (crt == TY_INT && argc == 1 && sp_streq(name, "div") &&
-        repr_as_ty(c, argv[0]) == TY_RATIONAL) {
-      buf_puts(b, "sp_int_rat_div(");
-      emit_expr(c, recv, b); buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, ")");
+    if (sp_streq(name, "div")) {
+      buf_puts(b, "sp_int_rat_div("); emit_expr(c, recv, b);
+      buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, ")");
       return 1;
-    }
-    /* An Integer viewed as a Rational: numerator is self, denominator is 1.
-       These arms resolve BEFORE the int-receiver section that guards the
-       nil, so they ask the same two questions themselves: nil refuses
-       numerator and denominator, and answers to_r as (0/1). */
-    if (crt == TY_INT && sp_streq(name, "numerator") && argc == 0) {
-      if (recv_may_be_sentinel(c, recv)) {
-        int t = ++g_tmp;
-        buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
-        buf_printf(b, "); if (_t%d.nil) sp_raise_nomethod("
-                      "sp_nomethod_msg(\"numerator\", sp_box_nil())); _t%d.v; })", t, t);
-        return 1;
-      }
-      buf_puts(b, "("); emit_expr(c, recv, b); buf_puts(b, ")"); return 1;
-    }
-    if (crt == TY_INT && sp_streq(name, "denominator") && argc == 0) {
-      if (recv_may_be_sentinel(c, recv)) {
-        int t = ++g_tmp;
-        buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
-        buf_printf(b, "); if (_t%d.nil) sp_raise_nomethod("
-                      "sp_nomethod_msg(\"denominator\", sp_box_nil())); (sp_int)1; })", t);
-        return 1;
-      }
-      buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), 1)"); return 1;
-    }
-    if (crt == TY_INT && (sp_streq(name, "to_r") ||
-        (sp_streq(name, "rationalize") && argc <= 1)) && argc <= 1) {
-      /* Integer#rationalize ignores its epsilon, and nil's takes one too, but
-         the argument is still evaluated, after the receiver */
-      if (sp_streq(name, "rationalize") && argc == 1) {
-        int t = ++g_tmp;
-        Buf ap = {0}, av = {0};
-        emit_split_pre(c, argv[0], emit_expr, &ap, &av);
-        if (recv_may_be_sentinel(c, recv)) { buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b); }
-        else { buf_printf(b, "({ sp_int _t%d = (", t); emit_expr(c, recv, b); }
-        buf_printf(b, "); %s(void)(%s); ", ap.p ? ap.p : "", av.p ? av.p : "0");
-        if (recv_may_be_sentinel(c, recv)) buf_printf(b, "sp_rational_new(_t%d.nil ? 0 : _t%d.v, 1); })", t, t);
-        else buf_printf(b, "sp_rational_new(_t%d, 1); })", t);
-        free(ap.p); free(av.p);
-        return 1;
-      }
-      if (recv_may_be_sentinel(c, recv)) {
-        int t = ++g_tmp;
-        buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
-        buf_printf(b, "); sp_rational_new(_t%d.nil ? 0 : _t%d.v, 1); })", t, t);
-        return 1;
-      }
-      buf_puts(b, "sp_rational_new((sp_int)("); emit_expr(c, recv, b); buf_puts(b, "), 1)"); return 1;
-    }
-    /* The same (0/1) for a Float slot that can hold its nil; the Float section
-       below guards every name nil lacks, and these two nil has. nil's
-       rationalize takes an epsilon of any kind and ignores it, so the
-       argument is only evaluated there, and converted where the Float's own
-       rationalize reads it; each branch runs its setup after the receiver. */
-    /* --int-overflow=promote: Float#to_r is exact, a Bignum's Rational where a small one's terms do not fit */
-    if (crt == TY_FLOAT && sp_streq(name, "to_r") && argc == 0 && g_promote_mode && repr_as_ty(c, id) == TY_POLY &&
-        !nullable_int_value(c, recv)) {
-      buf_puts(b, "sp_float_to_r_v("); emit_expr(c, recv, b); buf_puts(b, ")");
-      return 1;
-    }
-    if (crt == TY_FLOAT && ((sp_streq(name, "to_r") && argc == 0) ||
-        (sp_streq(name, "rationalize") && argc <= 1)) && nullable_int_value(c, recv)) {
-      int t = ++g_tmp;
-      buf_printf(b, "({ sp_ofloat _t%d = (", t); emit_oint_expr(c, recv, TY_FLOAT, b); buf_puts(b, "); ");
-      if (argc == 1) {
-        Buf np = {0}, nv = {0};
-        Buf fp = {0}, fv = {0};
-        emit_split_pre(c, argv[0], emit_expr, &np, &nv);
-        emit_split_pre(c, argv[0], emit_float_rationalize_epsilon, &fp, &fv);
-        int tr = ++g_tmp;
-        buf_printf(b, "sp_Rational _t%d; if (_t%d.nil) { %s(void)(%s); _t%d = sp_rational_new(0, 1); }"
-                      " else { %s_t%d = sp_float_rationalize(_t%d.v, %s); } _t%d; })",
-                   tr, t, np.p ? np.p : "", nv.p ? nv.p : "0", tr,
-                   fp.p ? fp.p : "", tr, t, fv.p ? fv.p : "SP_FLT(0.0)", tr);
-        free(np.p); free(nv.p); free(fp.p); free(fv.p);
-      }
-      else
-        buf_printf(b, "_t%d.nil ? sp_rational_new(0, 1) : %s(_t%d.v); })", t,
-                   sp_streq(name, "to_r") ? "sp_float_to_rational" : "sp_float_rationalize0", t);
-      return 1;
-    }
-    /* n.to_c is Complex(n, 0) for an Integer or Float receiver. */
-    if ((ty_is_int_or_float(crt)) && sp_streq(name, "to_c") && argc == 0) {
-      /* nil.to_c is (0+0i), so a nil receiver must not be cast through */
-      if (crt == TY_INT && recv_may_be_sentinel(c, recv)) {
-        int t = ++g_tmp;
-        buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
-        buf_printf(b, "); sp_complex_ii(_t%d.nil ? 0 : _t%d.v, 0); })", t, t);
-        return 1;
-      }
-      /* an Integer zero, not a Float one: nil.to_c is (0+0i), not (0.0+0i) */
-      if (crt == TY_FLOAT && nullable_int_value(c, recv)) {
-        int t = ++g_tmp;
-        buf_printf(b, "({ sp_ofloat _t%d = (", t); emit_oint_expr(c, recv, TY_FLOAT, b);
-        buf_printf(b, "); _t%d.nil ? sp_complex_ii(0, 0) : sp_complex_new(_t%d.v, 0, 1); })", t, t);
-        return 1;
-      }
-      emit_complex_coerce(c, recv, b); return 1;
-    }
-    /* Float#numerator / #denominator: a non-finite Float has no rational form,
-       so answer the value itself and 1 rather than raising (#3011). */
-    if (crt == TY_FLOAT && argc == 0 &&
-        (sp_streq(name, "numerator") || sp_streq(name, "denominator"))) {
-      buf_printf(b, "sp_float_%s%s(", name, g_promote_mode ? "_v" : ""); emit_expr(c, recv, b); buf_puts(b, ")");
-      return 1;
-    }
-    /* a Bignum operand compares by value, ahead of the rows below, which take it as another kind */
-    if (crt == TY_RATIONAL && argc == 1 && (sp_streq(name, "==") || sp_streq(name, "===")) &&
-        emit_bigint_rational_cmp(c, recv, argv[0], "==", b)) return 1;
-    /* Rational: builtin-op rows (builtin_ops.c) */
-    if (crt == TY_RATIONAL && emit_builtin_op(c, id, recv, crt, name, b)) return 1;
-    /* Float % Rational: floor modulo in doubles (1.5 % (1/2r) is 0.0) */
-    if (crt == TY_FLOAT && argc == 1 && repr_as_ty(c, argv[0]) == TY_RATIONAL &&
-        (is_modulo_alias(name))) {
-      int tx = ++g_tmp, ty2 = ++g_tmp;
-      buf_printf(b, "({ sp_float _t%d = ", tx); emit_expr(c, recv, b);
-      buf_printf(b, "; sp_float _t%d = sp_rational_to_f(", ty2); emit_expr(c, argv[0], b);
-      buf_printf(b, "); sp_fmod(_t%d, _t%d); })", tx, ty2);
-      return 1;
-    }
-    /* Integer <op> Rational: lift the Integer to n/1 (covers `2/3r`, `1 + r`). */
-    if (crt == TY_INT && argc == 1 && repr_as_ty(c, argv[0]) == TY_RATIONAL) {
-      if (is_modulo_alias(name)) {
-        buf_puts(b, "sp_int_rat_mod("); emit_expr(c, recv, b);
-        buf_puts(b, ", "); emit_expr(c, argv[0], b); buf_puts(b, ")");
-        return 1;
-      }
-      if (is_basic_arith(name)) {
-        const char *fn = name[0] == '+' ? "add" : name[0] == '-' ? "sub" : name[0] == '*' ? "mul" : "div";
-        buf_printf(b, "sp_rational_%s(sp_rational_new((sp_int)(", fn); emit_expr(c, recv, b);
-        buf_puts(b, "), 1), "); emit_expr(c, argv[0], b); buf_puts(b, ")");
-        return 1;
-      }
-      if (is_cmp_op(name)) {
-        buf_puts(b, "(sp_rational_cmp(sp_rational_new((sp_int)("); emit_expr(c, recv, b);
-        buf_puts(b, "), 1), "); emit_expr(c, argv[0], b); buf_printf(b, ") %s 0)", name);
-        return 1;
-      }
-      if (sp_streq(name, "<=>")) {
-        /* (never nil: lifted where an oint is wanted) */
-        int lift = repr_has_opt(c, id);
-        buf_puts(b, lift ? "sp_oint_of(sp_rational_cmp(sp_rational_new((sp_int)(" : "sp_rational_cmp(sp_rational_new((sp_int)(");
-        emit_expr(c, recv, b);
-        buf_puts(b, "), 1), "); emit_expr(c, argv[0], b); buf_puts(b, lift ? "))" : ")");
-        return 1;
-      }
-      /* Integer#=== is #== */
-      if (sp_streq(name, "==") || sp_streq(name, "===") || sp_streq(name, "!=")) {
-        buf_printf(b, "(%ssp_rational_eq(sp_rational_new((sp_int)(", name[0] == '!' ? "!" : ""); emit_expr(c, recv, b);
-        buf_puts(b, "), 1), "); emit_expr(c, argv[0], b); buf_puts(b, "))");
-        return 1;
-      }
     }
   }
+  /* Integer#numerator / #denominator */
+  if (crt == TY_INT && argc == 0 && (sp_streq(name, "numerator") || sp_streq(name, "denominator"))) {
+    int is_num = sp_streq(name, "numerator");
+    if (recv_may_be_sentinel(c, recv)) {
+      int t = ++g_tmp;
+      buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
+      buf_printf(b, "); if (_t%d.nil) sp_raise_nomethod(sp_nomethod_msg(\"%s\", sp_box_nil())); ", t, name);
+      if (is_num) buf_printf(b, "_t%d.v; })", t);
+      else buf_puts(b, "(sp_int)1; })");
+      return 1;
+    }
+    if (is_num) { buf_puts(b, "("); emit_expr(c, recv, b); buf_puts(b, ")"); }
+    else { buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), 1)"); }
+    return 1;
+  }
+  if (crt == TY_INT && (sp_streq(name, "to_r") || (sp_streq(name, "rationalize") && argc <= 1)) && argc <= 1) {
+    if (sp_streq(name, "rationalize") && argc == 1) {
+      int t = ++g_tmp, may_nil = recv_may_be_sentinel(c, recv);
+      Buf ap = {0}, av = {0};
+      emit_split_pre(c, argv[0], emit_expr, &ap, &av);
+      if (may_nil) { buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b); }
+      else { buf_printf(b, "({ sp_int _t%d = (", t); emit_expr(c, recv, b); }
+      buf_printf(b, "); %s(void)(%s); ", ap.p ? ap.p : "", av.p ? av.p : "0");
+      if (may_nil) buf_printf(b, "sp_rational_new(_t%d.nil ? 0 : _t%d.v, 1); })", t, t);
+      else buf_printf(b, "sp_rational_new(_t%d, 1); })", t);
+      free(ap.p); free(av.p);
+      return 1;
+    }
+    if (recv_may_be_sentinel(c, recv)) {
+      int t = ++g_tmp;
+      buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
+      buf_printf(b, "); sp_rational_new(_t%d.nil ? 0 : _t%d.v, 1); })", t, t);
+      return 1;
+    }
+    buf_puts(b, "sp_rational_new((sp_int)("); emit_expr(c, recv, b); buf_puts(b, "), 1)");
+    return 1;
+  }
+  if (crt == TY_FLOAT && sp_streq(name, "to_r") && argc == 0 && g_promote_mode &&
+      repr_as_ty(c, id) == TY_POLY && !nullable_int_value(c, recv)) {
+    buf_puts(b, "sp_float_to_r_v("); emit_expr(c, recv, b); buf_puts(b, ")");
+    return 1;
+  }
+  if (crt == TY_FLOAT && ((sp_streq(name, "to_r") && argc == 0) ||
+      (sp_streq(name, "rationalize") && argc <= 1)) && nullable_int_value(c, recv)) {
+    int t = ++g_tmp;
+    buf_printf(b, "({ sp_ofloat _t%d = (", t); emit_oint_expr(c, recv, TY_FLOAT, b); buf_puts(b, "); ");
+    if (argc == 1) {
+      Buf np = {0}, nv = {0}, fp = {0}, fv = {0};
+      emit_split_pre(c, argv[0], emit_expr, &np, &nv);
+      emit_split_pre(c, argv[0], emit_float_rationalize_epsilon, &fp, &fv);
+      int tr = ++g_tmp;
+      buf_printf(b, "sp_Rational _t%d; if (_t%d.nil) { %s(void)(%s); _t%d = sp_rational_new(0, 1); }"
+                    " else { %s_t%d = sp_float_rationalize(_t%d.v, %s); } _t%d; })",
+                 tr, t, np.p ? np.p : "", nv.p ? nv.p : "0", tr,
+                 fp.p ? fp.p : "", tr, t, fv.p ? fv.p : "SP_FLT(0.0)", tr);
+      free(np.p); free(nv.p); free(fp.p); free(fv.p);
+    }
+    else
+      buf_printf(b, "_t%d.nil ? sp_rational_new(0, 1) : %s(_t%d.v); })", t,
+                 sp_streq(name, "to_r") ? "sp_float_to_rational" : "sp_float_rationalize0", t);
+    return 1;
+  }
+  if (ty_is_int_or_float(crt) && sp_streq(name, "to_c") && argc == 0) {
+    if (crt == TY_INT && recv_may_be_sentinel(c, recv)) {
+      int t = ++g_tmp;
+      buf_printf(b, "({ sp_oint _t%d = (", t); emit_oint_expr(c, recv, TY_INT, b);
+      buf_printf(b, "); sp_complex_ii(_t%d.nil ? 0 : _t%d.v, 0); })", t, t);
+      return 1;
+    }
+    if (crt == TY_FLOAT && nullable_int_value(c, recv)) {
+      int t = ++g_tmp;
+      buf_printf(b, "({ sp_ofloat _t%d = (", t); emit_oint_expr(c, recv, TY_FLOAT, b);
+      buf_printf(b, "); _t%d.nil ? sp_complex_ii(0, 0) : sp_complex_new(_t%d.v, 0, 1); })", t, t);
+      return 1;
+    }
+    emit_complex_coerce(c, recv, b);
+    return 1;
+  }
+  if (crt == TY_FLOAT && argc == 0 && (sp_streq(name, "numerator") || sp_streq(name, "denominator"))) {
+    buf_printf(b, "sp_float_%s%s(", name, g_promote_mode ? "_v" : ""); emit_expr(c, recv, b); buf_puts(b, ")");
+    return 1;
+  }
+  if (crt == TY_RATIONAL && argc == 1 && (sp_streq(name, "==") || sp_streq(name, "===")) &&
+      emit_bigint_rational_cmp(c, recv, argv[0], "==", b)) return 1;
+  if (crt == TY_RATIONAL && emit_builtin_op(c, id, recv, crt, name, b)) return 1;
+  if (crt == TY_FLOAT && argc == 1 && repr_as_ty(c, argv[0]) == TY_RATIONAL && is_modulo_alias(name)) {
+    int tx = ++g_tmp, ty2 = ++g_tmp;
+    buf_printf(b, "({ sp_float _t%d = ", tx); emit_expr(c, recv, b);
+    buf_printf(b, "; sp_float _t%d = sp_rational_to_f(", ty2); emit_expr(c, argv[0], b);
+    buf_printf(b, "); sp_fmod(_t%d, _t%d); })", tx, ty2);
+    return 1;
+  }
+  if (crt == TY_INT && argc == 1 && repr_as_ty(c, argv[0]) == TY_RATIONAL)
+    return emit_int_rat_mixed_op(c, id, recv, name, argv[0], b);
   return 0;
+}
+
+static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver");
+  int argc;
+  const int *argv = call_args(nt, id, &argc);
+  if (emit_internal_enum_helper_call(c, id, recv, name, argc, argv, b)) return 1;
+  if (emit_kernel_fn(c, id, recv, name, 3, b)) return 1;
+  if (recv < 0) return 0;
+  TyKind crt = repr_as_ty(c, recv);
+  if (emit_complex_ctor_and_ops(c, id, recv, crt, name, argc, argv, b)) return 1;
+  if (emit_curry_call(c, id, recv, crt, name, argc, argv, b)) return 1;
+  return emit_scalar_complex_rat_call(c, id, recv, crt, name, argc, argv, b);
 }
 
 /* Does a receiver of this type answer `<=>` as Object#<=> does, having no
