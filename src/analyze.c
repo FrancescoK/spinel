@@ -23078,6 +23078,28 @@ static int oa_filter_arm(Compiler *c, OaCtx *ctx, int id, int recv, int S) {
    value is thrown away (walk_disc). Not where the program defines a method
    of the printer's name, at the top or one the call reaches in a class, or
    an Array#inspect or #to_s the boxed rendering would not call. */
+/* Is method scope mi the pp package's Kernel#pp (packages/pp/pp.rb, a pre-installed package's file)? It
+   prints its arguments as p does, laid out over lines, and reads them only through their own inspect and
+   pretty_print: a table handed it is read boxed by reference as p's is. */
+static int oa_package_pp(Compiler *c, int mi) {
+  const NodeTable *nt = c->nt;
+  Scope *m = mi >= 0 && mi < c->nscopes ? &c->scopes[mi] : NULL;
+  if (!m || !m->name || !sp_streq(m->name, "pp") || m->def_node < 0) return 0;
+  int fid = (int)nt_int(nt, m->def_node, "node_file", -1);
+  const char *path = fid >= 0 ? nt_file_path(nt, fid) : NULL;
+  size_t pl = path ? strlen(path) : 0;
+  return fid >= 0 && nt_file_tier(nt, fid) == SP_LIB_PACKAGE && pl >= 9 && strcmp(path + pl - 9, "/pp/pp.rb") == 0;
+}
+/* ...and is there one, the method a bare `pp` given its `self` receiver runs where no method of the program
+   answers it (asked once per scope table) */
+static int oa_has_package_pp(Compiler *c) {
+  static const Compiler *at; static int nsc = -1, yes;
+  if (at != c || nsc != c->nscopes) {
+    at = c; nsc = c->nscopes; yes = 0;
+    for (int i = 0; i < c->nscopes && !yes; i++) yes = oa_package_pp(c, i);
+  }
+  return yes;
+}
 static int oa_printer_takes_args(Compiler *c, OaCtx *ctx, int id) {
   const NodeTable *nt = c->nt;
   /* (--int-overflow=promote: a row's Integer may widen to a boxed one after
@@ -23085,13 +23107,17 @@ static int oa_printer_takes_args(Compiler *c, OaCtx *ctx, int id) {
      boxed, which a table of unboxed rows cannot hold: the printer keeps
      reading the table as an escape there) */
   if (g_promote_mode) return 0;
-  if (nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "receiver") >= 0 || nt_ref(nt, id, "block") >= 0) return 0;
+  /* (a bare call of the pp package's pp is given its `self` receiver once the package's Kernel#pp answers it) */
+  int r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1, self_recv = r >= 0 && nt_kind(nt, r) == NK_SelfNode;
+  if (nt_kind(nt, id) != NK_CallNode || (r >= 0 && !self_recv) || nt_ref(nt, id, "block") >= 0) return 0;
   const char *nm = nt_str(nt, id, "name");
   if (!nm) return 0;
   int answers_arg = is_inspect_print(nm);
   if (!answers_arg && !sp_streq(nm, "puts") && !sp_streq(nm, "print")) return 0;
   if (answers_arg && !oa_is_walk_disc(c, ctx, id)) return 0;
-  if (call_target(c, id, -1, nm, CT_TOP, NULL) >= 0 || comp_self_call_mi(c, id, nm) >= 0) return 0;
+  int own = call_target(c, id, -1, nm, CT_TOP, NULL);
+  if (own < 0) own = comp_self_call_mi(c, id, nm);
+  if (own >= 0 ? !oa_package_pp(c, own) : self_recv && !oa_has_package_pp(c)) return 0;
   if (cplan_builtin_overridden(c, "Array", "inspect") || cplan_builtin_overridden(c, "Array", "to_s")) return 0;
   int args = nt_ref(nt, id, "arguments");
   if (args < 0 || nt_args_has_splat(nt, args) || nt_args_has_keywords(nt, args)) return 0;
@@ -28041,6 +28067,8 @@ static int oa_concat_call_operand_ok(Compiler *c, int a) {
   return cplan_targets(c, a, t, CPT_MAX) == 1;
 }
 static void oa_call_edges(Compiler *c, OaCtx *ctx, int id, int oa_tmi, const int *argv, int argc) {
+  /* (the pp package's pp is the printer it stands for: no method edge, the printer's claim below) */
+  if (oa_tmi >= 0 && oa_package_pp(c, oa_tmi) && oa_printer_takes_args(c, ctx, id)) oa_tmi = -1;
   OAS *sl = ctx->sl;
   int n = ctx->n, nc = ctx->nc;
   const int *read_slot = ctx->read_slot;
