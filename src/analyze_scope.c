@@ -16689,6 +16689,28 @@ static int cmethod_needs_specialization_own(Compiler *c, int mi, int ci, int def
   if (!need && cmethod_sends_to_own(c, mi, ci, def_cls)) need = 1;
   return need;
 }
+/* Is a copy of inherited class method mi (defined on def_cls) for ci one only
+   because a call of mi's on self reaches a class method ci overrides
+   (cmethod_reaches_override)? Not where it builds or allocates the class,
+   holds a class-level ivar, captures a method, sends by a computed name or
+   calls a sibling that needs a copy of its own: each of those reads the
+   class the copy is for in more than the call that reaches the override.
+   Codegen folds such a copy into mi (cm_fold_plan). */
+int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls) {
+  int has_new = 0;
+  if (!cmethod_needs_specialization_own(c, mi, ci, def_cls, &has_new) || has_new) return 0;
+  const NodeTable *nt = c->nt;
+  for (int id = sn_next(c, mi, -1); id >= 0; id = sn_next(c, mi, id)) {
+    if (allocate_super_reaches_class(c, id)) return 0;
+    if (nt_kind(nt, id) != NK_CallNode) continue;
+    if (allocate_on_own_class(c, id) >= 0) return 0;
+    if (!cm_call_on_self(nt, id)) continue;
+    if (c->has_cm_builtin_alias && cplan_inherited_record_alias(c, id, def_cls, cls_call_name(c, id)) >= 0) return 0;
+    if (nt_name_is(nt, id, SYM_INSTANCE_METHOD)) return 0;
+  }
+  if (cmethod_reaches_class_ivar(c, mi, def_cls, 0) || cmethod_sends_to_own(c, mi, ci, def_cls)) return 0;
+  return !cmethod_calls_specialized_sibling(c, mi, ci, def_cls, 0);
+}
 static int cmethod_needs_specialization_d(Compiler *c, int mi, int ci, int def_cls,
                                           int *has_new, int depth) {
   uint64_t own_key = 0, need_key = 0;
