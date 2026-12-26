@@ -1,5 +1,5 @@
-# pp does not write through a reassigned $stdout yet: compiled, it would
-# print past the StringIO the program stored there.
+# pp without `require "pp"` writes through a reassigned $stdout, as CRuby's
+# does: the pp package's pp writes to $stdout
 require "stringio"
 io = StringIO.new
 $stdout = io
