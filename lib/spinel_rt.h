@@ -2212,8 +2212,8 @@ static inline sp_bool sp_poly_responds_builtin(sp_RbVal v, const char *m) { retu
 #endif
 /* Does a boxed value of a builtin class lack the method m? Only for the
    classes whose sp_poly_responds_builtin surface holds all of CRuby's
-   public and private names (a program object, a Time, a Range answer 0:
-   not known). A Kernel private name (puts), a program's own method and a
+   public and private names, an exception's and a plain Object's among
+   them (a program object or a Time answers 0: not known). A Kernel private name (puts), a program's own method and a
    library's are the caller's to leave out. recv.method(:m) raises
    NameError on a 1. */
 sp_bool sp_poly_lacks_builtin_method(sp_RbVal v, const char *m);
@@ -4627,7 +4627,8 @@ static SP_O0_INLINE SP_UNUSED sp_int sp_io_whence(sp_RbVal v) {
   if (v.tag == SP_TAG_SYM) {
     static const char *const names[] = { "SET", "CUR", "END", "DATA", "HOLE" };
     const char *s = sp_sym_to_s((sp_sym)v.v.i);
-    for (int i = 0; s && i < 5; i++) if (!strcmp(s, names[i])) return i;
+    for (int i = 0; s && i < 5; i++)
+      if (!strcmp(s, names[i])) return i < 3 ? i : sp_File_seek_defined(i - 3) ? sp_File_seek_const(i - 3) : -1;
   }
   if (v.tag == SP_TAG_FLT) return sp_float_to_i_checked(v.v.f);
   return sp_poly_arg_int_chk(v);
