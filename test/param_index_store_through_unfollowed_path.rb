@@ -1,10 +1,10 @@
-# spinel: not-cruby -- a typed array reached through an unfollowed path refuses a foreign kind, where CRuby stores it
 # `q[i] = v` through a parameter, or `r[i][k] = v` through a rest's element,
 # where the compiler does not follow the Array back to where it is built (a
-# block kept in an instance variable, a curried lambda): an Array[Integer]
-# cannot take a String, and the store raises TypeError as `q << v` does. It
-# used to go into a promoted copy and the caller's Array silently kept its
-# old element. A value of the Array's own kind, and nil, are stored in place.
+# block kept in an instance variable, a curried lambda): the Arrays a call
+# running a Proc hands there are built as the general Array, and the store
+# of another kind goes into the caller's Array, as CRuby's does. It went
+# into a promoted copy once, which the caller never saw, and then raised
+# TypeError.
 class Keep
   def initialize(&b); @b = b; end
   def go(x); @b.call(x, [0]); end
