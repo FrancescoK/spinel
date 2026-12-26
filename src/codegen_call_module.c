@@ -2876,6 +2876,88 @@ static void emit_process_spawn_cmethod(Compiler *c, const NodeTable *nt, int arg
   buf_puts(b, " _r; })\n");
 }
 
+/* True if any class has a #to_int arm in sp_obj_to_int_sw (matching
+   emit_conv_bridge's any_shape=2 hook) or a root #to_int (which also gates
+   Rational/Complex's own #to_int arm in sp_root_conv_rt). */
+static int prog_has_to_int_bridge(Compiler *c) {
+  if (prog_has_root_conv(c, "to_int")) return 1;
+  for (int i = 0; i < c->nclasses; i++)
+    if (cplan_conv_bridge_hook(c, i, "to_int", TY_INT, 2, NULL).def_class >= 0) return 1;
+  return 0;
+}
+
+/* True if converting a boxed Process.kill PID arg via sp_poly_arg_int_chk can invoke #to_int. */
+static int kill_pid_may_conv(Compiler *c, int node) {
+  NodeKind nk = nt_kind(c->nt, node);
+  if (nk == NK_SplatNode || nk == NK_YieldNode)
+    return prog_has_to_int_bridge(c);
+  TyKind rt = repr_as_ty(c, node);
+  if (rt == TY_POLY || rt == TY_UNKNOWN || ty_is_object(rt))
+    return prog_has_to_int_bridge(c);
+  if (rt == TY_INT || rt == TY_FLOAT || rt == TY_NIL || rt == TY_BIGINT ||
+      rt == TY_CLASS || rt == TY_TIME || repr_of(c, node).big)
+    return 0;
+  return prog_has_root_conv(c, "to_int");
+}
+
+/* Process.kill(sig, pid, ...): evaluate all arguments left-to-right (snapshotting
+   splats as encountered), resolve sig once before PID #to_int conversions, convert
+   all PIDs before sending signals, then deliver to each PID. */
+static void emit_process_kill_cmethod(Compiler *c, const NodeTable *nt,
+                                      int argc, const int *argv, Buf *b) {
+  g_cgp.uses_symbols = 1;
+  int has_splat = 0;
+  for (int k = 0; k < argc; k++)
+    if (nt_kind(nt, argv[k]) == NK_SplatNode) { has_splat = 1; break; }
+  int tk5 = ++g_tmp, tsig = ++g_tmp, ti = ++g_tmp;
+  buf_printf(b, "({ sp_int _t%d = 0; ", tk5);
+  if (!has_splat) {
+    int first = emit_rooted_arg_list(c, argv, argc, ROOT_ARG_BOXED, NULL, b);
+    int tpids = ++g_tmp;
+    buf_printf(b, "sp_RbVal _t%d = sp_box_int((sp_int)sp_signal_resolve(_t%d)); sp_int _t%d[%d];",
+               tsig, first, tpids, argc - 1);
+    for (int k = 1; k < argc; k++) {
+      if (kill_pid_may_conv(c, argv[k])) g_conv.emitted++;
+      buf_printf(b, " _t%d[%d] = sp_poly_arg_int_chk(_t%d);", tpids, k - 1, first + k);
+    }
+    buf_printf(b, " for (int _t%d = 0; _t%d < %d; _t%d++) _t%d += sp_process_kill1(_t%d, _t%d[_t%d]); _t%d; })",
+               ti, ti, argc - 1, ti, tk5, tsig, tpids, ti, tk5);
+    return;
+  }
+  int tall = ++g_tmp, tpids = ++g_tmp, tj = ++g_tmp;
+  buf_printf(b, "sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);", tall, tall);
+  for (int k = 0; k < argc; k++) {
+    Buf pre = {0}, val = {0};
+    emit_split_pre(c, argv[k], emit_boxed, &pre, &val);
+    if (pre.len) buf_puts(b, pre.p);
+    if (nt_kind(nt, argv[k]) == NK_SplatNode) {
+      if (prog_has_to_int_bridge(c)) g_conv.emitted++;
+      int ts = ++g_tmp, tk = ++g_tmp;
+      buf_printf(b, " { sp_PolyArray *_t%d = sp_poly_to_poly_array(%s); SP_GC_ROOT(_t%d);"
+                    " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
+                    " sp_PolyArray_push(_t%d, sp_PolyArray_get(_t%d, _t%d)); }",
+                 ts, val.p, ts, tk, tk, ts, tk, tall, ts, tk);
+    }
+    else {
+      if (k >= 1 && kill_pid_may_conv(c, argv[k])) g_conv.emitted++;
+      int tv = ++g_tmp;
+      buf_printf(b, " { sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d); sp_PolyArray_push(_t%d, _t%d); }",
+                 tv, val.p, tv, tall, tv);
+    }
+    free(pre.p); free(val.p);
+  }
+  buf_printf(b, " if (_t%d->len < 2) sp_raise_arity(_t%d->len, 2, -1, 0);"
+                " sp_RbVal _t%d = sp_box_int((sp_int)sp_signal_resolve(sp_PolyArray_get(_t%d, 0)));"
+                " sp_IntArray *_t%d = sp_IntArray_new(); SP_GC_ROOT(_t%d);"
+                " for (sp_int _t%d = 1; _t%d < _t%d->len; _t%d++)"
+                " sp_IntArray_push(_t%d, sp_poly_arg_int_chk(sp_PolyArray_get(_t%d, _t%d)));"
+                " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++)"
+                " _t%d += sp_process_kill1(_t%d, sp_IntArray_get(_t%d, _t%d)); _t%d; })",
+             tall, tall, tsig, tall, tpids, tpids,
+             ti, ti, tall, ti, tpids, tall, ti,
+             tj, tj, tpids, tj, tk5, tsig, tpids, tj, tk5);
+}
+
 /* Process.kill, Process.spawn / exec, Process.last_status, Process.wait* */
 static int emit_process_cmethod(Compiler *c, const NodeTable *nt, const char *name,
                                 int argc, const int *argv, Buf *b) {
@@ -2893,17 +2975,9 @@ static int emit_process_cmethod(Compiler *c, const NodeTable *nt, const char *na
   if (!arm) return 0;
   if (emit_mod_simple_arm(c, arm, argv, b)) return 1;
   switch (arm->op) {
-  case BPROCOP_KILL: {
-    g_cgp.uses_symbols = 1;
-    int tk5 = ++g_tmp;
-    buf_printf(b, "({ sp_int _t%d = 0;", tk5);
-    for (int k = 1; k < argc; k++) {
-      buf_printf(b, " _t%d += sp_process_kill1(", tk5);
-      emit_boxed(c, argv[0], b); buf_puts(b, ", "); emit_int_expr(c, argv[k], b); buf_puts(b, ");");
-    }
-    buf_printf(b, " _t%d; })", tk5);
+  case BPROCOP_KILL:
+    emit_process_kill_cmethod(c, nt, argc, argv, b);
     return 1;
-  }
   case BPROCOP_SPAWN:
     emit_process_spawn_cmethod(c, nt, argc, argv, arm->flag, b);
     return 1;
