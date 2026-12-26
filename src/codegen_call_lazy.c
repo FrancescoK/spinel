@@ -798,7 +798,7 @@ static void lazy_pipe_emit_stage_inits(LazyPipeCtx *P, int ie_cnt, int ie_sw,
                    te, te, tf, te, tf, ti);
       }
       emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "unsigned long long _t%d = 0; (void)_t%d;\n", op->cnt, op->cnt);
+      buf_printf(g_pre, "unsigned char _t%d[%d] = {0}; (void)_t%d;\n", op->cnt, zc > 0 ? zc : 1, op->cnt);
     }
     else if (op->kind == OP_WITHINDEX) {
       op->cnt = ++g_tmp; emit_indent(g_pre, g_indent);
@@ -1041,7 +1041,7 @@ static void lazy_pipe_emit_stage_body(LazyPipeCtx *P, const LazyOp *op, const ch
       emit_indent(g_pre, g_indent + 2);
       buf_puts(g_pre, "{ sp_RbVal _z = sp_box_nil(); SP_GC_ROOT_RBVAL(_z);\n");
       emit_indent(g_pre, g_indent + 3);
-      buf_printf(g_pre, "if (!(_t%d & (1ULL << %d))) { if (sp_enum_run_pull(_t%d, &_t%d, &_t%d, sp_box_nil(), &_z) != SP_ENUM_RUN_YIELD) { _t%d |= 1ULL << %d; _z = sp_box_nil(); } "
+      buf_printf(g_pre, "if (!_t%d[%d]) { if (sp_enum_run_pull(_t%d, &_t%d, &_t%d, sp_box_nil(), &_z) != SP_ENUM_RUN_YIELD) { _t%d[%d] = 1; _z = sp_box_nil(); } "
                         "else _z = sp_enum_step_item(_t%d->yields_pair, _z); }\n",
                  op->cnt, k, te, tf, ti, op->cnt, k, te);
       emit_indent(g_pre, g_indent + 3);
