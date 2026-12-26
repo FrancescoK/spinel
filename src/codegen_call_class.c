@@ -3643,6 +3643,8 @@ static int emit_ffi_func_call(Compiler *c, int id, const char *rcmod, const char
   for (int hi = 0; hi < call_argc; hi++)
     if (ffi_find_callback(c, rcmod, c->ffi_funcs[fi].args[hi]) >= 0) { takes_cb = 1; break; }
   int is_vararg = call_argc > 0 && sp_streq(c->ffi_funcs[fi].args[call_argc - 1], "varargs");
+  if (is_vararg && c->ffi_funcs[fi].offload)
+    unsupported_feature(c, id, "ffi_func offload: true on a variadic function");
   int fixed_argc = is_vararg ? call_argc - 1 : call_argc;
   int blocking = c->ffi_funcs[fi].blocking && !is_vararg;
   int iob_cls = ffi_iobuffer_class(c), iob_temps = 0, nstr_args = 0;
@@ -3706,7 +3708,6 @@ static int emit_ffi_func_call(Compiler *c, int id, const char *rcmod, const char
                    c->ffi_structs[rs - 1].mod, c->ffi_structs[rs - 1].name);
   else snprintf(ret_ctype, sizeof ret_ctype, "%s", ffi_c_type(ret_spec));
   if (blocking && c->ffi_funcs[fi].offload) {
-    if (is_vararg) unsupported(c, id, "ffi_func offload: true on a variadic function");
     Buf w = {0};
     ffi_emit_offload(c, fi, B.call.p, ret_spec, is_void_ret, fixed_argc, &w, B.pre.p, B.base.p, B.hold.p, B.rel.p);
     free(B.call.p); B.call = w;
