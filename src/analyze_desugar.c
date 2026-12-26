@@ -79806,6 +79806,7 @@ int desugar_vis_word_args(Compiler *c) {
         int *nb = sp_xmalloc(sizeof(int) * (size_t)bn);
         memcpy(nb, bb, sizeof(int) * (size_t)bn);
         nb[i] = cs;
+        nt_node_reset_keep_loc(nt, st, "NilNode");   /* (the word it replaces: no pass that scans the table meets it) */
         nt_node_set_arr(nt, body, "body", nb, bn);
         free(nb);
         bb = nt_arr(nt, body, "body", &bn);
