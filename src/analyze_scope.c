@@ -16622,10 +16622,13 @@ static int cmethod_needs_specialization_own(Compiler *c, int mi, int ci, int def
    holds a class-level ivar, captures a method, sends by a computed name or
    calls a sibling that needs a copy of its own: each of those reads the
    class the copy is for in more than the call that reaches the override.
-   Codegen folds such a copy into mi (cm_fold_plan). */
-int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls) {
+   Codegen folds such a copy into mi (cm_fold_plan). With sibling_ok, a copy
+   made for a sibling's copy it calls is one too: codegen folds it only where
+   that sibling's copy folded into the method mi's call binds. */
+int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls, int sibling_ok) {
   int has_new = 0;
-  if (!cmethod_needs_specialization_own(c, mi, ci, def_cls, &has_new) || has_new) return 0;
+  int own = cmethod_needs_specialization_own(c, mi, ci, def_cls, &has_new);
+  if (has_new || (!own && !(sibling_ok && cmethod_calls_specialized_sibling(c, mi, ci, def_cls, 0)))) return 0;
   const NodeTable *nt = c->nt;
   for (int id = sn_next(c, mi, -1); id >= 0; id = sn_next(c, mi, id)) {
     if (allocate_super_reaches_class(c, id)) return 0;
@@ -16636,7 +16639,7 @@ int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls) {
     if (nt_name_is(nt, id, SYM_INSTANCE_METHOD)) return 0;
   }
   if (cmethod_reaches_class_ivar(c, mi, def_cls, 0) || cmethod_sends_to_own(c, mi, ci, def_cls)) return 0;
-  return !cmethod_calls_specialized_sibling(c, mi, ci, def_cls, 0);
+  return sibling_ok || !cmethod_calls_specialized_sibling(c, mi, ci, def_cls, 0);
 }
 static int cmethod_needs_specialization_d(Compiler *c, int mi, int ci, int def_cls,
                                           int *has_new, int depth) {
