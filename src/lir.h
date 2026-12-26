@@ -181,7 +181,8 @@ typedef enum {
   LIR_CALL_MATH,    /* dst: TY_FLOAT = Math.<op>(a[, b]) (u.math.op, u.math.may_raise) */
   LIR_FIBER_YIELD,  /* dst: RK_BOXED (or void) = Fiber.yield([a]) */
   LIR_CLASS_OF,     /* dst: TY_CLASS = a.class (u.cls_of nil fallback) */
-  LIR_POLY_INDEX,   /* dst = boxed a[int b] (u.poly_idx: int/oint/aon/hash) */
+  LIR_POLY_INDEX,   /* dst = boxed a[b[, c_op]] (u.poly_idx: int/oint/aon/hash/slice2/sym/poly_key) */
+  LIR_POLY_ASET,    /* dst: RK_BOXED = boxed a[b] = c_op (u.poly_aset: int/opt/poly; returns updated recv) */
   LIR_POLY_CASE_INT,/* dst: TY_INT = sp_poly_case_int_key(a: RK_BOXED, u.poly_case) */
   LIR_MASSIGN_GET,  /* dst: RK_BOXED = sp_poly_massign_get(a, u.i) */
   LIR_RANGE_NEW,    /* dst: TY_RANGE = ((sp_Range){ a, b, u.i }) */
@@ -241,8 +242,16 @@ typedef enum {
   LIR_PIDX_ARR_AON_OPT,
   LIR_PIDX_ARR_HASH_OPT,
   LIR_PIDX_SLICE2,
-  LIR_PIDX_SYM
+  LIR_PIDX_SLICE2_POLY,
+  LIR_PIDX_SYM,
+  LIR_PIDX_POLY_KEY
 } LirPolyIdxKind;
+
+typedef enum {
+  LIR_PASET_INT = 1,
+  LIR_PASET_OPT,
+  LIR_PASET_POLY
+} LirPolyAsetKind;
 
 typedef struct {
   LirOp op;
@@ -261,7 +270,7 @@ typedef struct {
     LirBinOp binop;       /* BINOP (always non-GC / non-allocating) */
     LirUnOp unop;         /* UNOP */
     TyKind ty;            /* HASH_ALLOC, ARRAY_FILL container type */
-    struct { TyKind ty; unsigned char arg_int_chk; } unbox; /* UNBOX (arg_int_chk=1 => sp_poly_arg_int_chk) */
+    struct { TyKind ty; unsigned char arg_int_chk; unsigned char slot_ck; const char *slot_name; } unbox; /* UNBOX (arg_int_chk=1 => sp_poly_arg_int_chk; slot_ck=1 => sp_slot_oint_ck/sp_slot_ofloat_ck) */
     struct { TyKind ty; int cap; } alloc;                             /* ARRAY_ALLOC */
     struct { unsigned char opt; const char *nil_msg; } get;           /* ARRAY_GET, HASH_GET */
     unsigned char skip_frozen; /* HASH_SET (1 => fresh LIR_HASH_ALLOC literal init) */
@@ -280,6 +289,7 @@ typedef struct {
     struct { BopMathOp op; unsigned char may_raise; } math; /* CALL_MATH */
     struct { int nil_cls_id; const char *nil_cls_name; } cls_of; /* CLASS_OF */
     LirPolyIdxKind poly_idx; /* POLY_INDEX */
+    LirPolyAsetKind poly_aset; /* POLY_ASET */
     struct { long long *keys; int nkeys; long long miss; } poly_case; /* POLY_CASE_INT */
     unsigned char poll_flags; /* LOOP_POLL: bitmask of LIR_POLL_* */
     int ensure_slot;      /* ENSURE_ENTER, ENSURE_EXIT: index in [0, fn->n_ensure_slots) */
@@ -287,6 +297,7 @@ typedef struct {
     const char *exc_cls;  /* EXC_MATCH_STD: NULL=StandardError, else class name */
   } u;
   const char *raise_site; /* optional SP_RS(...) raise-site token (owned by fn->owned_strs) */
+  unsigned char store_skip_frozen; /* STORE_SLOT: 1 => internal widening writeback (skip frozen_guard) */
 } LirInst;
 
 /* CFG edge carrying SSA arguments for the target block's parameters. */

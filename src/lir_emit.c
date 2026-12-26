@@ -848,7 +848,7 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
       const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
       if (sl->kind == HK_IVAR) {
         const char *sd = fn->abi.self_deref ? fn->abi.self_deref : "->";
-        if (sl->frozen_guard && !sl->skip_wb) buf_puts(b, sl->frozen_guard);
+        if (sl->frozen_guard && !sl->skip_wb && !in->store_skip_frozen) buf_puts(b, sl->frozen_guard);
         if (sl->is_opt) {
           if (sl->ivar_nilbit_idx >= 0)
             buf_printf(b, "self%siv__nilb[%d] = %s.nil; %s = %s.v;\n",
@@ -948,6 +948,12 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
       if (in->u.unbox.arg_int_chk) {
         g_cgp.tu_poly_values = 1;
         buf_printf(b, "sp_poly_arg_int_chk(%s)", ra);
+      }
+      else if (in->u.unbox.slot_ck) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "%s(%s, \"%s\")",
+                   dv->repr.as_ty == TY_INT ? "sp_slot_oint_ck" : "sp_slot_ofloat_ck",
+                   ra, in->u.unbox.slot_name);
       }
       else if (dv->repr.kind == RK_OPT) emit_unbox_nilable_repr(c, dv->repr, ra, b);
       else if (dv->repr.as_ty == TY_SYMBOL) buf_printf(b, "sp_poly_to_sym_or_nil(%s)", ra);
@@ -1337,8 +1343,37 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
                         "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given 2, expected 1)\");\n  "
                         "%s = sp_poly_slice(%s, %s, %s);\n", ra, ra, rd, ra, rb, rc);
           break;
+        case LIR_PIDX_SLICE2_POLY:
+          buf_printf(b, "if (SP_UNLIKELY(%s.tag == SP_TAG_NIL)) sp_nil_recv(\"[]\");\n  "
+                        "if (SP_UNLIKELY(%s.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(%s.cls_id) || %s.cls_id == SP_BUILTIN_THREAD || sp_poly_struct_size(%s) >= 0))) "
+                        "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given 2, expected 1)\");\n  "
+                        "if (SP_UNLIKELY(!(%s.tag == SP_TAG_INT || %s.tag == SP_TAG_BIGINT || %s.tag == SP_TAG_SYM || sp_rbval_is_string(%s) || "
+                        "(%s.tag == SP_TAG_OBJ && %s.v.p && (sp_poly_is_array_kind(%s.cls_id) || %s.cls_id == SP_BUILTIN_MATCHDATA || "
+                        "%s.cls_id == SP_BUILTIN_PROC || %s.cls_id == SP_BUILTIN_CURRY || %s.cls_id == SP_BUILTIN_METHOD))))) "
+                        "sp_raise_nomethod(sp_nomethod_msg_args(\"[]\", %s, 2, (sp_RbVal[]){ %s, %s }));\n  "
+                        "%s = sp_poly_slice_or_call(%s, %s, %s);\n",
+                     ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, ra, rb, rc, rd, ra, rb, rc);
+          break;
         case LIR_PIDX_SYM:
           buf_printf(b, "%s = sp_poly_get_sym(%s, %s);\n", rd, ra, rb);
+          break;
+        case LIR_PIDX_POLY_KEY:
+          buf_printf(b, "%s = sp_poly_index_poly(%s, %s);\n", rd, ra, rb);
+          break;
+      }
+      break;
+    case LIR_POLY_ASET:
+      g_cgp.tu_poly_values = 1;
+      switch (in->u.poly_aset) {
+        case LIR_PASET_INT:
+          buf_printf(b, "%s = sp_poly_arr_widen_and_set(%s, %s, %s);\n", rd, ra, rb, rc);
+          break;
+        case LIR_PASET_OPT:
+          buf_printf(b, "%s = SP_UNLIKELY(%s.nil) ? (sp_poly_set_poly(%s, sp_box_nil(), %s), %s) : sp_poly_arr_widen_and_set(%s, %s.v, %s);\n",
+                     rd, rb, ra, rc, ra, ra, rb, rc);
+          break;
+        case LIR_PASET_POLY:
+          buf_printf(b, "%s = sp_poly_aset_back(%s, %s, %s);\n", rd, ra, rb, rc);
           break;
       }
       break;
@@ -1486,7 +1521,13 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
       break;
     }
     case LIR_PTR_EQ:
-      buf_printf(b, "%s = ((void *)%s %s (void *)%s);\n", rd, ra, in->u.i ? "!=" : "==", rb);
+      if (fn->vals[in->a].repr.kind == RK_BOXED) {
+        g_cgp.tu_poly_values = 1;
+        buf_printf(b, "%s = %ssp_poly_equal(%s, %s);\n", rd, in->u.i ? "!" : "", ra, rb);
+      }
+      else {
+        buf_printf(b, "%s = ((void *)%s %s (void *)%s);\n", rd, ra, in->u.i ? "!=" : "==", rb);
+      }
       break;
     case LIR_EXC_POP:
       buf_puts(b, "sp_exc_top--;\n");
@@ -1637,6 +1678,7 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
                         in->op == LIR_OBJ_FIELD_SET ||
                         in->op == LIR_CALL_DIRECT || in->op == LIR_OBJ_NEW ||
                         in->op == LIR_FIBER_YIELD || in->op == LIR_POLY_INDEX ||
+                        in->op == LIR_POLY_ASET ||
                         (in->op == LIR_CALL_OP && in->u.bop.row &&
                          (in->u.bop.row->prim == BP_ARR_CLEAR ||
                           in->u.bop.row->prim == BP_ARR_ROTATE_BANG ||
@@ -2172,6 +2214,7 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         case LIR_BOX:           buf_printf(b, "box v%d", in->a); break;
         case LIR_UNBOX:
           if (in->u.unbox.arg_int_chk) buf_printf(b, "unbox_arg_int v%d", in->a);
+          else if (in->u.unbox.slot_ck) buf_printf(b, "unbox_slot_ck(%s, %s) v%d", ty_name(in->u.unbox.ty), in->u.unbox.slot_name ? in->u.unbox.slot_name : "?", in->a);
           else buf_printf(b, "unbox(%s) v%d", ty_name(in->u.unbox.ty), in->a);
           break;
         case LIR_INT_TO_FLOAT:  buf_printf(b, "int_to_float v%d", in->a); break;
@@ -2238,6 +2281,9 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
           break;
         case LIR_POLY_INDEX:
           buf_printf(b, "poly_index(%d) v%d, v%d", (int)in->u.poly_idx, in->a, in->b);
+          break;
+        case LIR_POLY_ASET:
+          buf_printf(b, "poly_aset(%d) v%d[v%d] = v%d", (int)in->u.poly_aset, in->a, in->b, in->c_op);
           break;
         case LIR_POLY_CASE_INT:
           buf_printf(b, "poly_case_int v%d [%d keys, miss=%lld]", in->a, in->u.poly_case.nkeys, in->u.poly_case.miss);

@@ -5067,4 +5067,255 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v613rgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v613rbin], &:read)
   puts "v613_rev_gc2_match=#{v613rout == v613rgc2}"
   puts v613rout
+
+  # v6.14: CPI_POLY_KEY, CPI_SLICE2_POLY (receiver-first & left-to-right RK_OPT args),
+  # Method#[] via poly index, LIR_POLY_ASET (int/opt/poly) with guarded slot writeback &
+  # frozen-self safety, cplan_is_a under an_program_builds_methods, Array#at vs [] guard,
+  # and MultiWriteNode typed ivars with left-to-right target order.
+  v614_fixture = <<~'RUBY'
+    class V614Cpu
+      attr_reader :a, :io_addr, :io_flt, :tag
+      def initialize(kind, oi, of)
+        @fetch = [method(:rd0), method(:rd1)]
+        @lut = [[10, 20, 30], [40, 50, 60]]
+        @bg = oi if oi
+        @a = kind == 0 ? [1, 2, 3] : (kind == 1 ? { k: 1 } : +"hello")
+        @oi = oi if oi
+        @io_addr = oi if oi
+        @io_flt = of if of
+        @tag = nil
+      end
+      def rd0(x) = x + 100
+      def rd1(x) = x + 200
+      def fetch(a) = @fetch[a][a]
+      def load_t = @lut[@bg]
+      def slice_opt(x) = x[@oi, 2]
+      def slice_opt_order(x, log) = x[@oi, (log << :rhs; 2)]
+      def poly_get(x, k) = x[k]
+      def pa_get(pa, k) = pa[k]
+      def pa_at(pa, k) = pa.at(k)
+      def isa_checks(x) = [x.is_a?(Integer), x.is_a?(Array), x.is_a?(String), x.is_a?(Object)]
+      def set_int(i, v) = (@a[i] = v)
+      def set_opt(v) = (@a[@oi] = v)
+      def set_poly(k, v) = (@a[k] = v)
+      def rebind_ivar(other)
+        @a[(@a = other; 0)] = "W"
+      end
+      def rebind_ivar_val(other)
+        @a[0] = (@a = other; "V")
+      end
+      def set_mwrite(pair)
+        @io_addr, @io_flt, @tag = pair
+        [@io_addr, @io_flt, @tag]
+      end
+      def set_mwrite_order(pair)
+        x = 0
+        err = begin
+          x, @io_addr = pair
+          :ok
+        rescue TypeError
+          :te
+        end
+        [x, err, @io_addr]
+      end
+    end
+
+    class V614Tag
+      attr_reader :id
+      def initialize(id) = (@id = id)
+    end
+
+    def v614_rebind_local(flag)
+      a = flag ? [1, 2] : { k: 1 }
+      orig = a
+      other = [1, 2]
+      r = (a[(a = other; 0)] = "X")
+      [r, orig, a]
+    end
+
+    def v614_rebind_local_val(flag)
+      a = flag ? [1, 2] : { k: 1 }
+      orig = a
+      other = [1, 2]
+      r = (a[0] = (a = other; "Y"))
+      [r, orig, a]
+    end
+
+    def v614_local_widen(flag)
+      a = flag ? [10, 20] : { k: 1 }
+      r = (a[1] = "wide")
+      [r, a]
+    end
+
+    cpu = V614Cpu.new(0, 1, 2.5)
+    cpu_nil = V614Cpu.new(0, nil, nil)
+    cpu_h = V614Cpu.new(1, nil, nil)
+    cpu_s = V614Cpu.new(2, 1, nil)
+    m0 = cpu.method(:rd0)
+    pa = [10, "hi", :sym]
+    h = { a: 7, "b" => 8 }
+    s = +"hello"
+    log_s2 = []
+    e_s2_ord = begin; cpu_nil.slice_opt_order([10, 20, 30], log_s2); rescue TypeError; :te; end
+    log_s2b = []
+    e_s2_ord2 = begin; cpu_nil.slice_opt_order("abcdef", log_s2b); rescue TypeError; :te; end
+    e_s2_nil = begin; cpu_nil.slice_opt(nil); rescue NoMethodError => e; e.name; end
+    e_s2_hash = begin; cpu_nil.slice_opt(h); rescue ArgumentError; :ae; end
+    e_s2_obj = begin; cpu_nil.slice_opt(V614Tag.new(1)); rescue NoMethodError => e; e.name; end
+    p_s2_proc = cpu_nil.slice_opt(proc { |x, y| [x, y] })
+    e_at_rng = begin; cpu.pa_at(pa, 0..1); rescue TypeError; :te; end
+    e_at_nil = begin; cpu.pa_at(nil, 0); rescue NoMethodError => e; e.name; end
+    e_opt = begin; cpu_nil.set_opt(5); rescue TypeError; :te; end
+    opt_h_res = cpu_h.set_opt(55)
+    opt_a_res = cpu.set_opt("opt_ok")
+    t1 = V614Tag.new(42)
+    mw_ok = cpu.set_mwrite([77, 3.25, t1])
+    mw_nil = cpu.set_mwrite([nil, nil, nil])
+    mw_ord_ok = cpu.set_mwrite_order([7, 8])
+    w_res = cpu.set_int(0, "widened")
+    fcpu = V614Cpu.new(0, 0, nil)
+    fcpu.freeze
+    fz_res = fcpu.set_int(1, "fz_ok")
+    rcpu = V614Cpu.new(0, 0, nil)
+    orig_iv = rcpu.a
+    rv_iv = rcpu.rebind_ivar([1, 2, 3])
+    rcpu2 = V614Cpu.new(0, 0, nil)
+    orig_iv2 = rcpu2.a
+    rv_iv2 = rcpu2.rebind_ivar_val([1, 2, 3])
+    p [:v614_idx, cpu.fetch(0), cpu.fetch(1), cpu.load_t,
+       cpu.slice_opt([10, 20, 30, 40]), cpu.slice_opt("abcdef"),
+       [e_s2_ord, log_s2, e_s2_ord2, log_s2b, e_s2_nil, e_s2_hash, e_s2_obj, p_s2_proc],
+       cpu.poly_get(h, :a), cpu.poly_get(h, "b"), cpu.poly_get(pa, 1), cpu.poly_get(s, 1..3),
+       cpu.pa_get(pa, 2), cpu.pa_get(pa, 0..1), cpu.pa_at(pa, 1), e_at_rng, e_at_nil]
+    p [:v614_isa, cpu.isa_checks(5), cpu.isa_checks([1]), cpu.isa_checks(m0)]
+    p [:v614_aset, opt_a_res, w_res, cpu.a, e_opt, [opt_h_res, cpu_h.a[nil]],
+       cpu_h.set_poly(:c, 99), cpu_h.a[:c], cpu_s.set_poly(0, "H"), cpu_s.a,
+       v614_local_widen(true), v614_rebind_local(true), v614_rebind_local_val(true),
+       [fz_res, fcpu.a], [rv_iv, orig_iv, rcpu.a], [rv_iv2, orig_iv2, rcpu2.a]]
+    p [:v614_mw, [mw_ok[0], mw_ok[1], mw_ok[2].id], mw_nil, mw_ord_ok]
+  RUBY
+  v614src = File.join(dir, "v614_slice.rb")
+  v614bin = File.join(dir, "v614_slice")
+  File.write(v614src, v614_fixture)
+  v614trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v614src, "-o", v614bin, err: [:child, :out]], &:read)
+  v614_all_lir = %w[fetch load_t slice_opt slice_opt_order poly_get pa_get isa_checks set_int set_opt set_poly
+                    rebind_ivar rebind_ivar_val set_mwrite set_mwrite_order
+                    v614_rebind_local v614_rebind_local_val v614_local_widen].all? do |m|
+    v614trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v614_all_lir=#{v614_all_lir}"
+  v614out = IO.popen([v614bin], &:read)
+  v614gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v614bin], &:read)
+  puts "v614_gc2_match=#{v614out == v614gc2}"
+  puts v614out
+
+  # v6.14 expr_is_arr_or_nil fast path (CPI_ARR_AON / CPI_ARR_AON_OPT) on a genuine
+  # TY_POLY arr_or_nil local even when an unrelated user class defines `def []` and
+  # `Array` is used as a Class value.
+  v614_aon_fixture = <<~'RUBY'
+    class V614UserAref
+      def [](k) = k * 100
+    end
+    class V614AonBox
+      def initialize
+        @rows = [[10, 20, 30], ["x", "y"], nil]
+      end
+      def get_i(r, i)
+        a = @rows[r]
+        a[i]
+      end
+      def get_opt(r, kflag)
+        a = @rows[r]
+        oi = 1 if kflag
+        a[oi]
+      end
+    end
+    ua = V614UserAref.new
+    cls = Array
+    box = V614AonBox.new
+    e_nil = begin; box.get_i(2, 0); rescue NoMethodError => e; e.name; end
+    p [:v614_aon, ua[3], cls[4, 5], box.get_i(0, 1), box.get_i(1, 0),
+       box.get_opt(0, true), e_nil]
+  RUBY
+  v614asrc = File.join(dir, "v614_aon.rb")
+  v614abin = File.join(dir, "v614_aon")
+  File.write(v614asrc, v614_aon_fixture)
+  v614atrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v614asrc, "-o", v614abin, err: [:child, :out]], &:read)
+  v614adump = IO.popen(["bin/spinel", "--lir", "--dump-lir", "-c", v614asrc, "-o", File.join(dir, "v614_aon.c"), err: [:child, :out]], &:read)
+  v614_aon_lir = %w[get_i get_opt].all? do |m|
+    v614atrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && v614adump.include?("poly_index(3)") && v614adump.include?("poly_index(5)")
+  puts "v614_aon_lir=#{v614_aon_lir}"
+  v614aout = IO.popen([v614abin], &:read)
+  v614agc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v614abin], &:read)
+  puts "v614_aon_gc2_match=#{v614aout == v614agc2}"
+  puts v614aout
+
+  # v6.14 negative guards: Array class-valued [], Array subclass overriding [],
+  # Array subclass as Class value (`MyArr[1, 2]`), `Array.itself` / `Array.class_eval { self }`,
+  # reopened Object#is_a?, and reopened Array#[]= on a non-param boxed local.
+  v614_guard_fixture = <<~'RUBY'
+    class V614SubArr < Array
+      def [](i) = i + 900
+    end
+    class V614MyArr < Array
+    end
+    def v614_g_cls_aref(c) = c[1, 2]
+    def v614_g_myarr_aref(c) = c[1, 2]
+    def v614_g_sub_aon(flag)
+      a = V614SubArr.new if flag
+      a[5]
+    end
+    p [:v614_guard, v614_g_cls_aref(Array), v614_g_cls_aref([10, 20, 30]),
+       v614_g_myarr_aref(V614MyArr), v614_g_sub_aon(true)]
+  RUBY
+  v614gsrc = File.join(dir, "v614_guard.rb")
+  v614gbin = File.join(dir, "v614_guard")
+  File.write(v614gsrc, v614_guard_fixture)
+  v614gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v614gsrc, "-o", v614gbin, err: [:child, :out]], &:read)
+
+  v614_guard_esc_fixture = <<~'RUBY'
+    def v614_ge_itself(x) = x[1, 2]
+    def v614_ge_ceval(x) = x[1, 2]
+    c1 = Array.itself
+    c2 = Array.class_eval { self }
+    p [:v614_gesc, v614_ge_itself(c1), v614_ge_ceval(c2), v614_ge_itself([10, 20, 30])]
+  RUBY
+  v614esrc = File.join(dir, "v614_guard_esc.rb")
+  v614ebin = File.join(dir, "v614_guard_esc")
+  File.write(v614esrc, v614_guard_esc_fixture)
+  v614etrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v614esrc, "-o", v614ebin, err: [:child, :out]], &:read)
+
+  v614_guard_c_fixture = <<~'RUBY'
+    class Object
+      def is_a?(c) = true
+    end
+    class Array
+      def []=(i, v); 999; end
+    end
+    def v614_gc_isa(x) = x.is_a?(Integer)
+    def v614_gc_aset(flag)
+      a = flag ? [1, 2] : { k: 1 }
+      a[0] = 5
+    end
+    p [v614_gc_isa("hi"), v614_gc_aset(true)]
+  RUBY
+  v614gcsrc = File.join(dir, "v614_guard_c.rb")
+  v614gcc = File.join(dir, "v614_guard_c.c")
+  File.write(v614gcsrc, v614_guard_c_fixture)
+  v614gctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v614gcsrc, "-o", v614gcc, err: [:child, :out]], &:read)
+
+  v614_guards_ok = %w[v614_g_cls_aref v614_g_myarr_aref v614_g_sub_aon].all? do |m|
+    v614gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && %w[v614_ge_itself v614_ge_ceval].all? do |m|
+    v614etrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && %w[v614_gc_isa v614_gc_aset].all? do |m|
+    v614gctrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end
+  puts "v614_guards_ok=#{v614_guards_ok}"
+  v614gout = IO.popen([v614gbin], &:read) + IO.popen([v614ebin], &:read)
+  v614ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v614gbin], &:read) +
+             IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v614ebin], &:read)
+  puts "v614_guard_gc2_match=#{v614gout == v614ggc2}"
+  puts v614gout
 end

@@ -502,3 +502,16 @@ v613_guard_gc2_match=true
 v613_rev_guards_ok=true
 v613_rev_gc2_match=true
 [:v613_rev, "got=v1", "got=v2", nil]
+v614_all_lir=true
+v614_gc2_match=true
+[:v614_idx, 100, 201, [40, 50, 60], [20, 30], "bc", [:te, [:rhs], :te, [:rhs], :[], :ae, :[], [nil, 2]], 7, 8, "hi", "ell", :sym, [10, "hi"], "hi", :te, :at]
+[:v614_isa, [true, false, false, true], [false, true, false, true], [false, false, false, true]]
+[:v614_aset, "opt_ok", "widened", ["widened", "opt_ok", 3], :te, [55, 55], 99, 99, "H", "Hello", ["wide", [10, "wide"]], ["X", ["X", 2], [1, 2]], ["Y", ["Y", 2], [1, 2]], ["fz_ok", [1, "fz_ok", 3]], ["W", ["W", 2, 3], [1, 2, 3]], ["V", ["V", 2, 3], [1, 2, 3]]]
+[:v614_mw, [77, 3.25, 42], [nil, nil, nil], [7, :ok, 8]]
+v614_aon_lir=true
+v614_aon_gc2_match=true
+[:v614_aon, 300, [4, 5], 20, "x", 20, :[]]
+v614_guards_ok=true
+v614_guard_gc2_match=true
+[:v614_guard, [1, 2], [20, 30], [1, 2], 905]
+[:v614_gesc, [1, 2], [1, 2], [20, 30]]

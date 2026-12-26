@@ -333,7 +333,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     case LIR_STORE_SLOT: {
       if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
         const LirSlotDesc *sl = &fn->slots[in->u.slot_id];
-        if (sl->kind == HK_IVAR && !sl->skip_wb && sl->frozen_guard != NULL) {
+        if (sl->kind == HK_IVAR && !sl->skip_wb && sl->frozen_guard != NULL && !in->store_skip_frozen) {
           ef.may_gc = 1;
           ef.may_raise = 1;
         }
@@ -381,7 +381,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     }
     case LIR_UNBOX: {
       TyKind ut = in->u.unbox.ty;
-      if (in->u.unbox.arg_int_chk) {
+      if (in->u.unbox.arg_int_chk || in->u.unbox.slot_ck) {
         ef.may_gc = 1;
         ef.may_raise = 1;
         ef.protect_mask = LIR_PROT_A;
@@ -512,14 +512,22 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       return ef;
     case LIR_POLY_INDEX: {
       LirPolyIdxKind pk = in->u.poly_idx;
-      ef.may_gc = (pk == LIR_PIDX_ARR_AON) ? 0 : 1;
+      ef.may_gc = 1;
       ef.may_raise = 1;
       /* sp_poly_index_int, sp_poly_index_oint, and sp_poly_arr_get_hash root
          their receiver on their cold allocating/method-call paths internally. */
-      ef.protect_mask = (pk == LIR_PIDX_ARR_AON || pk == LIR_PIDX_INT ||
-                         pk == LIR_PIDX_OINT || pk == LIR_PIDX_ARR_HASH) ? 0 : LIR_PROT_A;
+      if (pk == LIR_PIDX_POLY_KEY) ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
+      else if (pk == LIR_PIDX_SLICE2_POLY) ef.protect_mask = LIR_PROT_A | LIR_PROT_B | LIR_PROT_C;
+      else ef.protect_mask = (pk == LIR_PIDX_INT || pk == LIR_PIDX_OINT ||
+                              pk == LIR_PIDX_ARR_HASH) ? 0 : LIR_PROT_A;
       return ef;
     }
+    case LIR_POLY_ASET:
+      ef.may_gc = 1;
+      ef.may_raise = 1;
+      ef.protect_mask = LIR_PROT_A | LIR_PROT_C |
+                        (in->u.poly_aset == LIR_PASET_POLY ? LIR_PROT_B : 0);
+      return ef;
     case LIR_POLY_CASE_INT:
       ef.may_gc = 1;
       ef.may_raise = 1;
@@ -555,7 +563,12 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
         ef.may_raise = 1;
       return ef;
     case LIR_OBJ_CAST:
+      return ef;
     case LIR_PTR_EQ:
+      if (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.kind == RK_BOXED) {
+        ef.may_gc = 1;
+        ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
+      }
       return ef;
     case LIR_OBJ_FIELD_GET:
       if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
@@ -1527,6 +1540,9 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
   const LirVal *bv = (in->b >= 0 && in->b < fn->nvals) ? &fn->vals[in->b] : NULL;
   const LirVal *cv = (in->c_op >= 0 && in->c_op < fn->nvals) ? &fn->vals[in->c_op] : NULL;
 
+  if (in->store_skip_frozen && in->op != LIR_STORE_SLOT)
+    return "store_skip_frozen only valid on store_slot";
+
   switch (in->op) {
     case LIR_CONST_INT:
       if (!dv || in->a != -1 || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
@@ -1611,6 +1627,10 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
     case LIR_STORE_SLOT:
       if (in->dst >= 0 || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0)
         return "store_slot arity error";
+      if (in->store_skip_frozen > 1) return "store_slot invalid store_skip_frozen";
+      if (in->store_skip_frozen && (in->u.slot_id < 0 || in->u.slot_id >= fn->nslots ||
+                                    fn->slots[in->u.slot_id].repr.kind != RK_BOXED))
+        return "store_skip_frozen requires boxed slot";
       return lir_verify_slot(fn, in->u.slot_id, av->repr, 1);
     case LIR_BINOP: {
       if (!dv || !av || !bv || in->c_op != -1 || in->nargs != 0) return "binop arity error";
@@ -1689,11 +1709,17 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
     case LIR_UNBOX:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
           av->repr.kind != RK_BOXED || dv->repr.kind == RK_BOXED ||
-          dv->repr.as_ty != in->u.unbox.ty || in->u.unbox.arg_int_chk > 1)
+          dv->repr.as_ty != in->u.unbox.ty ||
+          in->u.unbox.arg_int_chk > 1 || in->u.unbox.slot_ck > 1 ||
+          (in->u.unbox.arg_int_chk && in->u.unbox.slot_ck))
         return "bad unbox";
       if (in->u.unbox.arg_int_chk &&
           (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_INT))
         return "arg_int_chk unbox requires scalar int dst";
+      if (in->u.unbox.slot_ck &&
+          (!in->u.unbox.slot_name || dv->repr.kind != RK_OPT ||
+           (dv->repr.as_ty != TY_INT && dv->repr.as_ty != TY_FLOAT)))
+        return "slot_ck unbox requires RK_OPT int/float dst and slot name";
       return NULL;
     case LIR_INT_TO_FLOAT:
       if (!dv || !av || in->b != -1 || in->c_op != -1 || in->nargs != 0 ||
@@ -2012,6 +2038,16 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
           return "poly_index sym mismatch";
         return NULL;
       }
+      if (in->u.poly_idx == LIR_PIDX_POLY_KEY) {
+        if (in->c_op != -1 || bv->repr.kind != RK_BOXED || dv->repr.kind != RK_BOXED)
+          return "poly_index poly_key mismatch";
+        return NULL;
+      }
+      if (in->u.poly_idx == LIR_PIDX_SLICE2_POLY) {
+        if (!cv || bv->repr.kind != RK_BOXED || cv->repr.kind != RK_BOXED || dv->repr.kind != RK_BOXED)
+          return "poly_index slice2_poly mismatch";
+        return NULL;
+      }
       if (bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT)
         return "poly_index index must be int";
       if (in->u.poly_idx == LIR_PIDX_SLICE2) {
@@ -2031,6 +2067,27 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       }
       else {
         return "bad poly_index kind";
+      }
+      return NULL;
+    case LIR_POLY_ASET:
+      if (!dv || !av || !bv || !cv || in->nargs != 0)
+        return "poly_aset arity error";
+      if (dv->repr.kind != RK_BOXED || av->repr.kind != RK_BOXED || cv->repr.kind != RK_BOXED)
+        return "poly_aset recv/val/dst must be boxed";
+      if (in->u.poly_aset == LIR_PASET_INT) {
+        if (bv->repr.kind != RK_SCALAR || bv->repr.as_ty != TY_INT)
+          return "poly_aset int key mismatch";
+      }
+      else if (in->u.poly_aset == LIR_PASET_OPT) {
+        if (bv->repr.kind != RK_OPT || bv->repr.as_ty != TY_INT)
+          return "poly_aset opt key mismatch";
+      }
+      else if (in->u.poly_aset == LIR_PASET_POLY) {
+        if (bv->repr.kind != RK_BOXED)
+          return "poly_aset poly key mismatch";
+      }
+      else {
+        return "bad poly_aset kind";
       }
       return NULL;
     case LIR_POLY_CASE_INT: {
@@ -2159,8 +2216,9 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
         return "ptr_eq arity error";
       if (dv->repr.kind != RK_SCALAR || dv->repr.as_ty != TY_BOOL)
         return "ptr_eq dst must be bool";
-      if (av->repr.kind != RK_PTR || bv->repr.kind != RK_PTR)
-        return "ptr_eq operands must be pointers";
+      if (!((av->repr.kind == RK_PTR && bv->repr.kind == RK_PTR) ||
+            (av->repr.kind == RK_BOXED && bv->repr.kind == RK_BOXED)))
+        return "ptr_eq operands must be pointers or boxed";
       if (in->u.i != 0 && in->u.i != 1)
         return "ptr_eq invalid polarity";
       return NULL;
@@ -3388,7 +3446,11 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
         }
         case LIR_POLY_INDEX:
           if (in->u.poly_idx == LIR_PIDX_SLICE2) ma = 1;
+          if (in->u.poly_idx == LIR_PIDX_SLICE2_POLY) { ma = 1; mb = 1; mc = 1; }
           if (in->u.poly_idx == LIR_PIDX_ARR_AON_OPT || in->u.poly_idx == LIR_PIDX_ARR_HASH_OPT) { ma = 1; mb = 1; }
+          break;
+        case LIR_POLY_ASET:
+          if (in->u.poly_aset == LIR_PASET_OPT) { ma = 1; mb = 1; mc = 1; }
           break;
         case LIR_POLY_CASE_INT:
         case LIR_ENSURE_ENTER:
@@ -5736,6 +5798,94 @@ static int lir_self_test_part3(void) {
       fails++;
     }
     lir_func_free(fv13);
+
+    /* #36: LIR_PIDX_POLY_KEY, LIR_POLY_ASET (int/opt/poly), LIR_PTR_EQ(RK_BOXED), LIR_UNBOX(slot_ck) */
+    LirFunc *fv14 = lir_func_new(NULL, v68abi, 0);
+    int bb14 = lir_new_block(fv14);
+    int v14_r  = lir_new_val(fv14, t_poly);
+    int v14_k  = lir_new_val(fv14, t_poly);
+    int v14_i  = lir_new_val(fv14, t_int);
+    int v14_oi = lir_new_val(fv14, t_oint);
+    int v14_g  = lir_new_val(fv14, t_poly);
+    int v14_s1 = lir_new_val(fv14, t_poly);
+    int v14_s2 = lir_new_val(fv14, t_poly);
+    int v14_s3 = lir_new_val(fv14, t_poly);
+    int v14_eq = lir_new_val(fv14, t_bool);
+    int v14_uc = lir_new_val(fv14, t_oint);
+    lir_emit(fv14, bb14, LIR_CONST_NIL, v14_r, 0);
+    lir_emit(fv14, bb14, LIR_CONST_NIL, v14_k, 0);
+    lir_emit(fv14, bb14, LIR_CONST_INT, v14_i, 0)->u.i = 0;
+    LirInst *iw14 = lir_emit(fv14, bb14, LIR_OPT_WRAP, v14_oi, 0); iw14->a = v14_i;
+    LirInst *ig14 = lir_emit(fv14, bb14, LIR_POLY_INDEX, v14_g, 0);
+    ig14->a = v14_r; ig14->b = v14_k; ig14->u.poly_idx = LIR_PIDX_POLY_KEY;
+    int v14_s2p = lir_new_val(fv14, t_poly);
+    LirInst *ig14s = lir_emit(fv14, bb14, LIR_POLY_INDEX, v14_s2p, 0);
+    ig14s->a = v14_r; ig14s->b = v14_k; ig14s->c_op = v14_g; ig14s->u.poly_idx = LIR_PIDX_SLICE2_POLY;
+    LirInst *is14a = lir_emit(fv14, bb14, LIR_POLY_ASET, v14_s1, 0);
+    is14a->a = v14_r; is14a->b = v14_i; is14a->c_op = v14_k; is14a->u.poly_aset = LIR_PASET_INT;
+    LirInst *is14b = lir_emit(fv14, bb14, LIR_POLY_ASET, v14_s2, 0);
+    is14b->a = v14_r; is14b->b = v14_oi; is14b->c_op = v14_k; is14b->u.poly_aset = LIR_PASET_OPT;
+    LirInst *is14c = lir_emit(fv14, bb14, LIR_POLY_ASET, v14_s3, 0);
+    is14c->a = v14_r; is14c->b = v14_k; is14c->c_op = v14_g; is14c->u.poly_aset = LIR_PASET_POLY;
+    LirInst *ie14 = lir_emit(fv14, bb14, LIR_PTR_EQ, v14_eq, 0);
+    ie14->a = v14_r; ie14->b = v14_s1; ie14->u.i = 0;
+    LirInst *iu14 = lir_emit(fv14, bb14, LIR_UNBOX, v14_uc, 0);
+    iu14->a = v14_g; iu14->u.unbox.ty = TY_INT; iu14->u.unbox.slot_ck = 1; iu14->u.unbox.slot_name = "@x";
+    fv14->blocks[bb14].term.kind = LIR_TERM_RET;
+    fv14->blocks[bb14].term.ret_val = v14_i;
+    if (lir_verify(fv14) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36a valid v6.14 ops rejected: %s)\n", lir_verify(fv14));
+      fails++;
+    }
+    LirEffects efp = lir_inst_effects(fv14, is14c);
+    if (!efp.may_gc || !efp.may_raise ||
+        (efp.protect_mask & (LIR_PROT_A | LIR_PROT_B | LIR_PROT_C)) != (LIR_PROT_A | LIR_PROT_B | LIR_PROT_C)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36b poly_aset poly effects wrong)\n");
+      fails++;
+    }
+    LirEffects efeq = lir_inst_effects(fv14, ie14);
+    if (!efeq.may_gc || (efeq.protect_mask & (LIR_PROT_A | LIR_PROT_B)) != (LIR_PROT_A | LIR_PROT_B)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36b2 ptr_eq boxed effects wrong)\n");
+      fails++;
+    }
+    LirFramePlan fp14;
+    lir_compute_gc_roots(fv14);
+    lir_plan_frame(fv14, &fp14);
+    if (fp14.inlined[v14_oi]) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36b3 opt_wrap inlined into multi-use poly_aset opt)\n");
+      fails++;
+    }
+    lir_frame_plan_free(&fp14);
+    is14a->b = v14_k;
+    if (!lir_verify(fv14)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36c poly_aset int accepted boxed key)\n");
+      fails++;
+    }
+    is14a->b = v14_i;
+    iu14->u.unbox.slot_name = NULL;
+    if (!lir_verify(fv14)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36d slot_ck unbox accepted NULL slot_name)\n");
+      fails++;
+    }
+    iu14->u.unbox.slot_name = "@x";
+    ie14->b = v14_i;
+    if (!lir_verify(fv14)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36e ptr_eq accepted boxed + int mismatch)\n");
+      fails++;
+    }
+    ie14->b = v14_s1;
+    ie14->store_skip_frozen = 1;
+    if (!lir_verify(fv14)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36f store_skip_frozen accepted on non-store)\n");
+      fails++;
+    }
+    ie14->store_skip_frozen = 0;
+    ig14s->c_op = v14_i;
+    if (!lir_verify(fv14)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#36g slice2_poly accepted scalar int arg)\n");
+      fails++;
+    }
+    lir_func_free(fv14);
   }
   return fails;
 }

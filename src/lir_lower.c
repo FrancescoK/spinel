@@ -476,7 +476,7 @@ static int lir_cell_local_supported(Compiler *c, LocalVar *lv) {
   return 0;
 }
 
-static int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
+int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
   HolderRef h;
   if (!holder_of_node_in(b->c, id, b->class_body_id, &h)) return -1;
   Repr r = lir_val_repr(h.r);
@@ -594,7 +594,7 @@ static int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
   int sid = lir_add_slot(b->fn, &desc);
   free(fg.p);
   if (mark_p && mark_p != mk) free((void *)mark_p);
-  *slot_repr = r;
+  if (slot_repr) *slot_repr = r;
   return sid;
 }
 
@@ -2501,15 +2501,28 @@ static int lower_multi_write_expr(LirBuild *b, int id, int want_val) {
     }
     rhs_orig = lower_val(b, val_n);
     if (b->failed || lir_terminated(b)) { free(ct_recvs); free(rvals); return -1; }
-    /* If any target is a typed non-poly ivar and RHS is not a matching typed
-       primitive array, legacy emits checked sp_slot_*_ck (TypeError on tag mismatch). */
+    /* Check typed non-poly ivar targets: allow matching primitive array, strict
+       RK_OPT int/float (sp_slot_oint_ck/sp_slot_ofloat_ck), and plain user-object
+       pointers (sp_poly_unbox_cls). Decline other typed ivars conservatively. */
     TyKind rhs_ty = b->fn->vals[rhs_orig].repr.as_ty;
     for (int i = 0; i < nlefts; i++) {
       if (nt_kind(b->nt, lefts[i]) == NK_InstanceVariableTargetNode) {
         HolderRef ih;
-        if (!holder_of_node(b->c, lefts[i], &ih) ||
-            (ih.r.kind != RK_BOXED &&
-             !(ty_is_prim_array(rhs_ty) && ty_array_elem(rhs_ty) == ih.r.as_ty))) {
+        int ok_iv = 0;
+        if (holder_of_node(b->c, lefts[i], &ih)) {
+          int pinned = (ih.kind == HK_IVAR && ih.cid >= 0 && ih.cid < b->c->nclasses &&
+                        ih.name && class_ivar_pinned(&b->c->classes[ih.cid], ih.name));
+          if (ih.r.kind == RK_BOXED ||
+              (ty_is_prim_array(rhs_ty) && ty_array_elem(rhs_ty) == ih.r.as_ty))
+            ok_iv = 1;
+          else if (ih.r.kind == RK_OPT && !pinned &&
+                   (ih.r.as_ty == TY_INT || ih.r.as_ty == TY_FLOAT) && ih.name)
+            ok_iv = 1;
+          else if (ih.r.kind == RK_PTR && !pinned && ty_is_object(ih.r.as_ty) &&
+                   lir_supported_repr(b->c, lir_val_repr(ih.r)))
+            ok_iv = 1;
+        }
+        if (!ok_iv) {
           free(ct_recvs); free(rvals); return lir_fail_d(b, "syntax", "MultiWriteNode");
         }
       }
@@ -2581,7 +2594,22 @@ static int lower_multi_write_expr(LirBuild *b, int id, int want_val) {
       }
     }
     else {
-      lower_slot_write(b, lefts[i], rvals[i], -1);
+      int sv = rvals[i];
+      if (!is_lit_ary && nt_kind(b->nt, lefts[i]) == NK_InstanceVariableTargetNode) {
+        HolderRef ih;
+        if (holder_of_node(b->c, lefts[i], &ih) && ih.r.kind == RK_OPT &&
+            (ih.r.as_ty == TY_INT || ih.r.as_ty == TY_FLOAT) && ih.name) {
+          Repr orr = lir_opt_repr(b->c, ih.r.as_ty);
+          int uv = lir_new_val(b->fn, orr);
+          LirInst *un = lir_emit(b->fn, b->cur_bb, LIR_UNBOX, uv, lefts[i]);
+          un->a = sv;
+          un->u.unbox.ty = ih.r.as_ty;
+          un->u.unbox.slot_ck = 1;
+          un->u.unbox.slot_name = ih.name;
+          sv = uv;
+        }
+      }
+      lower_slot_write(b, lefts[i], sv, -1);
       if (b->failed) { free(ct_recvs); free(rvals); return -1; }
     }
   }

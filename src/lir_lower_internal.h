@@ -95,6 +95,7 @@ void lir_array_push(LirBuild *b, int node, int array, int value, const char *sel
 int lir_hash_key_ok(const LirFunc *fn, int kv, TyKind kt);
 int lower_val(LirBuild *b, int id);
 int lower_stmts_from(LirBuild *b, int stmts_id, int want_val, Repr hint, int start);
+int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr);
 int lir_snapshot_local_by_name(LirBuild *b, const char *name, Repr *slot_repr);
 void lir_emit_loop_poll_ex(LirBuild *b, int pnode, int counted, int eager_sig);
 int lir_snapshot_callee(LirBuild *b, int mi, int self_cls_id);

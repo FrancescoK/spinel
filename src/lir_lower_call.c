@@ -363,6 +363,15 @@ static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, Cpl
     pi->u.poly_idx = LIR_PIDX_SYM;
     return d;
   }
+  if (pk == CPI_POLY_KEY) {
+    if (ir.kind != RK_BOXED) return lir_fail(b, "poly-idx");
+    int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+    LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+    pi->a = rv;
+    pi->b = iv;
+    pi->u.poly_idx = LIR_PIDX_POLY_KEY;
+    return d;
+  }
   if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
     return lir_fail(b, "poly-idx");
   int i2v = -1;
@@ -371,14 +380,32 @@ static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, Cpl
     i2v = lower_val(b, av[1]);
     if (b->failed || lir_terminated(b)) return -1;
     Repr i2r = b->fn->vals[i2v].repr;
-    if (i2r.as_ty != TY_INT || i2r.kind != RK_SCALAR)
-      return lir_fail(b, "poly-idx");
+    if (i2r.as_ty != TY_INT || i2r.kind != RK_SCALAR) return lir_fail(b, "poly-idx");
     int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
     LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
     pi->a = rv;
     pi->b = iv;
     pi->c_op = i2v;
     pi->u.poly_idx = LIR_PIDX_SLICE2;
+    return d;
+  }
+  if (pk == CPI_SLICE2_POLY) {
+    i2v = lower_val(b, av[1]);
+    if (b->failed || lir_terminated(b)) return -1;
+    Repr i2r = b->fn->vals[i2v].repr;
+    if (i2r.as_ty != TY_INT || (i2r.kind != RK_SCALAR && i2r.kind != RK_OPT))
+      return lir_fail(b, "poly-idx");
+    Repr poly_r = repr_storage(b->c, TY_POLY);
+    iv = lower_coerce(b, iv, poly_r, av[0]);
+    if (b->failed) return -1;
+    i2v = lower_coerce(b, i2v, poly_r, av[1]);
+    if (b->failed) return -1;
+    int d = lir_new_val(b->fn, poly_r);
+    LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+    pi->a = rv;
+    pi->b = iv;
+    pi->c_op = i2v;
+    pi->u.poly_idx = LIR_PIDX_SLICE2_POLY;
     return d;
   }
   if (pk == CPI_ARR_AON_OPT || pk == CPI_ARR_HASH_OPT) {
@@ -409,6 +436,78 @@ static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, Cpl
                  : (pk == CPI_OINT) ? LIR_PIDX_OINT
                  : (pk == CPI_ARR_AON) ? LIR_PIDX_ARR_AON : LIR_PIDX_ARR_HASH;
   return d;
+}
+
+static int lower_poly_aset_call(LirBuild *b, int id, int rv, const int *av,
+                                const CplanPolyAset *pa, int want_val) {
+  int kv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  int vv = lower_val(b, av[1]);
+  if (b->failed || lir_terminated(b)) return -1;
+  Repr kr = b->fn->vals[kv].repr;
+  LirPolyAsetKind pk;
+  if (pa->kind == CPAS_ARR_INT) {
+    if (kr.as_ty != TY_INT || kr.kind != RK_SCALAR) return lir_fail(b, "poly-aset");
+    pk = LIR_PASET_INT;
+  }
+  else if (pa->kind == CPAS_ARR_OPT) {
+    if (kr.as_ty != TY_INT || (kr.kind != RK_OPT && kr.kind != RK_SCALAR))
+      return lir_fail(b, "poly-aset");
+    if (kr.kind != RK_OPT) {
+      kv = lower_coerce(b, kv, lir_opt_repr(b->c, TY_INT), av[0]);
+      if (b->failed) return -1;
+    }
+    pk = LIR_PASET_OPT;
+  }
+  else if (pa->kind == CPAS_POLY_KEY) {
+    if (kr.kind != RK_BOXED) return lir_fail(b, "poly-aset");
+    pk = LIR_PASET_POLY;
+  }
+  else {
+    return lir_fail(b, "poly-aset");
+  }
+  int vb = lower_coerce(b, vv, repr_storage(b->c, TY_POLY), av[1]);
+  if (b->failed) return -1;
+  int updated = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+  LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_POLY_ASET, updated, id);
+  in->a = rv;
+  in->b = kv;
+  in->c_op = vb;
+  in->u.poly_aset = pk;
+
+  if (pa->writeback) {
+    int recv_n = nt_ref(b->nt, id, "receiver");
+    Repr wsr;
+    int sid = (recv_n >= 0) ? lir_snapshot_slot(b, recv_n, &wsr) : -1;
+    if (sid < 0 || sid >= b->fn->nslots || b->fn->slots[sid].repr.kind != RK_BOXED)
+      return lir_fail(b, "poly-aset-wb");
+    int changed = lir_new_val_ty(b, TY_BOOL);
+    LirInst *neq = lir_emit(b->fn, b->cur_bb, LIR_PTR_EQ, changed, id);
+    neq->a = updated;
+    neq->b = rv;
+    neq->u.i = 1;
+    int chk_bb = lir_add_block(b);
+    int wb_bb = lir_add_block(b);
+    int done_bb = lir_add_block(b);
+    lir_set_branch(b, changed, chk_bb, done_bb, id);
+    b->cur_bb = chk_bb;
+    int cur = lir_new_val(b->fn, b->fn->slots[sid].repr);
+    lir_emit(b->fn, b->cur_bb, LIR_LOAD_SLOT, cur, id)->u.slot_id = sid;
+    int same = lir_new_val_ty(b, TY_BOOL);
+    LirInst *eq = lir_emit(b->fn, b->cur_bb, LIR_PTR_EQ, same, id);
+    eq->a = cur;
+    eq->b = rv;
+    eq->u.i = 0;
+    lir_set_branch(b, same, wb_bb, done_bb, id);
+    b->cur_bb = wb_bb;
+    LirInst *st = lir_emit(b->fn, b->cur_bb, LIR_STORE_SLOT, -1, id);
+    st->a = updated;
+    st->u.slot_id = sid;
+    st->store_skip_frozen = 1;
+    lir_set_jmp(b, done_bb, NULL, 0, id);
+    b->cur_bb = done_bb;
+  }
+  return want_val ? vv : -1;
 }
 
 int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
@@ -2017,6 +2116,9 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       CplanPolyIndexKind pk = CPI_NONE;
       if (cplan_poly_index(b->c, id, &pk))
         return lower_poly_index_call(b, id, rv, av, pk);
+      CplanPolyAset pa;
+      if (cplan_poly_aset(b->c, id, &pa))
+        return lower_poly_aset_call(b, id, rv, av, &pa, want_val);
     }
     return lower_call_inst_switch(b, id, rv, written_nm, nm, av, ac, want_val, recv_non_nil);
   }
@@ -2504,11 +2606,14 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         Desugared Array#first / Array#last rewrite 0-arg calls into 1-arg `[]`
         on Arrays, so retry the desugared selector only on Arrays. */
   int row_ac = 0;
-  /* 4d. Boxed TY_POLY 1-arg or 2-arg integer index read via Layer 1 cplan_poly_index. */
+  /* 4d. Boxed TY_POLY 1-arg or 2-arg index read / 2-arg index write via Layer 1. */
   if (rr.kind == RK_BOXED && (ac == 1 || ac == 2)) {
     CplanPolyIndexKind pk = CPI_NONE;
     if (cplan_poly_index(b->c, id, &pk))
       return lower_poly_index_call(b, id, rv, av, pk);
+    CplanPolyAset pa;
+    if (ac == 2 && cplan_poly_aset(b->c, id, &pa))
+      return lower_poly_aset_call(b, id, rv, av, &pa, want_val);
   }
 
   TyKind bop_rt = ty_is_obj_array(rr.as_ty) ? BOP_ANY_ARRAY : rr.as_ty;
@@ -3097,6 +3202,17 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
       Repr nr = repr_of(b->c, id);
       int idx_boxed = (ir.kind == RK_BOXED);
       if (idx_boxed) {
+        if (rr.as_ty == TY_POLY_ARRAY && nr.kind == RK_BOXED &&
+            cplan_poly_array_boxed_get(b->c, id)) {
+          int rb = lower_coerce(b, rv, repr_storage(b->c, TY_POLY), id);
+          if (b->failed) return -1;
+          int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+          LirInst *pi = lir_emit(b->fn, b->cur_bb, LIR_POLY_INDEX, d, id);
+          pi->a = rb;
+          pi->b = iv;
+          pi->u.poly_idx = LIR_PIDX_POLY_KEY;
+          return d;
+        }
         if (index_may_be_range(b->c, av[0]) ||
             (ty_is_array(nr.as_ty) && !ty_is_array(et)) ||
             (et != TY_POLY && nr.kind == RK_BOXED))

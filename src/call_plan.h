@@ -4465,9 +4465,29 @@ typedef enum {
   CPI_ARR_AON_OPT,  /* optional int idx: nil -> index_poly(nil), else aon */
   CPI_ARR_HASH_OPT, /* optional int idx: nil -> index_poly(nil), else hash */
   CPI_SLICE2,    /* sp_poly_slice(recv, a0, a1) -> RK_BOXED (with hash 2-arg guard) */
-  CPI_SYM        /* sp_poly_get_sym(recv, sym) -> RK_BOXED */
+  CPI_SLICE2_POLY, /* receiver-first 2-arg boxed slice/callable (sp_poly_slice_or_call) */
+  CPI_SYM,       /* sp_poly_get_sym(recv, sym) -> RK_BOXED */
+  CPI_POLY_KEY   /* sp_poly_index_poly(recv, key) -> RK_BOXED */
 } CplanPolyIndexKind;
 int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out);
+
+typedef enum {
+  CPAS_NONE = 0,
+  CPAS_ARR_INT,  /* sp_poly_arr_widen_and_set(recv, idx, val) */
+  CPAS_ARR_OPT,  /* nil idx -> sp_poly_set_poly(recv, nil, val), else widen_and_set */
+  CPAS_POLY_KEY  /* sp_poly_aset_back(recv, key, val) */
+} CplanPolyAsetKind;
+typedef struct {
+  CplanPolyAsetKind kind;
+  unsigned char writeback; /* 1 iff recv is a plain non-param local/ivar slot for guarded writeback */
+} CplanPolyAset;
+int cplan_poly_aset(Compiler *c, int id, CplanPolyAset *out);
+int cplan_aon_index_clean(Compiler *c, int id, const char *nm, int box_key);
+int cplan_poly_array_boxed_get(Compiler *c, int id);
+/* Does the program read Array or Hash as a first-class value (not just as a
+   call receiver, class-test arg, superclass, or ConstantPath parent)? Shared
+   by legacy emit_core_class_aref_test() and LIR cplan_poly_index(). */
+int cplan_core_aref_class_valued(Compiler *c);
 int cplan_call_target_direct(Compiler *c, int tid, int rcid, const char *name);
 
 /* Layer 1 Array.new constructor plan, shared by legacy codegen and LIR. */
