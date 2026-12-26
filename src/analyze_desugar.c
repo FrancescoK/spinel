@@ -39579,6 +39579,133 @@ static int and_or_def(const NodeTable *nt, int s) {
   int rv = nt_ref(nt, r, "receiver");
   return rv < 0 || nt_kind(nt, rv) == NK_SelfNode ? r : -1;
 }
+/* The parameters of the stand-in for a builtin mixin's method name (desugar_mixin_stand_ins), the form whose super the
+   lowering takes to the mixin's method for every count CRuby's takes; NULL for a name no such form answers, which has
+   no stand-in (chain and zip at any count, lazy, select, slice_after with a block) */
+static const char *mixin_stand_in_params(const char *mod, const char *name) {
+  static const char *const blk_only[] = { "detect", "find", "each_entry", "each_with_index", "reverse_each", "to_h", NULL };
+  static const char *const none[] = { "entries", "to_a", "to_set", NULL };
+  static const char *const skip[] = { "chain", "zip", "lazy", "select", "slice_after", NULL };
+  if (sp_streq(mod, "Comparable"))
+    return sp_streq(name, "<") || sp_streq(name, "<=") || sp_streq(name, ">") || sp_streq(name, ">=") || sp_streq(name, "==") ? "(__sp_mixin_o)"
+           : "(*__sp_mixin_a)";
+  for (int i = 0; skip[i]; i++) if (sp_streq(name, skip[i])) return NULL;
+  for (int i = 0; none[i]; i++) if (sp_streq(name, none[i])) return "";
+  for (int i = 0; blk_only[i]; i++) if (sp_streq(name, blk_only[i])) return "(&__sp_mixin_b)";
+  return "(*__sp_mixin_a, &__sp_mixin_b)";
+}
+/* A class whose body includes Enumerable or Comparable, and has a def of one of the mixin's methods that the body may
+   not run, or runs later (under a condition, in a loop, a block, a rescued begin or a method's body): the mixin's
+   method stands as a method of the class from the include on, `def name(*a, &b) = super`, marked mixin_stand_in.
+   Where the def has not run, a call reaches the stand-in and through its super the mixin's method, as it reaches a
+   module's of the program, whose method is a version the load record holds. (Comparable's operators are spelled
+   out, as CRuby's: == the same object or what <=> answers, the others what <=> answers or its ArgumentError.)
+   Not in a program that reads a method's owner, lists or edits a method table, captures or aliases a method, or
+   hears of defs (mixin_stand_in_seen): there the stand-in would show as the class's own. */
+static int mixin_stand_in_seen(const NodeTable *nt) {
+  static const char *const names[] = { "owner", "instance_methods", "public_instance_methods", "private_instance_methods",
+    "protected_instance_methods", "undefined_instance_methods", "instance_method", "public_instance_method", "method_defined?",
+    "public_method_defined?", "private_method_defined?", "protected_method_defined?", "super_method", "remove_method",
+    "undef_method", "method_added", "method_removed", "method_undefined", "method", "public_method", "singleton_method",
+    "source_location", "alias_method", "methods", "public_methods", "define_method", NULL };
+  for (int id = 0; id < nt->count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (!k || nt_int(nt, id, "node_bi", 0)) continue;   /* (not a builtin's own code, spliced from builtins/) */
+    if (k == NK_AliasMethodNode || k == NK_UndefNode) return 1;
+    const char *nm = k == NK_CallNode || k == NK_DefNode ? nt_str(nt, id, "name") : k == NK_SymbolNode ? nt_str(nt, id, "value") : NULL;
+    for (int i = 0; nm && names[i]; i++) if (sp_streq(nm, names[i])) return 1;
+  }
+  return 0;
+}
+int desugar_mixin_stand_ins(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  static const char *const mods[] = { "Enumerable", "Comparable", NULL };
+  int changed = 0, n0 = nt->count, seen = -1;
+  for (int ci = comp_kind_first(c, NK_ClassNode); ci >= 0; ci = comp_kind_next(c, ci)) {
+    if (ci >= n0) break;
+    int body = nt_ref(nt, ci, "body");
+    int bn = 0; const int *bs = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
+    int inc = -1;
+    const char *mod = NULL;
+    for (int k = 0; k < bn && !mod; k++) {
+      int st = bs[k];
+      if (nt_kind(nt, st) != NK_CallNode || nt_ref(nt, st, "receiver") >= 0 || !nt_str(nt, st, "name") ||
+          !sp_streq(nt_str(nt, st, "name"), "include") || nt_ref(nt, st, "block") >= 0) continue;
+      int an = 0; const int *av = nt_call_args(nt, st, &an);
+      if (an != 1 || nt_kind(nt, av[0]) != NK_ConstantReadNode) continue;
+      for (int m = 0; mods[m]; m++) if (sp_streq(nt_str(nt, av[0], "name"), mods[m])) mod = mods[m], inc = st;
+    }
+    if (!mod) continue;
+    if (seen < 0) seen = mixin_stand_in_seen(nt);
+    if (seen) break;
+    /* (the defs of the body, each with whether the body may not run it: a walk of the class's own nodes, not into a
+       class or module nested in it) */
+    int *stk = NULL, sn = 0, sc = 0;
+    int *ins = NULL, nins = 0;
+    SpStrSet done = { 0 };
+    for (int k = 0; k < bn; k++) {
+      if (sn + 2 > sc) { sc = sc ? sc * 2 : 64; stk = sp_xrealloc(stk, sizeof(int) * (size_t)sc); }
+      stk[sn++] = bs[k]; stk[sn++] = 0;
+    }
+    while (sn > 0) {
+      int may = stk[--sn], id = stk[--sn];
+      NodeKind nk = nt_kind(nt, id);
+      if (nk == NK_ClassNode || nk == NK_ModuleNode || nk == NK_SingletonClassNode) continue;
+      const char *dn = nk == NK_DefNode && nt_ref(nt, id, "receiver") < 0 ? nt_str(nt, id, "name") : NULL;
+      const char *params = dn && may && !sp_strset_has(&done, dn) && builtin_owns_instance_method(mod, dn) ? mixin_stand_in_params(mod, dn) : NULL;
+      if (params) {
+        sp_strset_add_ref(&done, dn, 16);
+        char text[512];
+        int ord = sp_streq(mod, "Comparable") && (sp_streq(dn, "<") || sp_streq(dn, "<=") || sp_streq(dn, ">") || sp_streq(dn, ">="));
+        if (sp_streq(mod, "Comparable") && sp_streq(dn, "=="))
+          snprintf(text, sizeof text, "def ==%s = equal?(__sp_mixin_o) || ((__sp_mixin_c = (self <=> __sp_mixin_o)).nil? ? false : __sp_mixin_c == 0)\n", params);
+        /* (and the ordering operators, whose super the lowering does not take: CRuby's, on what <=> answers) */
+        else if (ord)
+          snprintf(text, sizeof text,
+                   "def %s%s = (__sp_mixin_c = (self <=> __sp_mixin_o)).nil? ? "
+                   "raise(::ArgumentError, \"comparison of #{self.class} with #{__sp_mixin_o.is_a?(::Integer) || __sp_mixin_o.is_a?(::Float) || "
+                   "__sp_mixin_o.is_a?(::Symbol) || __sp_mixin_o.nil? || true.equal?(__sp_mixin_o) || false.equal?(__sp_mixin_o) ? "
+                   "__sp_mixin_o.inspect : __sp_mixin_o.class} failed\") : __sp_mixin_c %s 0\n", dn, params, dn);
+        else
+          snprintf(text, sizeof text, "def %s%s = super\n", dn, params);
+        NodeTable *tmp = sp_parse_snippet(text);
+        int ts0 = tmp ? nt_ref(tmp, tmp->root_id, "statements") : -1, tn = 0;
+        const int *ts = ts0 >= 0 ? nt_arr(tmp, ts0, "body", &tn) : NULL;
+        int def = tn == 1 ? comp_import_subtree(c, tmp, ts[0]) : -1;
+        nt_free(tmp);
+        if (def >= 0) {
+          nt_node_set_int(nt, def, "mixin_stand_in", 1);
+          nt_node_set_str(nt, def, "mixin_stand_in_of", mod);
+          ins = sp_xrealloc(ins, sizeof(int) * (size_t)(nins + 1));
+          ins[nins++] = def;
+        }
+      }
+      int cm = may || nk == NK_IfNode || nk == NK_UnlessNode || nk == NK_ElseNode || nk == NK_WhileNode || nk == NK_UntilNode ||
+               nk == NK_ForNode || nk == NK_BlockNode || nk == NK_LambdaNode || nk == NK_DefNode || nk == NK_CaseNode ||
+               nk == NK_CaseMatchNode || nk == NK_WhenNode || nk == NK_InNode || nk == NK_RescueNode || nk == NK_BeginNode;
+      int ch;
+      for (NtChildIter it = nt_children(nt, id); nt_child_next(nt, &it, &ch);) {
+        if (sn + 2 > sc) { sc = sc ? sc * 2 : 64; stk = sp_xrealloc(stk, sizeof(int) * (size_t)sc); }
+        stk[sn++] = ch; stk[sn++] = cm;
+      }
+    }
+    free(stk);
+    sp_strset_free_refs(&done);
+    if (!nins) continue;
+    /* (right after the include, in the body's order) */
+    int *nb = sp_xmalloc(sizeof(int) * (size_t)(bn + nins));
+    int w = 0;
+    for (int i = 0; i < bn; i++) {
+      nb[w++] = bs[i];
+      if (bs[i] == inc) for (int j = 0; j < nins; j++) nb[w++] = ins[j];
+    }
+    nt_node_set_arr(nt, body, "body", nb, w);
+    free(nb); free(ins);
+    changed = 1;
+  }
+  if (changed) comp_grow_node_arrays(c);
+  return changed;
+}
 /* `c && (def m ...)` as a statement of a class or module body whose value nothing reads (not the body's last) ->
    `if c; def m ...; end` (`||`: `unless c`), the branch the conditional defs below choose an arm from, as they do the
    if's: left as it was, the def was a version the run may make beside the arms of the others, and a module_function

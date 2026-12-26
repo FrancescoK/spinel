@@ -5498,6 +5498,21 @@ static int ct_builtin_mixin_has(Compiler *c, int cid, const char *m) {
   }
   return 0;
 }
+/* Does class cid, or a class it inherits from, hold a stand-in for a builtin mixin's method m (desugar_mixin_stand_ins), a
+   version of the history made at the include, which a call that meets none of the later versions reaches? */
+static int ct_mixin_stand_in(Compiler *c, int cid, const char *m) {
+  if (cid < 0 || !m || !elab_method_versions(c, m)) return 0;
+  for (int i = 0; i < c->nscopes; i++) {
+    const Scope *s = &c->scopes[i];
+    if (s->is_cmethod || s->class_id < 0 || !s->name || s->def_node < 0 || !sp_streq(comp_scope_user_name(s), m) ||
+        !nt_int(c->nt, s->def_node, "mixin_stand_in", 0)) continue;
+    for (int k = cid, g = 0; k >= 0 && g < 256; k = c->classes[k].parent, g++) {
+      if (k == s->class_id) return 1;
+      if (c->classes[k].parent == k) break;
+    }
+  }
+  return 0;
+}
 static int ct_versioned(Compiler *c, int mi, const char *name) {
   const Scope *s = &c->scopes[mi];
   return s->versioned || (name && s->name && !sp_streq(s->name, name) &&
@@ -9745,7 +9760,7 @@ static int ct_version_at(Compiler *c, int id, int cls, const char *name, unsigne
     const Scope *site = face == VF_SUPER ? comp_scope_of(c, id) : NULL;
     /* (nor a call that may meet no version of a name a builtin module the class includes has, Comparable's == or
        Enumerable's to_a: the entry's else arm is not that module's method) */
-    int behind_builtin = none && !sg && rcls >= 0 && ct_builtin_mixin_has(c, rcls, name);
+    int behind_builtin = none && !sg && rcls >= 0 && ct_builtin_mixin_has(c, rcls, name) && !ct_mixin_stand_in(c, rcls, name);
     if (behind_builtin || (site && ver_open_else_reaches(c, (int)(site - c->scopes)))) {
       ml->kind = ML_TABLE;
       ml->why = MLW_MANY;
@@ -32515,7 +32530,12 @@ static int ver_named_kind(Compiler *c, const VerNamedAsks *q, int cls, int sg, c
   /* (an accessor's history, ver_cond_accessor: the class's own reader is one of its versions; a late one's too, asked
      with no named asks by ver_late_make, elab_hist_cond_accessor) */
   int acc = q ? q->acc : elab_hist_cond_accessor(c, hist);
-  if (!bare && other_answers(c, cls, sg, name, 1, !acc)) return VK_KEEP;
+  /* (the mixin's method a stand-in of the class's own holds, desugar_mixin_stand_ins: a version of the history, made at
+     the include, before which nothing answers it) */
+  int stand_in = 0;
+  for (int i = 0; i < nv && !stand_in; i++)
+    stand_in = to[i] >= 0 && c->scopes[to[i]].def_node >= 0 && nt_int(c->nt, c->scopes[to[i]].def_node, "mixin_stand_in", 0);
+  if (!bare && !stand_in && other_answers(c, cls, sg, name, 1, !acc)) return VK_KEEP;
   if (par >= 0 && !sg && !ar && !blk) {
     mtab_enter(c);   /* (entry construction: an attribute reader the parent's chain holds, and the visibility its table gives it) */
     int rdc = -1, rd = comp_reader_in_chain(c, par, name, &rdc), pv = rd ? comp_method_vis_in_chain(c, par, name) : 0;
