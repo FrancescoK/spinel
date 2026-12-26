@@ -11597,18 +11597,22 @@ static int inherited_visibility_word(Compiler *c, int id, int cid, const char *n
   return vis;
 }
 
-/* The visibility of an Enumerable or Comparable name (or a Struct's) that class cid answers with no def of its own:
-   the class's word where call id runs, public where the record proves no word of the name has run yet, else
-   fallback (the tables' answer) */
-static int mixin_name_vis(Compiler *c, int id, int cid, const char *qm, int fallback) {
-  if (id >= 0) {
-    int framed = elab_plan_enter(c, id);
-    int none = elab_no_version_before(c, cid, qm, 0, elab_point_of(c, id));
-    if (framed) elab_plan_leave(c);
-    if (none) return SP_VIS_PUBLIC;
+/* The visibility of an Enumerable or Comparable name (or a Struct's) that class cid answers with no def of its own,
+   where the record places call id: public where it proves no version of the name before the call, else the
+   class's word there. -1 where the record cannot place the call or tell the word (a call in a method body, a word
+   under an `if`): the caller keeps the old answer. */
+static int mixin_name_vis(Compiler *c, int id, int cid, const char *qm) {
+  if (id < 0) return -1;
+  int framed = elab_plan_enter(c, id);
+  LoadPoint p = elab_point_of(c, id);
+  int vis = -1;
+  if (p.region >= 0) {
+    if (elab_no_version_before(c, cid, qm, 0, p)) vis = SP_VIS_PUBLIC;
+    else if (elab_history_vis_word(c, cid, 0, qm) || cplan_method_vis(c, id, cid, qm, 0, NULL) != SP_VIS_PUBLIC)
+      vis = elab_method_vis_at(c, cid, qm, 0, p);
   }
-  int word = inherited_visibility_word(c, id, cid, qm);
-  return word >= 0 ? word : fallback;
+  if (framed) elab_plan_leave(c);
+  return vis;
 }
 
 /* Preserve private versus protected through lookup. Only respond_to?
@@ -11657,7 +11661,14 @@ static int obj_response_vis(Compiler *c, int cid, const char *qm, int id) {
      one raises for the missing each or <=>). Each answers by the class's
      visibility word where the call runs (`private :map`, and a later
      reopening's `public :map`). */
-  if (!found && (pr.implied || (cid >= 0 && cplan_mixin_name(c, cid, qm)))) return mixin_name_vis(c, id, cid, qm, pr.vis);
+  if (!found && pr.implied) {
+    int mv = mixin_name_vis(c, id, cid, qm);
+    return mv >= 0 ? mv : SP_VIS_PUBLIC;
+  }
+  if (!found && cid >= 0 && cplan_mixin_name(c, cid, qm)) {
+    int mv = mixin_name_vis(c, id, cid, qm);
+    if (mv >= 0) return mv;
+  }
   /* a class-gated accessor of the builtin exception the class descends from (K-055) */
   /* (a `private :key` the class declares on it is the class's own visibility word) */
   if (!found && exc_subclass_inherits_gated_acc(c, cid, qm)) return pr.vis;
@@ -18796,7 +18807,8 @@ static int md_class_answer(Compiler *c, int id, int ci, const char *qm, int inhe
                   : inherit ? 4 : cplan_builtin_method_vis(c, id, ci, NULL, qm, 0, 1);
     if (*bits < 0) *bits = 0;
   } else if (!pr.table && inherit && cplan_mixin_name(c, ci, qm)) {
-    *bits = core_bit_of_vis(mixin_name_vis(c, id, ci, qm, pr.vis));
+    int mv = mixin_name_vis(c, id, ci, qm);
+    *bits = mv >= 0 ? core_bit_of_vis(mv) : 1;
   }
   else if (!pr.table && c->classes[ci].is_native_class && comp_native_method_find(c, ci, qm, 0, 0) >= 0) {
     *bits = refl_explicit_vis(&c->classes[ci], qm);

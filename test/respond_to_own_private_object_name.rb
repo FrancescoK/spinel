@@ -89,3 +89,29 @@ class << o; private def to_s = "o"; end
 d = o.dup
 def chk3(v) = v.respond_to?(:to_s)
 p [chk3(d), chk3(1)]
+
+# a mixin or Struct name queried where the record cannot place the call, or under a word that never runs:
+# the old public answer stays
+class B3; include Enumerable; def each = yield(1); def chk = respond_to?(:map); end
+p B3.new.chk
+class B3; private :map; end
+class F3; include Comparable; def <=>(o) = 0; end
+def cmp_q(o) = o.respond_to?(:between?)
+p cmp_q(F3.new)
+class F3; protected :between?; end
+S3 = Struct.new(:a)
+def st_q(o) = o.respond_to?(:to_a)
+p st_q(S3.new(1))
+class S3; private :to_a; end
+class B4; include Enumerable; def each = yield(1); end
+class B4; private :map if ARGV.size > 5; end
+p B4.new.respond_to?(:map)
+# a block that runs before the class's later word, beside a word under an if
+class D3; def to_s = "d"; end
+ds = [D3.new, 1]
+p ds.map { |v| v.respond_to?(:to_s) }
+class D3; private :to_s; end
+p ds.map { |v| v.respond_to?(:to_s) }
+class E8; def to_s = "e"; end
+class E8; private :to_s if ARGV.size > 3; end
+p [E8.new, 1].map { |v| v.respond_to?(:to_s) }

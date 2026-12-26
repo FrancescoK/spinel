@@ -1940,8 +1940,15 @@ static int emit_respond_to_query(Compiler *c, int id, Buf *b, int recv, int argc
             /* (...and one of Object's public names the class defines itself, `def to_s` with a `private :to_s`: the
                builtin surface below does not answer it for the class's values) */
             if (nonpublic && uni_hid && !hid && pk == PR_PRESENT && pr.table && !c->classes[k].is_singleton_of &&
-                (c->classes[k].instantiated || c->classes[k].is_builtin_const) && nhide < (int)(sizeof hide / sizeof hide[0]))
-              hide[nhide++] = k;
+                (c->classes[k].instantiated || c->classes[k].is_builtin_const) && nhide < (int)(sizeof hide / sizeof hide[0])) {
+              /* (only where the record has the class's word in force at the call: a later `private :to_s`
+                 leaves the value's public method answering) */
+              int framed = elab_plan_enter(c, id);
+              LoadPoint lp = elab_point_of(c, id);
+              int vat = elab_method_vis_at(c, k, qm, 0, lp);
+              if (framed) elab_plan_leave(c);
+              if (vat > SP_VIS_PUBLIC) hide[nhide++] = k;
+            }
             /* an exception class with no method of its own for the name
                answers through a builtin reopening its runtime class is under */
             if (!has && (!xn || (!class_is_exc_subclass(c, k) && !class_is_exc_reopen(c, k)))) continue;
