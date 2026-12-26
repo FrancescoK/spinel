@@ -5255,6 +5255,12 @@ static bool sp_names_visit(const pm_node_t *n, void *data) {
             (nm->length == 10 && !memcmp(nm->start, "each_entry", 10)) || (nm->length == 5 && !memcmp(nm->start, "cycle", 5)))
           sp_names_add(w->s, "l:", "__enumw_map", strlen("__enumw_map")); }
       sp_names_call(w, cn);
+      /* (a program's own call of Kernel#pp, which CRuby answers by requiring pp: sp_bundled_parts) */
+      if (sp_names_program_file && sp_pm_name_is(w->p, cn->name, "pp") &&
+          (!cn->receiver || PM_NODE_TYPE(cn->receiver) == PM_SELF_NODE ||
+           (PM_NODE_TYPE(cn->receiver) == PM_CONSTANT_READ_NODE &&
+            sp_pm_name_is(w->p, ((const pm_constant_read_node_t *)cn->receiver)->name, "Kernel"))))
+        sp_names_add(w->s, "f:", "pp", 2);
       if (cn->arguments && (sp_pm_name_is(w->p, cn->name, "undef_method") || sp_pm_name_is(w->p, cn->name, "remove_method")))
         for (size_t i = 0; i < cn->arguments->arguments.size; i++) sp_names_taken(w, cn->arguments->arguments.nodes[i]);
       break;
@@ -5372,6 +5378,8 @@ static bool sp_names_visit(const pm_node_t *n, void *data) {
       /* Kernel#fork calls Process._fork even when an override omits super. */
       if (sp_pm_name_is(w->p, w->def, "_fork")) sp_names_const(w, "m:", w->def);
       if (sp_pm_name_is(w->p, w->def, "detailed_message")) sp_names_detailed_message(w);
+      /* (a program's own pp, which its calls of pp reach instead of the package's) */
+      if (sp_names_program_file && sp_pm_name_is(w->p, w->def, "pp")) sp_names_add(w->s, "d:", "pp", 2);
       pm_visit_child_nodes(n, sp_names_visit, w);
       w->def = was;
       return false;
@@ -7371,6 +7379,10 @@ static const char *const sp_part_psych_scalar_scanner[] = {
   "r:YAML.singleton_methods", "v:YAML",
   NULL
 };
+/* Kernel#pp, which CRuby defines at boot to require pp and call it again:
+   a program that calls pp gets the package without the require, unless it
+   defines a pp of its own */
+static const char *const sp_part_pp[] = { "f:pp", "!d:pp", NULL };
 typedef struct {
   const char *lib;      /* its file, packages/<package>/<lib>.rb */
   const char *package;
@@ -7380,6 +7392,7 @@ typedef struct {
 static const SpBundledPart sp_bundled_parts[] = {
   { "psych_nodes", "psych", "psych", sp_part_psych_nodes },
   { "psych_scalar_scanner", "psych", "psych", sp_part_psych_scalar_scanner },
+  { "pp", "pp", NULL, sp_part_pp },
 };
 #define SP_BUNDLED_PARTS_N ((int)(sizeof sp_bundled_parts / sizeof sp_bundled_parts[0]))
 
