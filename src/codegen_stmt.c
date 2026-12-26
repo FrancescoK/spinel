@@ -2380,7 +2380,14 @@ void emit_strbuf_seq_nil(Compiler *c, int v, Buf *b) {
   for (int u = v; u >= 0 && nt_kind(nt, u) == NK_ParenthesesNode;) {
     int body = nt_ref(nt, u, "body");
     int n = 0; const int *st = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
-    for (int i = 0; i < n - 1; i++) emit_stmt(c, st[i], &pre, 0);
+    for (int i = 0; i < n - 1; i++) {
+      Buf sp = {0}, line = {0};
+      CgPre svp = cg_pre_enter(&sp, 0);
+      emit_stmt(c, st[i], &line, 0);
+      cg_pre_leave(svp);
+      buf_drain_to(&sp, &pre);
+      buf_drain_to(&line, &pre);
+    }
     u = n >= 1 ? st[n - 1] : -1;
   }
   if (pre.p && pre.p[0]) buf_printf(b, "({ %s(sp_String *)NULL; })", pre.p);
@@ -21325,14 +21332,14 @@ static void emit_uninit_const_raise(Buf *b, int indent, const char *own, const c
 }
 
 /* Open a compound/statement-expr block, capture `recv` into `_t<tmp>` while
-   routing its prelude into `b`, and free the temporary text buffer. When
-   `rc >= 0`, declares `sp_<cname> *`; otherwise declares `sp_RbVal`. */
+   routing its prelude through a fresh buffer into `b`, and free the temporary
+   text buffer. When `rc >= 0`, declares `sp_<cname> *`; else `sp_RbVal`. */
 static void emit_stmt_capture_recv(Compiler *c, int recv, const char *open, int rc, int tmp, Buf *b) {
-  Buf rv = {0}, *sv_pre = g_pre;
-  buf_puts(b, open);
-  g_pre = b;
+  Buf rv = {0}, pre = {0}, *sv_pre = cg_pre_capture(&pre);
   emit_expr(c, recv, &rv);
-  g_pre = sv_pre;
+  cg_pre_restore(sv_pre);
+  buf_puts(b, open);
+  buf_drain_to(&pre, b);
   if (rc >= 0) buf_printf(b, "sp_%s *_t%d = %s; ", c->classes[rc].c_name, tmp, rv.p ? rv.p : "NULL");
   else buf_printf(b, "sp_RbVal _t%d = %s; ", tmp, rv.p ? rv.p : "sp_box_nil()");
   free(rv.p);
@@ -21516,7 +21523,7 @@ static int emit_call_stmt_attr_writer_direct(Compiler *c, int id, int recv, TyKi
                    (subtree_has_side_effect(c, recv) || subtree_has_side_effect(c, argv[0])));
   int tw = hold_recv ? ++g_tmp : -1;
   char twn[32] = "";
-  Buf rhs = {0}, ref = {0}, *sv_pre = g_pre;
+  Buf rhs = {0}, ref = {0}, rhs_pre = {0}, *sv_pre = NULL;
   if (hold_recv) {
     snprintf(twn, sizeof twn, "_t%d", tw);
     emit_stmt_capture_recv(c, recv, "({ ", rc, tw, b);
@@ -21528,16 +21535,19 @@ static int emit_call_stmt_attr_writer_direct(Compiler *c, int id, int recv, TyKi
       emit_gc_root_tmp(c, rt, tw, b);
       buf_puts(b, " ");
     }
-    g_pre = b;
     if (fo && iv >= 0) {
       ViewMark mark = view_mark();
       emit_attr_store_pre(c, rc, twn, argv[0], ivt, 0, b);
-      g_pre = sv_pre;
-      emit_attr_store_value(c, id, &h, ivc, tw, twn, an, argv, b);
+      Buf svb = {0}, spre = {0}, *svp = cg_pre_capture(&spre);
+      emit_attr_store_value(c, id, &h, ivc, tw, twn, an, argv, &svb);
+      cg_pre_restore(svp);
+      buf_drain_to(&spre, b);
+      buf_drain_to(&svb, b);
       view_unwind(mark);
       buf_puts(b, ";\n");
       return 1;
     }
+    sv_pre = cg_pre_capture(&rhs_pre);
     buf_puts(&ref, twn);
   } else {
     buf_puts(&ref, "("); emit_expr(c, recv, &ref); buf_puts(&ref, ")");
@@ -21557,7 +21567,10 @@ static int emit_call_stmt_attr_writer_direct(Compiler *c, int id, int recv, TyKi
   else if (!ty_is_untyped(ivt))
     emit_coerce_into(c, argv[0], repr_rendered(c, ivt, ivt_h), CO_HOLD, "an attribute writer", &rhs);
   else emit_expr(c, argv[0], &rhs);
-  if (hold_recv) g_pre = sv_pre;
+  if (hold_recv) {
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&rhs_pre, b);
+  }
   if (!fixed) buf_printf(b, "%s = ", ref.p);
   free(ref.p);
   buf_drain_to(&rhs, b);
@@ -21566,10 +21579,17 @@ static int emit_call_stmt_attr_writer_direct(Compiler *c, int id, int recv, TyKi
   return 1;
 }
 
+static void emit_nil_rhs_boxed(Compiler *c, const NodeTable *nt, int arg, Buf *out) {
+  if (nt_kind(nt, arg) != NK_NilNode) {
+    buf_puts(out, "((void)("); emit_expr_for_effect(c, arg, out); buf_puts(out, "), sp_box_nil())");
+  } else buf_puts(out, "sp_box_nil()");
+}
+
 /* Subclass cls_id-switched attribute writer for an object whose static class
    lacks the writer and has no explicit or native method of the name. */
 static int emit_call_stmt_attr_writer_sub(Compiler *c, int recv, TyKind rt, const char *base,
-                                          const char *nm, const int *argv, Buf *b, int indent) {
+                                          const char *nm, const int *argv, Buf *b, int indent,
+                                          const NodeTable *nt) {
   TyKind at = repr_as_ty(c, argv[0]);
   int nil_rhs = ty_is_nil_or_void(at);
   if (nil_rhs) at = TY_POLY;
@@ -21580,12 +21600,12 @@ static int emit_call_stmt_attr_writer_sub(Compiler *c, int recv, TyKind rt, cons
   emit_stmt_capture_recv(c, recv, "{ ", ty_object_class(rt), tp, b);
   emit_gc_root_tmp(c, rt, tp, b);
   buf_puts(b, " ");
-  Buf valb = {0}, *sv_pre = g_pre;
-  g_pre = b;
-  if (nil_rhs) buf_puts(&valb, "sp_box_nil()");
+  Buf valb = {0}, pre = {0}, *sv_pre = cg_pre_capture(&pre);
+  if (nil_rhs) emit_nil_rhs_boxed(c, nt, argv[0], &valb);
   else if (untyped_rhs) emit_boxed(c, argv[0], &valb);
   else emit_expr(c, argv[0], &valb);
-  g_pre = sv_pre;
+  cg_pre_restore(sv_pre);
+  buf_drain_to(&pre, b);
   emit_ctype(c, at, b); buf_printf(b, " _t%d = %s;", tval, valb.p ? valb.p : "0");
   free(valb.p);
   buf_printf(b, " switch (_t%d->cls_id) {", tp);
@@ -21614,23 +21634,23 @@ static int emit_call_stmt_attr_writer_poly(Compiler *c, int id, int recv, const 
   emit_stmt_capture_recv(c, recv, "{ ", -1, tv, b);
   emit_gc_root_tmp(c, TY_POLY, tv, b);
   buf_puts(b, " ");
-  Buf valb = {0}, *sv_pre = g_pre;
-  g_pre = b;
+  Buf valb = {0}, pre = {0}, *sv_pre = cg_pre_capture(&pre);
   if (nil_rhs) {
-    if (nt_kind(nt, argv[0]) != NK_NilNode) {
-      buf_puts(&valb, "((void)("); emit_expr_for_effect(c, argv[0], &valb); buf_puts(&valb, "), sp_box_nil())");
-    } else buf_puts(&valb, "sp_box_nil()");
-    g_pre = sv_pre;
+    emit_nil_rhs_boxed(c, nt, argv[0], &valb);
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&pre, b);
     buf_printf(b, "sp_RbVal _t%d = %s;", tval, valb.p ? valb.p : "sp_box_nil()");
   } else if (unk_rhs) {
     emit_boxed(c, argv[0], &valb);
-    g_pre = sv_pre;
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&pre, b);
     buf_printf(b, "sp_RbVal _t%d = %s;", tval, valb.p ? valb.p : "sp_box_nil()");
   } else if (boxed_writer_holds_handle(c, base, argv[0])) {
     at_eff = TY_STRING;
     at_eff_h = 1;
     emit_strbuf_ivar_store(c, argv[0], &valb);
-    g_pre = sv_pre;
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&pre, b);
     buf_printf(b, "sp_String *_t%d = %s;", tval, valb.p ? valb.p : "NULL");
     if (!repr_var_read_kind(nt_kind(nt, argv[0]))) {
       buf_printf(b, " SP_GC_ROOT(_t%d);", tval);
@@ -21638,11 +21658,13 @@ static int emit_call_stmt_attr_writer_poly(Compiler *c, int id, int recv, const 
     }
   } else if (hs) {
     emit_strbuf_handle_of(c, argv[0], &valb);
-    g_pre = sv_pre;
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&pre, b);
     buf_printf(b, "sp_String *_t%d = %s;", tval, valb.p ? valb.p : "NULL");
   } else {
     emit_expr(c, argv[0], &valb);
-    g_pre = sv_pre;
+    cg_pre_restore(sv_pre);
+    buf_drain_to(&pre, b);
     emit_ctype(c, at, b); buf_printf(b, " _t%d = %s;", tval, valb.p ? valb.p : "0");
   }
   free(valb.p);
@@ -21691,7 +21713,7 @@ static int emit_call_stmt_attr_writer(Compiler *c, int id, Buf *b, int indent, c
         call_target(c, id, rc, nm, 0, NULL) < 0 &&
         !(nk >= 0 && comp_native_method_find(c, nk, nm, 1, 0) >= 0) &&
         any_class_has_writer(c, base))
-      return emit_call_stmt_attr_writer_sub(c, recv, rt, base, nm, argv, b, indent);
+      return emit_call_stmt_attr_writer_sub(c, recv, rt, base, nm, argv, b, indent, nt);
   } else if (rt == TY_POLY) {
     int blk = nt_ref(nt, id, "block");
     if (blk >= 0 && poly_writer_block_to_dispatch(c, id, nm)) return 0;
