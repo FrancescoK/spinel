@@ -3458,692 +3458,462 @@ void emit_attr_store_value(Compiler *c, int id, const HolderRef *h, int owner, i
   else buf_puts(b, "; })");
 }
 
+/* Unbox a boxed or integer-carried FFI pointer expression as `void *`. */
+static void emit_ffi_voidp_expr(Compiler *c, int arg, Buf *b) {
+  if (repr_of(c, arg).kind == RK_BOXED) {
+    buf_puts(b, "((void *)("); emit_expr(c, arg, b); buf_puts(b, ").v.p)");
+  } else {
+    buf_puts(b, "((void *)(uintptr_t)("); emit_expr(c, arg, b); buf_puts(b, "))");
+  }
+}
+
+/* Byte-offset address inside an FFI buffer argument: `((char *)(<buf>) + off)`. */
+static void emit_ffi_buf_addr(Compiler *c, int buf_arg, int off, Buf *b) {
+  buf_puts(b, "((char *)(");
+  emit_expr(c, buf_arg, b);
+  buf_printf(b, "%s + %d)", repr_of(c, buf_arg).kind == RK_BOXED ? ").v.p" : ")", off);
+}
+
+static void emit_ffi_typed_array_arg(Compiler *c, int arg, Repr ar, TyKind elem_ty,
+                                     const char *typed_fn, const char *poly_fn, const char *box_fn, Buf *b) {
+  if (ar.elem == elem_ty) { buf_printf(b, "%s(", typed_fn); emit_expr(c, arg, b); buf_puts(b, ")"); }
+  else if (ar.elem == TY_POLY) { buf_printf(b, "%s(", poly_fn); emit_expr(c, arg, b); buf_puts(b, ")"); }
+  else if (ar.kind == RK_BOXED) { buf_printf(b, "%s(", box_fn); emit_expr(c, arg, b); buf_puts(b, ")"); }
+  else { buf_printf(b, "%s(", box_fn); emit_boxed(c, arg, b); buf_puts(b, ")"); }
+}
+
+/* Native binding dispatch (Path B): `Module.func(...)` where Module declared
+   `native_func`. Returns 1 when emitted. */
+static int emit_native_func_call(Compiler *c, int id, const NodeTable *nt, const char *mod,
+                                 const char *name, int argc, const int *argv, Buf *b) {
+  int nvi = comp_native_find(c, mod, name);
+  if (nvi < 0 || nt_argv_has_splat(nt, argv, argc)) return 0;
+  NativeFunc *nf = &c->native_funcs[nvi];
+  if (nf->feat && nf->feat[0] && !sp_feature_enabled(nf->feat)) return 0;
+  if (argc != nf->nargs) {
+    buf_puts(b, "({ ");
+    for (int ai = 0; ai < argc; ai++) { buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[ai], b); buf_puts(b, "); "); }
+    buf_printf(b, "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given %d, expected %d)\"); %s; })",
+               argc, nf->nargs, raise_tail_value_node(c, id));
+    return 1;
+  }
+  int nv_cstr_ret = sp_streq(nf->ret, "cstring");
+  int nv_bin_ret = sp_streq(nf->ret, "cbinstr");
+  int bytes = (nv_cstr_ret || nv_bin_ret) && !native_handle_wanted(c, id);
+  int nv_bin_tmp = nv_bin_ret ? ++g_tmp : 0;
+  if (bytes) buf_puts(b, "sp_strbuf_read(");
+  if (nv_cstr_ret) buf_puts(b, "sp_String_from_cstr(");
+  if (nv_bin_ret) buf_printf(b, "({ const char *_t%d = ", nv_bin_tmp);
+  nf->called = 1;
+  buf_puts(b, nf->csym); buf_puts(b, "(");
+  for (int ai = 0; ai < nf->nargs && ai < argc; ai++) {
+    if (ai) buf_puts(b, ", ");
+    const char *spec = nf->args[ai];
+    if (sp_streq(spec, "any")) emit_boxed(c, argv[ai], b);
+    else if (sp_streq(spec, "string")) emit_str_expr(c, argv[ai], b);
+    else if (sp_streq(spec, "int")) emit_int_expr(c, argv[ai], b);
+    else if (emit_native_value_arg(c, spec, argv[ai], b)) ;
+    else emit_expr(c, argv[ai], b);
+  }
+  buf_puts(b, ")");
+  if (nv_cstr_ret) buf_puts(b, ")");
+  if (nv_bin_ret) buf_printf(b, "; sp_String_from_cbinstr(_t%d, sp_ffi_bin_len); })", nv_bin_tmp);
+  if (bytes) buf_puts(b, ")");
+  return 1;
+}
+
+typedef struct {
+  Buf call, pre, base, hold, rel;
+} FfiCallBufs;
+
+/* Convert and emit one fixed FFI argument into `B->call` (and temp/IO::Buffer
+   preludes into `B->pre`/`B->base`/`B->hold`/`B->rel`). */
+static void emit_ffi_fixed_arg(Compiler *c, int fi, const char *rcmod, int ai, int fixed_argc,
+                               const int *argv, int iob_cls, int is_vararg, int use_temps,
+                               int root_strs, int hold_strs, int tb, FfiCallBufs *B) {
+  const char *spec = c->ffi_funcs[fi].args[ai];
+  Repr ar = repr_of(c, argv[ai]);
+  TyKind at = ar.as_ty;
+  int cbidx = ffi_find_callback(c, rcmod, spec);
+  if (cbidx >= 0) { emit_ffi_callback_arg(c, cbidx, argv[ai], &B->call); return; }
+  size_t arg_at = B->call.len;
+  const FfiSpecInfo *asi = ffi_spec_lookup(spec);
+  int as = c->ffi_funcs[fi].arg_struct ? c->ffi_funcs[fi].arg_struct[ai] : 0;
+  char as_ctype[192] = "";
+  if (as) snprintf(as_ctype, sizeof as_ctype, "sp_ffi_struct_%s_%s",
+                   c->ffi_structs[as - 1].mod, c->ffi_structs[as - 1].name);
+  int ptr_slot = !as && asi && sp_streq(asi->c_type, "void *");
+  int iob_writing = !sp_streq(spec, "buffer_in");
+  if (ptr_slot && iob_cls >= 0 && (at == ty_object(iob_cls) || (ar.kind == RK_BOXED && use_temps))) {
+    buf_printf(&B->base, "void * _bs%d_%d = NULL; SP_GC_ROOT(_bs%d_%d); ", tb, ai, tb, ai);
+    if (ar.kind == RK_BOXED) {
+      buf_printf(&B->pre, "sp_RbVal _bk%d_%d = ", tb, ai);
+      emit_expr(c, argv[ai], &B->pre);
+      buf_printf(&B->pre, "; SP_GC_ROOT_RBVAL(_bk%d_%d); "
+                          "if (_bk%d_%d.tag == SP_TAG_OBJ && _bk%d_%d.cls_id >= 0 && "
+                          "_bk%d_%d.cls_id < (sp_int)sizeof sp_ffi_user_cls && sp_ffi_user_cls[_bk%d_%d.cls_id]) "
+                          "sp_raise_cls(\"TypeError\", sp_sprintf(\"no implicit conversion of %%s into a C pointer\", "
+                          "sp_poly_class_name(_bk%d_%d))); ",
+                 tb, ai, tb, ai, tb, ai, tb, ai, tb, ai, tb, ai);
+      buf_printf(&B->base, "void * _b%d_%d = sp_IOBuffer_ffi_ptr(_bk%d_%d, %d, %d, &_bs%d_%d); ",
+                 tb, ai, tb, ai, iob_cls, iob_writing, tb, ai);
+      buf_printf(&B->hold, "sp_int _bh%d_%d = sp_IOBuffer_ffi_hold_v(_bk%d_%d, %d); ", tb, ai, tb, ai, iob_cls);
+      buf_printf(&B->rel, "sp_IOBuffer_ffi_release_v(_bk%d_%d, %d, _bh%d_%d); ", tb, ai, iob_cls, tb, ai);
+    } else {
+      buf_printf(&B->pre, "sp_IOBuffer *_bk%d_%d = ", tb, ai);
+      emit_expr(c, argv[ai], &B->pre);
+      buf_printf(&B->pre, "; SP_GC_ROOT(_bk%d_%d); ", tb, ai);
+      buf_printf(&B->base, "void * _b%d_%d = sp_IOBuffer_ffi_base(_bk%d_%d, %d, &_bs%d_%d); ",
+                 tb, ai, tb, ai, iob_writing, tb, ai);
+      buf_printf(&B->hold, "sp_int _bh%d_%d = sp_IOBuffer_ffi_hold(_bk%d_%d); ", tb, ai, tb, ai);
+      buf_printf(&B->rel, "sp_IOBuffer_ffi_release(_bk%d_%d, _bh%d_%d); ", tb, ai, tb, ai);
+    }
+    buf_printf(&B->call, "_b%d_%d", tb, ai);
+    return;
+  }
+  if (ffi_spec_is_str(spec)) {
+    const char *bad = ty_is_array(at) || ty_is_hash(at) || ty_is_int_or_float(at) ? builtin_class_of_type(at) : NULL;
+    if (bad) {
+      buf_puts(&B->call, "((void)("); emit_expr_for_effect(c, argv[ai], &B->call);
+      buf_printf(&B->call, "), sp_raise_cls(\"TypeError\", \"no implicit conversion of %s into String\"), (const char *)0)", bad);
+    } else if (at == TY_POLY) {
+      buf_puts(&B->call, "sp_poly_arg_str_or_null("); emit_expr(c, argv[ai], &B->call); buf_puts(&B->call, ")");
+    } else if (!c->ffi_str_raw[argv[ai]] && strbuf_slot_has(c, argv[ai])) {
+      buf_puts(&B->call, "sp_str_dup("); emit_expr(c, argv[ai], &B->call); buf_puts(&B->call, ")");
+    } else {
+      Buf fb = {0};
+      emit_expr(c, argv[ai], &fb);
+      const char *ft = fb.p ? fb.p : "";
+      if (emitted_no_method(ft) || strncmp(ft, "(sp_raise_cls(", 14) == 0)
+        buf_printf(&B->call, "((void)(%s), (const char *)0)", ft);
+      else buf_puts(&B->call, ft);
+      free(fb.p);
+    }
+  } else if (sp_streq(spec, "ptr")) {
+    emit_ffi_voidp_expr(c, argv[ai], &B->call);
+  } else if (sp_streq(spec, "float") || sp_streq(spec, "double")) {
+    emit_ffi_num_arg(c, argv[ai], at, spec, 1, &B->call);
+  } else if (sp_streq(spec, "int_array")) {
+    emit_ffi_typed_array_arg(c, argv[ai], ar, TY_INT, "sp_IntArray_ffi_data",
+                             "sp_PolyArray_ffi_int_data", "sp_ffi_int_array_data", &B->call);
+  } else if (sp_streq(spec, "float_array")) {
+    emit_ffi_typed_array_arg(c, argv[ai], ar, TY_FLOAT, "sp_FloatArray_ffi_data",
+                             "sp_PolyArray_ffi_float_data", "sp_ffi_float_array_data", &B->call);
+  } else if (!ar.big) {
+    emit_ffi_num_arg(c, argv[ai], at, spec, 0, &B->call);
+  } else {
+    FfiInt64Kind k64 = ffi_spec_int64(spec);
+    buf_printf(&B->call, "((%s)%s(", ffi_c_type(spec),
+               k64 == FFI_U64 ? "sp_ffi_u64_of_big" : k64 == FFI_I64 ? "sp_ffi_i64_of_big" : "sp_bigint_to_int");
+    emit_expr(c, argv[ai], &B->call); buf_puts(&B->call, "))");
+  }
+  if (as) {
+    char head[256];
+    snprintf(head, sizeof head, "(*(%s *)sp_ffi_struct_arg(", as_ctype);
+    buf_insert_at(&B->call, arg_at, head);
+    buf_puts(&B->call, "))");
+  }
+  int hold = hold_strs && ffi_str_arg_fresh(c, fi, ai, argv, fixed_argc, is_vararg);
+  if (use_temps)
+    ffi_arg_to_temp(&B->call, arg_at, &B->pre, as ? as_ctype : ffi_c_type(spec), tb, ai,
+                    hold || (root_strs && ffi_spec_is_str(spec) && ffi_str_arg_collectable(c, argv[ai])));
+  else if (hold)
+    ffi_arg_hold(&B->call, arg_at, &B->pre, tb, ai);
+}
+
+/* Convert the raw FFI call expression `call_text` into its Ruby-side return representation. */
+static void emit_ffi_return(Compiler *c, int id, const char *ret_spec, const char *call_text, Buf *b) {
+  if (sp_streq(ret_spec, "void")) {
+    buf_printf(b, "(%s, (sp_int)0)", call_text);
+  } else if (sp_streq(ret_spec, "ptr")) {
+    buf_printf(b, "sp_box_foreign_ptr((void *)(%s))", call_text);
+  } else if (sp_streq(ret_spec, "str") || sp_streq(ret_spec, "binstr")) {
+    int bytes = !native_handle_wanted(c, id);
+    if (bytes) buf_puts(b, "sp_strbuf_read(");
+    if (sp_streq(ret_spec, "str")) buf_printf(b, "sp_String_from_cstr(%s)", call_text);
+    else {
+      int tp = ++g_tmp;
+      buf_printf(b, "({ const char *_t%d = %s; sp_String_from_cbinstr(_t%d, sp_ffi_bin_len); })", tp, call_text, tp);
+    }
+    if (bytes) buf_puts(b, ")");
+  } else if (ffi_int64_boxes(ret_spec)) {
+    buf_printf(b, "%s((%s)(%s))", ffi_spec_int64(ret_spec) == FFI_U64 ? "sp_box_u64" : "sp_box_i64",
+               ffi_c_type(ret_spec), call_text);
+  } else if (sp_streq(ret_spec, "float") || sp_streq(ret_spec, "double")) {
+    buf_printf(b, "((sp_float)(%s))", call_text);
+  } else {
+    buf_printf(b, "((sp_int)(%s))", call_text);
+  }
+}
+
+/* FFI function call dispatch: `Module.func(...)` where Module declared `ffi_func`. */
+static int emit_ffi_func_call(Compiler *c, int id, const char *rcmod, const char *name,
+                              int argc, const int *argv, Buf *b) {
+  int fi = -1;
+  for (int i = 0; i < c->n_ffi_funcs; i++)
+    if (sp_streq(c->ffi_funcs[i].mod, rcmod) && sp_streq(c->ffi_funcs[i].name, name)) { fi = i; break; }
+  if (fi < 0) return 0;
+  const char *ret_spec = c->ffi_funcs[fi].ret;
+  int is_void_ret = sp_streq(ret_spec, "void");
+  int call_argc = c->ffi_funcs[fi].nargs;
+  int takes_cb = 0;
+  for (int hi = 0; hi < call_argc; hi++)
+    if (ffi_find_callback(c, rcmod, c->ffi_funcs[fi].args[hi]) >= 0) { takes_cb = 1; break; }
+  int is_vararg = call_argc > 0 && sp_streq(c->ffi_funcs[fi].args[call_argc - 1], "varargs");
+  if (is_vararg && c->ffi_funcs[fi].offload)
+    unsupported_feature(c, id, "ffi_func offload: true on a variadic function");
+  int fixed_argc = is_vararg ? call_argc - 1 : call_argc;
+  int blocking = c->ffi_funcs[fi].blocking && !is_vararg;
+  int iob_cls = ffi_iobuffer_class(c), iob_temps = 0, nstr_args = 0;
+  for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
+    const char *spec = c->ffi_funcs[fi].args[ai];
+    if (ffi_spec_is_str(spec) && strbuf_slot_has(c, argv[ai])) nstr_args++;
+    const FfiSpecInfo *psi = ffi_spec_lookup(spec);
+    if (!psi || !sp_streq(psi->c_type, "void *")) continue;
+    if (c->ffi_funcs[fi].arg_struct && c->ffi_funcs[fi].arg_struct[ai]) continue;
+    Repr par = repr_of(c, argv[ai]);
+    if (par.kind == RK_BOXED && iob_cls >= 0) { iob_temps = 1; continue; }
+    if (!ty_is_object(par.as_ty)) continue;
+    if (ty_object_class(par.as_ty) == iob_cls) { iob_temps = 1; continue; }
+    if (!c->classes[ty_object_class(par.as_ty)].is_native_class)
+      unsupported(c, argv[ai], "ffi pointer argument (a Ruby object has no C address; pass an IO::Buffer, a String or a :ptr value)");
+  }
+  int root_strs = 0;
+  if (takes_cb || blocking || c->has_active_ffi_callback)
+    for (int ai = 0; ai < argc && !root_strs; ai++)
+      root_strs = (ai < fixed_argc ? ffi_spec_is_str(c->ffi_funcs[fi].args[ai])
+                                   : is_vararg && repr_as_ty(c, argv[ai]) == TY_STRING) &&
+                  ffi_str_arg_collectable(c, argv[ai]);
+  int use_temps = blocking || iob_temps || nstr_args >= 2 || root_strs;
+  int hold_strs = !root_strs && ffi_str_arg_beside_alloc(c, fi, argc, argv, fixed_argc, is_vararg);
+  FfiCallBufs B = {0};
+  int tb = use_temps || hold_strs ? ++g_tmp : 0;
+  if (is_vararg && fixed_argc == 0)
+    buf_printf(&B.call, "((%s (*)(...))%s)", ffi_c_type(ret_spec),
+               c->ffi_funcs[fi].csym ? c->ffi_funcs[fi].csym : c->ffi_funcs[fi].name);
+  else ffi_extern_name(c, fi, &B.call);
+  buf_puts(&B.call, "(");
+  for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
+    if (ai) buf_puts(&B.call, ", ");
+    emit_ffi_fixed_arg(c, fi, rcmod, ai, fixed_argc, argv, iob_cls, is_vararg, use_temps, root_strs, hold_strs, tb, &B);
+  }
+  if (is_vararg) {
+    for (int ai = fixed_argc; ai < argc; ai++) {
+      if (ai) buf_puts(&B.call, ", ");
+      size_t arg_at = B.call.len;
+      TyKind at = repr_as_ty(c, argv[ai]);
+      if (at == TY_INT || at == TY_BOOL) { buf_puts(&B.call, "((sp_int)("); emit_int_expr(c, argv[ai], &B.call); buf_puts(&B.call, "))"); }
+      else if (at == TY_FLOAT) { buf_puts(&B.call, "((double)("); emit_expr(c, argv[ai], &B.call); buf_puts(&B.call, "))"); }
+      else if (at == TY_STRING) emit_expr(c, argv[ai], &B.call);
+      else if (at == TY_POLY) { buf_puts(&B.call, "((long long)sp_ffi_vararg_i64("); emit_expr(c, argv[ai], &B.call); buf_puts(&B.call, "))"); }
+      else {
+        free(B.call.p); free(B.pre.p); free(B.base.p); free(B.hold.p); free(B.rel.p);
+        unsupported(c, argv[ai], "ffi variadic argument (needs a concrete int/float/str type)");
+      }
+      if (root_strs)
+        ffi_arg_to_temp(&B.call, arg_at, &B.pre,
+                        at == TY_STRING ? "const char *" : at == TY_FLOAT ? "double" : at == TY_POLY ? "long long" : "sp_int",
+                        tb, ai, at == TY_STRING && ffi_str_arg_collectable(c, argv[ai]));
+      else if (hold_strs && ffi_str_arg_fresh(c, fi, ai, argv, fixed_argc, is_vararg))
+        ffi_arg_hold(&B.call, arg_at, &B.pre, tb, ai);
+    }
+  }
+  buf_puts(&B.call, ")");
+  int rs = c->ffi_funcs[fi].ret_struct;
+  char ret_ctype[192];
+  if (rs) snprintf(ret_ctype, sizeof ret_ctype, "sp_ffi_struct_%s_%s",
+                   c->ffi_structs[rs - 1].mod, c->ffi_structs[rs - 1].name);
+  else snprintf(ret_ctype, sizeof ret_ctype, "%s", ffi_c_type(ret_spec));
+  if (blocking && c->ffi_funcs[fi].offload) {
+    Buf w = {0};
+    ffi_emit_offload(c, fi, B.call.p, ret_spec, is_void_ret, fixed_argc, &w, B.pre.p, B.base.p, B.hold.p, B.rel.p);
+    free(B.call.p); B.call = w;
+  } else if (blocking) {
+    Buf w = {0};
+    const char *pp = B.pre.p ? B.pre.p : "", *bp = B.base.p ? B.base.p : "";
+    const char *hp = B.hold.p ? B.hold.p : "", *rp = B.rel.p ? B.rel.p : "";
+    if (is_void_ret)
+      buf_printf(&w, "({ %s%s%ssp_native_enter(); %s; sp_native_leave(); %s})", pp, bp, hp, B.call.p, rp);
+    else
+      buf_printf(&w, "({ %s%s%s%s _b%d_r; sp_native_enter(); _b%d_r = %s; sp_native_leave(); %s_b%d_r; })",
+                 pp, bp, hp, ret_ctype, tb, tb, B.call.p, rp, tb);
+    free(B.call.p); B.call = w;
+  } else if (use_temps || hold_strs) {
+    Buf w = {0};
+    const char *pp = B.pre.p ? B.pre.p : "", *bp = B.base.p ? B.base.p : "";
+    if (is_void_ret) buf_printf(&w, "({ %s%s%s; })", pp, bp, B.call.p);
+    else buf_printf(&w, "({ %s%s%s _b%d_r = %s; _b%d_r; })", pp, bp, ret_ctype, tb, B.call.p, tb);
+    free(B.call.p); B.call = w;
+  }
+  if (rs) {
+    char head[256]; snprintf(head, sizeof head, "%s_copy(", ret_ctype);
+    buf_insert_at(&B.call, 0, head);
+    buf_puts(&B.call, ")");
+  }
+  free(B.pre.p); free(B.base.p); free(B.hold.p); free(B.rel.p);
+  emit_ffi_return(c, id, ret_spec, B.call.p, b);
+  free(B.call.p);
+  return 1;
+}
+
+/* FFI module accessors: `ffi_buffer`, `ffi_read_*`, `ffi_struct` (`_new`,
+   `_get_*`, `_set_*`), and `ffi_write_*`. */
+static int emit_ffi_module_accessor(Compiler *c, int id, const char *rcmod, const char *name,
+                                    int argc, const int *argv, Buf *b) {
+  for (int i = 0; i < c->n_ffi_bufs; i++)
+    if (sp_streq(c->ffi_bufs[i].mod, rcmod) && sp_streq(c->ffi_bufs[i].name, name)) {
+      buf_printf(b, "sp_box_foreign_ptr((void *)sp_ffi_buf_%s_%s)", c->ffi_bufs[i].mod, c->ffi_bufs[i].name);
+      return 1;
+    }
+  for (int i = 0; i < c->n_ffi_readers; i++)
+    if (sp_streq(c->ffi_readers[i].mod, rcmod) && sp_streq(c->ffi_readers[i].name, name)) {
+      if (argc < 1) break;
+      const char *kind = c->ffi_readers[i].kind;
+      int off = c->ffi_readers[i].offset;
+      ffi_check_buffer_bounds(c, id, argv[0], kind, off, "read");
+      if (kind && sp_streq(kind, "ptr")) {
+        int rt3 = ++g_tmp;
+        buf_printf(b, "({ void *_t%d = (*(void **)", rt3);
+        emit_ffi_buf_addr(c, argv[0], off, b);
+        buf_printf(b, "); sp_box_foreign_ptr(_t%d); })", rt3);
+      } else {
+        const char *ctype = ffi_scalar_ctype(kind);
+        if (!ctype) ctype = "uint32_t";
+        buf_printf(b, "((%s)(*(%s *)", ffi_scalar_is_float(kind) ? "sp_float" : "sp_int", ctype);
+        emit_ffi_buf_addr(c, argv[0], off, b);
+        buf_puts(b, "))");
+      }
+      return 1;
+    }
+  int fsi, ffi;
+  int fsm = ffi_struct_method(c, rcmod, name, &fsi, &ffi);
+  if (fsm == FFI_SM_NEW) {
+    buf_printf(b, "sp_box_foreign_ptr(calloc(1, sizeof(sp_ffi_struct_%s_%s)))",
+               c->ffi_structs[fsi].mod, c->ffi_structs[fsi].name);
+    return 1;
+  }
+  if (fsm == FFI_SM_GET && argc >= 1) {
+    const char *sm2 = c->ffi_structs[fsi].mod, *sn2 = c->ffi_structs[fsi].name;
+    const char *spec = c->ffi_structs[fsi].fields[ffi].spec, *fname = c->ffi_structs[fsi].fields[ffi].name;
+    TyKind rt2 = ffi_spec_to_ty(spec);
+    buf_puts(b, rt2 == TY_POLY ? "sp_box_foreign_ptr((void *)("
+              : rt2 == TY_STRING ? "((const char *)("
+              : rt2 == TY_FLOAT ? "((sp_float)(" : "((sp_int)(");
+    buf_printf(b, "((sp_ffi_struct_%s_%s *)", sm2, sn2);
+    emit_ffi_voidp_expr(c, argv[0], b);
+    buf_printf(b, ")->%s))", fname);
+    return 1;
+  }
+  if (fsm == FFI_SM_SET && argc >= 2) {
+    const char *sm2 = c->ffi_structs[fsi].mod, *sn2 = c->ffi_structs[fsi].name;
+    const char *spec = c->ffi_structs[fsi].fields[ffi].spec, *fname = c->ffi_structs[fsi].fields[ffi].name;
+    TyKind rt2 = ffi_spec_to_ty(spec);
+    buf_printf(b, "(((sp_ffi_struct_%s_%s *)", sm2, sn2);
+    emit_ffi_voidp_expr(c, argv[0], b);
+    buf_printf(b, ")->%s = (%s)", fname, ffi_c_type(spec));
+    if (rt2 == TY_POLY) emit_ffi_voidp_expr(c, argv[1], b);
+    else if (rt2 == TY_STRING) { buf_puts(b, "("); emit_str_expr(c, argv[1], b); buf_puts(b, ")"); }
+    else if (rt2 == TY_FLOAT) emit_ffi_num_arg(c, argv[1], repr_as_ty(c, argv[1]), spec, 1, b);
+    else if (rt2 == TY_BOOL) emit_ffi_num_arg(c, argv[1], repr_as_ty(c, argv[1]), spec, 0, b);
+    else { buf_puts(b, "("); emit_int_expr(c, argv[1], b); buf_puts(b, ")"); }
+    buf_puts(b, ", sp_box_nil())");
+    return 1;
+  }
+  for (int i = 0; i < c->n_ffi_writers; i++)
+    if (sp_streq(c->ffi_writers[i].mod, rcmod) && sp_streq(c->ffi_writers[i].name, name)) {
+      if (argc < 2) break;
+      const char *kind = c->ffi_writers[i].kind;
+      int off = c->ffi_writers[i].offset, tv = ++g_tmp;
+      ffi_check_buffer_bounds(c, id, argv[0], kind, off, "write");
+      if (kind && sp_streq(kind, "ptr")) {
+        buf_printf(b, "({ void *_t%d = ", tv);
+        emit_ffi_voidp_expr(c, argv[1], b);
+        buf_puts(b, "; *(void **)");
+        emit_ffi_buf_addr(c, argv[0], off, b);
+        buf_printf(b, " = _t%d; sp_box_foreign_ptr(_t%d); })", tv, tv);
+      } else {
+        const char *ctype = ffi_scalar_ctype(kind);
+        if (!ctype) ctype = "uint32_t";
+        int fl = ffi_scalar_is_float(kind);
+        buf_printf(b, "({ %s _t%d = (%s)(", ctype, tv, ctype);
+        if (fl) emit_ffi_num_arg(c, argv[1], repr_of(c, argv[1]).as_ty, "double", 1, b);
+        else emit_int_expr(c, argv[1], b);
+        buf_printf(b, "); *(%s *)", ctype);
+        emit_ffi_buf_addr(c, argv[0], off, b);
+        buf_printf(b, " = _t%d; (%s)_t%d; })", tv, fl ? "sp_float" : "sp_int", tv);
+      }
+      return 1;
+    }
+  return 0;
+}
+
+/* `obj.attr = val` in expression position (field store or setter-assign value). */
+static int emit_cmethod_attr_expr(Compiler *c, int id, const NodeTable *nt, const char *name,
+                                  int recv, int argc, const int *argv, Buf *b) {
+  TyKind art = repr_as_ty(c, recv);
+  if (!ty_is_object(art)) return 0;
+  char local[256];
+  char *base = setter_base_of(name, local, sizeof local);
+  if (!base) return 0;
+  int arc = ty_object_class(art), adefc = -1;
+  int awins = cplan_attr_writer_field(c, id, arc, base, name, &adefc);
+  if (awins && cplan_subclass_dispatch(c, id, arc, name)) awins = 0;
+  int owner = adefc < 0 ? arc : adefc;
+  HolderRef ah;
+  int aiv = awins && holder_ivar_attr(c, owner, base, &ah) ? ah.idx : -1;
+  if (base != local) free(base);
+  if (aiv >= 0) {
+    if (emit_or_take_back(c, id, b, emit_vis_refusal)) return 1;
+    int atmp = ++g_tmp;
+    char aself[32]; snprintf(aself, sizeof aself, "_t%d", atmp);
+    buf_printf(b, "({ sp_%s *_t%d = ", c->classes[arc].c_name, atmp); emit_expr(c, recv, b); buf_puts(b, "; ");
+    ViewMark mark = view_mark();
+    if (!(argc == 1 && emit_attr_writer_splat_store(c, id, &ah, owner, arc, atmp, aself, argv[0], b))) {
+      emit_attr_store_pre(c, arc, aself, argc ? argv[0] : -1, ah.r.as_ty, 1, b);
+      emit_attr_store_value(c, id, &ah, owner, atmp, aself, argc, argv, b);
+    }
+    view_unwind(mark);
+    return 1;
+  }
+  if (argc == 1 && cplan_has_method(c, id, arc, name, 0) &&
+      nt_ref(nt, id, "block") < 0 && !g_cg.arm.setter_value_inner &&
+      call_is_setter_assign(nt, id) &&
+      (name[0] == '_' || (name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) &&
+      emit_setter_assign_value(c, id, argv, b))
+    return 1;
+  return 0;
+}
+
 /* a call on a module or a class: native and FFI functions, singleton accessors, a writer in an instance_eval block, class methods */
 int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
-  /* native binding dispatch (Path B): Module.func(...) where Module declared
-     native_func. Emit a direct C call to the declared symbol, passing each arg
-     in its runtime representation (any -> boxed sp_RbVal, string -> sp_Str*,
-     int/float/bool -> the scalar). No FFI boxing. */
-  if (recv >= 0) {
-    NodeKind rty_nv_k = nt_kind(nt, recv);
-    const char *nvmod = NULL;
-    if (nt_is_const_ref_kind(rty_nv_k))
-      nvmod = key_name(c, recv);
-    int nvi = nvmod ? comp_native_find(c, nvmod, name) : -1;
-    /* (a splatted call binds the def that stands for the function) */
-    if (nvi >= 0 && !nt_argv_has_splat(nt, argv, argc)) {
-      const char *feat = c->native_funcs[nvi].feat;
-      if (!feat || !feat[0] || sp_feature_enabled(feat)) {
-        NativeFunc *nf = &c->native_funcs[nvi];
-        /* Borrowed C returns are copied into a Ruby String before the
-           provider's next call. Binary bindings publish the byte count. */
-        int nv_cstr_ret = sp_streq(nf->ret, "cstring");
-        int nv_bin_ret = sp_streq(nf->ret, "cbinstr");
-        int bytes = (nv_cstr_ret || nv_bin_ret) && !native_handle_wanted(c, id);
-        int nv_bin_tmp = nv_bin_ret ? ++g_tmp : 0;
-        /* a call with another count of arguments than the binding takes is
-           CRuby's ArgumentError where it runs, the arguments evaluated
-           first: fewer left the C call short, which did not build, and more
-           were dropped. */
-        if (argc != nf->nargs) {
-          buf_puts(b, "({ ");
-          for (int ai = 0; ai < argc; ai++) { buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[ai], b); buf_puts(b, "); "); }
-          buf_printf(b, "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given %d, expected %d)\"); %s; })",
-                     argc, nf->nargs, raise_tail_value_node(c, id));
-          return 1;
-        }
-        if (bytes) buf_puts(b, "sp_strbuf_read(");
-        if (nv_cstr_ret) buf_puts(b, "sp_String_from_cstr(");
-        /* Sequence the call before the sp_ffi_bin_len read: C leaves argument
-           evaluation order unspecified, so bind the result to a temp first. */
-        if (nv_bin_ret) buf_printf(b, "({ const char *_t%d = ", nv_bin_tmp);
-        nf->called = 1;
-        buf_puts(b, nf->csym); buf_puts(b, "(");
-        for (int ai = 0; ai < nf->nargs && ai < argc; ai++) {
-          if (ai) buf_puts(b, ", ");
-          const char *spec = nf->args[ai];
-          /* the typed-slot emitters carry the implicit conversion protocol
-             (poly unboxing, #to_str / #to_int, nil / bool TypeError):
-             Base64.encode64(nil) answered "" and JSON.parse(nil) parsed "" */
-          if (sp_streq(spec, "any")) emit_boxed(c, argv[ai], b);
-          else if (sp_streq(spec, "string")) emit_str_expr(c, argv[ai], b);
-          else if (sp_streq(spec, "int")) emit_int_expr(c, argv[ai], b);
-          /* a :float, :bool or :string? from a value of any representation
-             (a boxed parameter of the def that stands for the function when
-             the module is held as a value), as a native class's binding
-             takes it */
-          else if (emit_native_value_arg(c, spec, argv[ai], b)) ;
-          else emit_expr(c, argv[ai], b);
-        }
-        buf_puts(b, ")");
-        if (nv_cstr_ret) buf_puts(b, ")");
-        if (nv_bin_ret)
-          buf_printf(b, "; sp_String_from_cbinstr(_t%d, sp_ffi_bin_len); })", nv_bin_tmp);
-        if (bytes) buf_puts(b, ")");
-        return 1;
-      }
-    }
+  const char *cmod = (recv >= 0 && nt_is_const_ref_kind(nt_kind(nt, recv))) ? key_name(c, recv) : NULL;
+  if (cmod) {
+    if (emit_native_func_call(c, id, nt, cmod, name, argc, argv, b)) return 1;
+    if (emit_ffi_func_call(c, id, cmod, name, argc, argv, b)) return 1;
+    if (emit_ffi_module_accessor(c, id, cmod, name, argc, argv, b)) return 1;
   }
-
-  /* FFI call dispatch: Module.func(...) where Module declared ffi_func */
-  if (recv >= 0) {
-    NodeKind rty_ffi_k = nt_kind(nt, recv);
-    const char *rcmod = NULL;
-    if (rty_ffi_k == NK_ConstantReadNode)
-      rcmod = key_name(c, recv);
-    else if (rty_ffi_k == NK_ConstantPathNode)
-      rcmod = key_name(c, recv);
-    if (rcmod) {
-      int fi = -1;
-      for (int ffi_i = 0; ffi_i < c->n_ffi_funcs; ffi_i++)
-        if (sp_streq(c->ffi_funcs[ffi_i].mod, rcmod) && sp_streq(c->ffi_funcs[ffi_i].name, name)) {
-          fi = ffi_i; break;
-        }
-      if (fi >= 0) {
-        const char *ret_spec = c->ffi_funcs[fi].ret;
-        int is_void_ret = sp_streq(ret_spec, "void");
-        int is_ptr_ret  = sp_streq(ret_spec, "ptr");
-        int is_str_ret  = sp_streq(ret_spec, "str");
-        int is_binstr_ret = sp_streq(ret_spec, "binstr");
-        int call_argc = c->ffi_funcs[fi].nargs;
-        /* A function taking an ffi_callback is called through its own extern
-           like any other (codegen.c). The callback may run Ruby, whether the
-           call is blocking or not: its trampoline sees to the world. */
-        int takes_cb = 0;
-        for (int hi = 0; hi < call_argc; hi++)
-          if (ffi_find_callback(c, rcmod, c->ffi_funcs[fi].args[hi]) >= 0) { takes_cb = 1; break; }
-        /* A trailing :varargs spec: the declared specs cover only the fixed
-           leading args; every extra actual arg is passed through with C's
-           default argument promotions. A variadic function with fixed args
-           has its own `...` extern under the private name (codegen.c); one
-           with none has no extern, and the call casts the header-declared symbol to a variadic function pointer --
-           `((ret (*)(...))name)`. Neither carries a `format` attribute, so gcc
-           does not format-check the call. */
-        int is_vararg = call_argc > 0 && sp_streq(c->ffi_funcs[fi].args[call_argc - 1], "varargs");
-        int fixed_argc = is_vararg ? call_argc - 1 : call_argc;
-        /* `blocking: true`: the arguments are evaluated into temps first (they
-           may allocate, or run Ruby), then the worker leaves the world for
-           the call itself and comes back for the return. A variadic function
-           keeps the plain call. */
-        int blocking = c->ffi_funcs[fi].blocking && !is_vararg;
-        /* An IO::Buffer in a pointer slot hands C its base address. The
-           buffer is evaluated in argument order into a rooted temp, and its
-           base is taken once every argument has run (a later one may resize
-           it), so a call carrying one takes the temp form too. A boxed
-           pointer argument asks at run time once the program loads the
-           class. A user-class instance has no address C can use; a native
-           class's struct is its package's to hand over. */
-        int iob_cls = ffi_iobuffer_class(c);
-        int iob_temps = 0;
-        for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
-          const FfiSpecInfo *psi = ffi_spec_lookup(c->ffi_funcs[fi].args[ai]);
-          if (!psi || !sp_streq(psi->c_type, "void *")) continue;
-          /* (an ffi_struct passed by value is no buffer: its pointer is read through) */
-          if (c->ffi_funcs[fi].arg_struct && c->ffi_funcs[fi].arg_struct[ai]) continue;
-          Repr par = repr_of(c, argv[ai]);
-          TyKind pat = par.as_ty;
-          /* a boxed argument that may be a buffer takes the same ordered,
-             rooted temp, its address taken after every argument has run */
-          if (par.kind == RK_BOXED && iob_cls >= 0) { iob_temps = 1; continue; }
-          if (!ty_is_object(pat)) continue;
-          if (ty_object_class(pat) == iob_cls) { iob_temps = 1; continue; }
-          if (!c->classes[ty_object_class(pat)].is_native_class)
-            unsupported(c, argv[ai], "ffi pointer argument (a Ruby object has no C address; pass an IO::Buffer, a String or a :ptr value)");
-        }
-        /* Hold several String arguments through evaluation of the later
-           ones, as with the rooted pointer arguments. */
-        int nstr_args = 0;
-        for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
-          if (!ffi_spec_is_str(c->ffi_funcs[fi].args[ai])) continue;
-          if (strbuf_slot_has(c, argv[ai])) nstr_args++;
-        }
-        /* A call that can run Ruby code -- it is handed an ffi_callback, the
-           program has one a C function may call back from an earlier call, or
-           it is a blocking call other threads run beside -- can collect a
-           String argument's copy while C reads it: nothing else holds the
-           copy. Such a call moves its String arguments out to temps rooted
-           for the call; a literal, static data, needs no root and on its own
-           asks for none. */
-        int root_strs = 0;
-        if (takes_cb || blocking || c->has_active_ffi_callback)
-          for (int ai = 0; ai < argc && !root_strs; ai++)
-            root_strs = (ai < fixed_argc ? ffi_spec_is_str(c->ffi_funcs[fi].args[ai])
-                                         : is_vararg && repr_as_ty(c, argv[ai]) == TY_STRING) &&
-                        ffi_str_arg_collectable(c, argv[ai]);
-        int use_temps = blocking || iob_temps || nstr_args >= 2 || root_strs;
-        /* So can a sibling argument that allocates, with no Ruby code in
-           sight: a String made where it stands in the call (a handle's copy,
-           a call's answer) is held by the C argument list alone. Each such
-           String is rooted where it stands -- its temp when the call takes
-           the temp form, else a slot it is assigned to in its own place --
-           and no argument moves: they run in the order they ran in. */
-        int hold_strs = !root_strs && ffi_str_arg_beside_alloc(c, fi, argc, argv, fixed_argc, is_vararg);
-        Buf pre_buf = {0}, base_buf = {0};
-        /* blocking: the buffers are locked across the call (hold after every
-           base is taken, since taking one may raise) and released after it */
-        Buf hold_buf = {0}, rel_buf = {0};
-        int tb = use_temps || hold_strs ? ++g_tmp : 0;
-        /* Build the raw C call */
-        Buf call_buf; memset(&call_buf, 0, sizeof call_buf);
-        if (is_vararg && fixed_argc == 0) {
-          buf_printf(&call_buf, "((%s (*)(", ffi_c_type(ret_spec));
-          for (int ai = 0; ai < fixed_argc; ai++) {
-            if (ai) buf_puts(&call_buf, ", ");
-            buf_puts(&call_buf, ffi_c_type(c->ffi_funcs[fi].args[ai]));
-          }
-          if (fixed_argc) buf_puts(&call_buf, ", ");
-          buf_printf(&call_buf, "...))%s)", c->ffi_funcs[fi].csym ? c->ffi_funcs[fi].csym : c->ffi_funcs[fi].name);
-        }
-        else ffi_extern_name(c, fi, &call_buf);   /* the asm-labelled extern (codegen.c) */
-        buf_puts(&call_buf, "(");
-        for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
-          if (ai) buf_puts(&call_buf, ", ");
-          const char *spec = c->ffi_funcs[fi].args[ai];
-          Repr ar = repr_of(c, argv[ai]);
-          TyKind at = ar.as_ty;
-          int cbidx = ffi_find_callback(c, rcmod, spec);
-          if (cbidx >= 0) { emit_ffi_callback_arg(c, cbidx, argv[ai], &call_buf); continue; }
-          size_t arg_at = call_buf.len;   /* the converted argument, for the temp form */
-          const FfiSpecInfo *asi = ffi_spec_lookup(spec);
-          /* an ffi_struct passed by value: C takes the struct the pointer
-             points at -- read through where the argument is converted, so a
-             nil raises ahead of a blocking call's sp_native_enter, its temp
-             (the temp form) holding the struct; no IO::Buffer slot */
-          int as = c->ffi_funcs[fi].arg_struct ? c->ffi_funcs[fi].arg_struct[ai] : 0;
-          char as_ctype[192] = "";
-          if (as) snprintf(as_ctype, sizeof as_ctype, "sp_ffi_struct_%s_%s",
-                           c->ffi_structs[as - 1].mod, c->ffi_structs[as - 1].name);
-          int ptr_slot = !as && asi && sp_streq(asi->c_type, "void *");
-          int iob_writing = !sp_streq(spec, "buffer_in");
-          if (ptr_slot && iob_cls >= 0 && (at == ty_object(iob_cls) || (ar.kind == RK_BOXED && use_temps))) {
-            buf_printf(&base_buf, "void * _bs%d_%d = NULL; SP_GC_ROOT(_bs%d_%d); ", tb, ai, tb, ai);
-            if (ar.kind == RK_BOXED) {
-              buf_printf(&pre_buf, "sp_RbVal _bk%d_%d = ", tb, ai);
-              emit_expr(c, argv[ai], &pre_buf);
-              buf_printf(&pre_buf, "; SP_GC_ROOT_RBVAL(_bk%d_%d); ", tb, ai);
-              /* a user-class instance has no C address: refused here, as the
-                 typed argument is refused while compiling, rather than
-                 handing C the object to write over */
-              buf_printf(&pre_buf, "if (_bk%d_%d.tag == SP_TAG_OBJ && _bk%d_%d.cls_id >= 0 && "
-                                   "_bk%d_%d.cls_id < (sp_int)sizeof sp_ffi_user_cls && sp_ffi_user_cls[_bk%d_%d.cls_id]) "
-                                   "sp_raise_cls(\"TypeError\", sp_sprintf(\"no implicit conversion of %%s into a C pointer\", "
-                                   "sp_poly_class_name(_bk%d_%d))); ",
-                         tb, ai, tb, ai, tb, ai, tb, ai, tb, ai);
-              buf_printf(&base_buf, "void * _b%d_%d = sp_IOBuffer_ffi_ptr(_bk%d_%d, %d, %d, &_bs%d_%d); ",
-                         tb, ai, tb, ai, iob_cls, iob_writing, tb, ai);
-              buf_printf(&hold_buf, "sp_int _bh%d_%d = sp_IOBuffer_ffi_hold_v(_bk%d_%d, %d); ", tb, ai, tb, ai, iob_cls);
-              buf_printf(&rel_buf, "sp_IOBuffer_ffi_release_v(_bk%d_%d, %d, _bh%d_%d); ", tb, ai, iob_cls, tb, ai);
-            }
-            else {
-              buf_printf(&pre_buf, "sp_IOBuffer *_bk%d_%d = ", tb, ai);
-              emit_expr(c, argv[ai], &pre_buf);
-              buf_printf(&pre_buf, "; SP_GC_ROOT(_bk%d_%d); ", tb, ai);
-              buf_printf(&base_buf, "void * _b%d_%d = sp_IOBuffer_ffi_base(_bk%d_%d, %d, &_bs%d_%d); ",
-                         tb, ai, tb, ai, iob_writing, tb, ai);
-              buf_printf(&hold_buf, "sp_int _bh%d_%d = sp_IOBuffer_ffi_hold(_bk%d_%d); ", tb, ai, tb, ai);
-              buf_printf(&rel_buf, "sp_IOBuffer_ffi_release(_bk%d_%d, _bh%d_%d); ", tb, ai, tb, ai);
-            }
-            buf_printf(&call_buf, "_b%d_%d", tb, ai);
-            continue;
-          }
-          if (ffi_spec_is_str(spec)) {
-            const char *bad = ty_is_array(at) || ty_is_hash(at) || ty_is_int_or_float(at) ? builtin_class_of_type(at) : NULL;
-            if (bad) {
-              /* An Array or a number is no C string: the ffi gem raises
-                 TypeError (in a branch the types say is dead, the value
-                 still has to be well-typed C) */
-              buf_puts(&call_buf, "((void)("); emit_expr_for_effect(c, argv[ai], &call_buf);
-              buf_printf(&call_buf, "), sp_raise_cls(\"TypeError\", \"no implicit conversion of %s into String\"), (const char *)0)", bad);
-            }
-            else if (at == TY_POLY) {
-              /* a boxed String may be a shared handle (a mutable String boxed
-                 as SP_BUILTIN_STRBUF), whose .v.s is the handle, not the
-                 bytes; nil is FFI's NULL, anything else a TypeError (#5679) */
-              buf_puts(&call_buf, "sp_poly_arg_str_or_null("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")");
-            }
-            /* mark_native_str_operands permits a live buffer only when
-               no callback or trap can grow the String during the call. */
-            else if (!c->ffi_str_raw[argv[ai]] && strbuf_slot_has(c, argv[ai])) {
-              buf_puts(&call_buf, "sp_str_dup("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")");
-            }
-            else {
-              /* An UNKNOWN argument lowers to the gate's raise token, an
-                 sp_RbVal -- it cannot land raw in a const char* slot
-                 (#3330). The raise diverges first, so coerce the dead
-                 value to keep the C well-typed. */
-              Buf fb; memset(&fb, 0, sizeof fb);
-              emit_expr(c, argv[ai], &fb);
-              const char *ft = fb.p ? fb.p : "";
-              if (emitted_no_method(ft) ||
-                  strncmp(ft, "(sp_raise_cls(", 14) == 0)
-                buf_printf(&call_buf, "((void)(%s), (const char *)0)", ft);
-              else buf_puts(&call_buf, ft);
-              free(fb.p);
-            }
-          }
-          else if (sp_streq(spec, "ptr")) {
-            if (ar.kind == RK_BOXED) {
-              buf_puts(&call_buf, "((void *)(");
-              emit_expr(c, argv[ai], &call_buf);
-              buf_puts(&call_buf, ").v.p)");
-            }
-            else {
-              buf_puts(&call_buf, "((void *)(uintptr_t)(");
-              emit_expr(c, argv[ai], &call_buf);
-              buf_puts(&call_buf, "))");
-            }
-          }
-          else if (sp_streq(spec, "float") || sp_streq(spec, "double")) {
-            /* nil is no double: a boxed nil, or a slot holding its kind's
-               nil, raises TypeError as the ffi gem's NUM2DBL does */
-            emit_ffi_num_arg(c, argv[ai], at, spec, 1, &call_buf);
-          }
-          else if (sp_streq(spec, "int_array")) {
-            /* Hand off element data, never the array struct pointer (which
-               would pun the header / read boxed sp_RbVal tags as ints). */
-            if (ar.elem == TY_INT)        { buf_puts(&call_buf, "sp_IntArray_ffi_data(");   emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            else if (ar.elem == TY_POLY)  { buf_puts(&call_buf, "sp_PolyArray_ffi_int_data("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            else if (ar.kind == RK_BOXED)        { buf_puts(&call_buf, "sp_ffi_int_array_data("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            /* anything else (an Array of another kind, nil) goes through the
-               run-time check, boxed: a Float Array was cast to the int64 data
-               pointer and its doubles read as integers (#9092) */
-            else                           { buf_puts(&call_buf, "sp_ffi_int_array_data("); emit_boxed(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-          }
-          else if (sp_streq(spec, "float_array")) {
-            if (ar.elem == TY_FLOAT)      { buf_puts(&call_buf, "sp_FloatArray_ffi_data(");  emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            else if (ar.elem == TY_POLY)  { buf_puts(&call_buf, "sp_PolyArray_ffi_float_data("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            else if (ar.kind == RK_BOXED)        { buf_puts(&call_buf, "sp_ffi_float_array_data("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-            else                           { buf_puts(&call_buf, "sp_ffi_float_array_data("); emit_boxed(c, argv[ai], &call_buf); buf_puts(&call_buf, ")"); }
-          }
-          else {
-            /* integer-like: int, uint32, size_t, long, etc. A nil raises
-               TypeError, as the ffi gem's NUM2INT does. */
-            if (!ar.big) {
-              emit_ffi_num_arg(c, argv[ai], at, spec, 0, &call_buf);
-            }
-            else {
-              /* An overflow-promoted integer (e.g. a backoff computed by
-                 repeated *2) arrives as sp_Bigint*. Narrow it to the C
-                 integer the FFI arg expects, not the pointer value. A 64-bit
-                 one takes the whole value, and one past its range is the
-                 ffi gem's RangeError, not its low 64 bits. */
-              FfiInt64Kind k64 = ffi_spec_int64(spec);
-              buf_puts(&call_buf, "(("); buf_puts(&call_buf, ffi_c_type(spec));
-              buf_puts(&call_buf, k64 == FFI_U64 ? ")sp_ffi_u64_of_big(" : k64 == FFI_I64 ? ")sp_ffi_i64_of_big(" : ")sp_bigint_to_int(");
-              emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, "))");
-            }
-          }
-          if (as) {
-            char head[256];
-            snprintf(head, sizeof head, "(*(%s *)sp_ffi_struct_arg(", as_ctype);
-            buf_insert_at(&call_buf, arg_at, head);
-            buf_puts(&call_buf, "))");
-          }
-          int hold = hold_strs && ffi_str_arg_fresh(c, fi, ai, argv, fixed_argc, is_vararg);
-          if (use_temps) {
-            /* move the converted argument out to a temp ahead of the call */
-            ffi_arg_to_temp(&call_buf, arg_at, &pre_buf, as ? as_ctype : ffi_c_type(spec), tb, ai,
-                            hold || (root_strs && ffi_spec_is_str(spec) && ffi_str_arg_collectable(c, argv[ai])));
-          }
-          else if (hold) ffi_arg_hold(&call_buf, arg_at, &pre_buf, tb, ai);
-        }
-        /* Extra variadic args: promote by inferred type (int->sp_int,
-           float->double, str->const char*, ptr->void*). A boxed vararg goes
-           as a 64-bit integer (`%lld` / `%llu`): it is what an :int64 or
-           :uint64 answer is where the Integer does not hold it, and one that
-           holds no Integer raises TypeError as it runs. Any other type has
-           no C type to promote to, so reject it loudly.
-           An Integer goes at the target's Integer width, sp_int, not at
-           long long: on an ILP32 target a `%d` reads 4 bytes, and an 8-byte
-           long long shifted every later vararg by 4 (a following `%s` then
-           read an integer as a pointer). On LP64 sp_int is 8 bytes, as
-           long long was, so the call is the same. */
-        if (is_vararg) {
-          for (int ai = fixed_argc; ai < argc; ai++) {
-            if (ai) buf_puts(&call_buf, ", ");
-            size_t arg_at = call_buf.len;
-            TyKind at = repr_as_ty(c, argv[ai]);
-            if (at == TY_INT || at == TY_BOOL) {
-              buf_puts(&call_buf, "((sp_int)("); emit_int_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, "))");
-            }
-            else if (at == TY_FLOAT) {
-              buf_puts(&call_buf, "((double)("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, "))");
-            }
-            else if (at == TY_STRING) {
-              emit_expr(c, argv[ai], &call_buf);
-            }
-            else if (at == TY_POLY) {
-              buf_puts(&call_buf, "((long long)sp_ffi_vararg_i64("); emit_expr(c, argv[ai], &call_buf); buf_puts(&call_buf, "))");
-            }
-            else {
-              /* A non-scalar vararg has no compile-time C type, so promoting
-                 it would be a silent-wrong. Reject loudly. */
-              free(call_buf.p);
-              unsupported(c, argv[ai], "ffi variadic argument (needs a concrete int/float/str type)");
-              return 1;
-            }
-            /* behind the fixed arguments' temps, in order, when a String
-               among them is rooted */
-            if (root_strs)
-              ffi_arg_to_temp(&call_buf, arg_at, &pre_buf,
-                              at == TY_STRING ? "const char *" : at == TY_FLOAT ? "double" : at == TY_POLY ? "long long" : "sp_int",
-                              tb, ai, at == TY_STRING && ffi_str_arg_collectable(c, argv[ai]));
-            else if (hold_strs && ffi_str_arg_fresh(c, fi, ai, argv, fixed_argc, is_vararg))
-              ffi_arg_hold(&call_buf, arg_at, &pre_buf, tb, ai);
-          }
-        }
-        buf_puts(&call_buf, ")");
-        /* an ffi_struct returned by value: the call's value is the struct
-           itself (its temp in the forms below has the struct's type) */
-        int rs = c->ffi_funcs[fi].ret_struct;
-        char ret_ctype[192];
-        if (rs) snprintf(ret_ctype, sizeof ret_ctype, "sp_ffi_struct_%s_%s",
-                         c->ffi_structs[rs - 1].mod, c->ffi_structs[rs - 1].name);
-        else snprintf(ret_ctype, sizeof ret_ctype, "%s", ffi_c_type(ret_spec));
-        if (blocking && c->ffi_funcs[fi].offload) {
-          /* `offload: true`: the call runs on another OS thread, the
-             arguments and the answer in a struct the thunk reads and
-             writes; the calling green thread waits as on I/O */
-          if (is_vararg) unsupported(c, id, "ffi_func offload: true on a variadic function");
-          Buf w; memset(&w, 0, sizeof w);
-          ffi_emit_offload(c, fi, call_buf.p, ret_spec, is_void_ret, fixed_argc, &w,
-                           pre_buf.p, base_buf.p, hold_buf.p, rel_buf.p);
-          free(call_buf.p); call_buf = w;
-        }
-        else if (blocking) {
-          /* the worker is out of the world for exactly the call */
-          Buf w; memset(&w, 0, sizeof w);
-          if (is_void_ret)
-            buf_printf(&w, "({ %s%s%ssp_native_enter(); %s; sp_native_leave(); %s})",
-                       pre_buf.p ? pre_buf.p : "", base_buf.p ? base_buf.p : "", hold_buf.p ? hold_buf.p : "",
-                       call_buf.p, rel_buf.p ? rel_buf.p : "");
-          else
-            buf_printf(&w, "({ %s%s%s%s _b%d_r; sp_native_enter(); _b%d_r = %s; sp_native_leave(); %s_b%d_r; })",
-                       pre_buf.p ? pre_buf.p : "", base_buf.p ? base_buf.p : "", hold_buf.p ? hold_buf.p : "",
-                       ret_ctype, tb, tb, call_buf.p, rel_buf.p ? rel_buf.p : "", tb);
-          free(call_buf.p); call_buf = w;
-        }
-        else if (use_temps || hold_strs) {
-          Buf w; memset(&w, 0, sizeof w);
-          if (is_void_ret)
-            buf_printf(&w, "({ %s%s%s; })", pre_buf.p ? pre_buf.p : "", base_buf.p ? base_buf.p : "", call_buf.p);
-          else
-            buf_printf(&w, "({ %s%s%s _b%d_r = %s; _b%d_r; })", pre_buf.p ? pre_buf.p : "",
-                       base_buf.p ? base_buf.p : "", ret_ctype, tb, call_buf.p, tb);
-          free(call_buf.p); call_buf = w;
-        }
-        /* ...copied out to a fresh one, its pointer the answer, as the "ptr"
-           spec it was resolved to says: after a blocking call's
-           sp_native_leave, so the allocation (and its raise) is in the world */
-        if (rs) {
-          char head[256];
-          snprintf(head, sizeof head, "%s_copy(", ret_ctype);
-          buf_insert_at(&call_buf, 0, head);
-          buf_puts(&call_buf, ")");
-        }
-        free(pre_buf.p);
-        free(base_buf.p);
-        free(hold_buf.p);
-        free(rel_buf.p);
-        if (is_void_ret) {
-          buf_puts(b, "("); buf_puts(b, call_buf.p); buf_puts(b, ", (sp_int)0)");
-        }
-        else if (is_ptr_ret) {
-          /* wrap the foreign void* in a poly sp_RbVal that the GC won't trace */
-          buf_printf(b, "sp_box_foreign_ptr((void *)(%s))", call_buf.p);
-        }
-        else if (is_str_ret || is_binstr_ret) {
-          int bytes = !native_handle_wanted(c, id);
-          if (bytes) buf_puts(b, "sp_strbuf_read(");
-          if (is_str_ret) buf_printf(b, "sp_String_from_cstr(%s)", call_buf.p);
-          else {
-            /* Sequence the foreign call before reading its byte count. */
-            int tp = ++g_tmp;
-            buf_printf(b, "({ const char *_t%d = %s; sp_String_from_cbinstr(_t%d, sp_ffi_bin_len); })",
-                       tp, call_buf.p, tp);
-          }
-          if (bytes) buf_puts(b, ")");
-        }
-        else {
-          /* numeric / bool: cast to sp_int or sp_float; a 64-bit integer
-             the Integer does not hold (ffi_ret_to_ty typed the call boxed)
-             answers an Integer, or a Bignum past the word */
-          int ffi_ret_is_float = (sp_streq(ret_spec, "float") || sp_streq(ret_spec, "double"));
-          if (ffi_int64_boxes(ret_spec)) {
-            buf_printf(b, "%s((%s)(%s))",
-                       ffi_spec_int64(ret_spec) == FFI_U64 ? "sp_box_u64" : "sp_box_i64",
-                       ffi_c_type(ret_spec), call_buf.p);
-          }
-          else if (ffi_ret_is_float) {
-            buf_puts(b, "((sp_float)("); buf_puts(b, call_buf.p); buf_puts(b, "))");
-          }
-          else {
-            buf_puts(b, "((sp_int)("); buf_puts(b, call_buf.p); buf_puts(b, "))");
-          }
-        }
-        free(call_buf.p);
-        return 1;
-      }
-      /* ffi_buffer access: Module.buf_name returns static char* as void* poly */
-      {
-        int bi = -1;
-        for (int fbi = 0; fbi < c->n_ffi_bufs; fbi++)
-          if (sp_streq(c->ffi_bufs[fbi].mod, rcmod) && sp_streq(c->ffi_bufs[fbi].name, name)) {
-            bi = fbi; break;
-          }
-        if (bi >= 0) {
-          buf_printf(b, "sp_box_foreign_ptr((void *)sp_ffi_buf_%s_%s)",
-                     c->ffi_bufs[bi].mod, c->ffi_bufs[bi].name);
-          return 1;
-        }
-      }
-      /* ffi_read_* access: Module.reader_name(buf) */
-      {
-        int ri = -1;
-        for (int fri = 0; fri < c->n_ffi_readers; fri++)
-          if (sp_streq(c->ffi_readers[fri].mod, rcmod) && sp_streq(c->ffi_readers[fri].name, name)) {
-            ri = fri; break;
-          }
-        if (ri >= 0 && argc >= 1) {
-          const char *kind = c->ffi_readers[ri].kind;
-          int off = c->ffi_readers[ri].offset;
-          ffi_check_buffer_bounds(c, id, argv[0], kind, off, "read");
-          /* The suffix names the load width; taking every one but i32 as a
-             32-bit unsigned read meant a declared 1- or 2-byte field pulled in
-             its neighbours, and a read at the last bytes of a buffer ran off
-             the end of it (#3928). */
-          const char *ctype = ffi_scalar_ctype(kind);
-          if (!ctype) ctype = "uint32_t";
-          if (argc >= 1) {
-            if (kind && sp_streq(kind, "ptr")) {
-              int rt3 = ++g_tmp;
-              buf_printf(b, "({ void *_t%d = (*(void **)((char *)(", rt3);
-              /* unbox a poly buffer to its void*; a non-poly arg (e.g. a
-                 pointer passed as sp_int through a callback param) is cast
-                 directly -- close its wrapping paren the same way .v.p does. */
-              if (repr_of(c, argv[0]).kind == RK_BOXED) { emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-              else { emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-              buf_printf(b, " + %d)); sp_box_foreign_ptr(_t%d); })", off, rt3);
-            }
-            else {
-              /* `+ off` must apply to the char* (byte offset), not the typed
-                 pointer (which would scale it by sizeof(elem)). */
-              buf_printf(b, "((%s)(*(%s *)((char *)(", ffi_scalar_is_float(kind) ? "sp_float" : "sp_int", ctype);
-              if (repr_of(c, argv[0]).kind == RK_BOXED) { emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-              else { emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-              buf_printf(b, " + %d)))", off);
-            }
-          }
-          return 1;
-        }
-      }
-      /* ffi_struct accessors: Module.Name_new (alloc, boxed ptr),
-         Module.Name_get_<f>(ptr) (read field, boxed by type),
-         Module.Name_set_<f>(ptr, val) (write field, returns nil). */
-      {
-        int fsi, ffi;
-        int fsm = ffi_struct_method(c, rcmod, name, &fsi, &ffi);
-        if (fsm == FFI_SM_NEW) {
-          buf_printf(b, "sp_box_foreign_ptr(calloc(1, sizeof(sp_ffi_struct_%s_%s)))",
-                     c->ffi_structs[fsi].mod, c->ffi_structs[fsi].name);
-          return 1;
-        }
-        if (fsm == FFI_SM_GET && argc >= 1) {
-          const char *sm2 = c->ffi_structs[fsi].mod, *sn2 = c->ffi_structs[fsi].name;
-          const char *spec = c->ffi_structs[fsi].fields[ffi].spec;
-          const char *fname = c->ffi_structs[fsi].fields[ffi].name;
-          TyKind rt2 = ffi_spec_to_ty(spec);
-          buf_puts(b, rt2 == TY_POLY ? "sp_box_foreign_ptr((void *)("
-                    : rt2 == TY_STRING ? "((const char *)("
-                    : rt2 == TY_FLOAT ? "((sp_float)(" : "((sp_int)(");
-          buf_printf(b, "((sp_ffi_struct_%s_%s *)", sm2, sn2);
-          if (repr_of(c, argv[0]).kind == RK_BOXED) { buf_puts(b, "("); emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-          else { buf_puts(b, "(void *)(uintptr_t)("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-          buf_printf(b, ")->%s))", fname);
-          return 1;
-        }
-        if (fsm == FFI_SM_SET && argc >= 2) {
-          const char *sm2 = c->ffi_structs[fsi].mod, *sn2 = c->ffi_structs[fsi].name;
-          const char *spec = c->ffi_structs[fsi].fields[ffi].spec;
-          const char *fname = c->ffi_structs[fsi].fields[ffi].name;
-          TyKind rt2 = ffi_spec_to_ty(spec);
-          buf_printf(b, "(((sp_ffi_struct_%s_%s *)", sm2, sn2);
-          if (repr_of(c, argv[0]).kind == RK_BOXED) { buf_puts(b, "("); emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-          else { buf_puts(b, "(void *)(uintptr_t)("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-          buf_printf(b, ")->%s = (%s)", fname, ffi_c_type(spec));
-          if (rt2 == TY_POLY) {
-            if (repr_of(c, argv[1]).kind == RK_BOXED) { buf_puts(b, "("); emit_expr(c, argv[1], b); buf_puts(b, ").v.p"); }
-            else { buf_puts(b, "(void *)(uintptr_t)("); emit_expr(c, argv[1], b); buf_puts(b, ")"); }
-          }
-          else if (rt2 == TY_STRING) { buf_puts(b, "("); emit_str_expr(c, argv[1], b); buf_puts(b, ")"); }
-          /* a float and a bool member convert as an ffi_func argument does: a
-             boxed value checked, nil the TypeError (#9092: a boxed Float went
-             in raw, a boxed true was read as an Integer) */
-          else if (rt2 == TY_FLOAT) emit_ffi_num_arg(c, argv[1], repr_as_ty(c, argv[1]), spec, 1, b);
-          else if (rt2 == TY_BOOL) emit_ffi_num_arg(c, argv[1], repr_as_ty(c, argv[1]), spec, 0, b);
-          else { buf_puts(b, "("); emit_int_expr(c, argv[1], b); buf_puts(b, ")"); }
-          buf_puts(b, ", sp_box_nil())");
-          return 1;
-        }
-      }
-      /* ffi_write_* access: Module.writer_name(buf, val) stores val at
-         `offset` bytes into buf and returns the written value. Symmetric to
-         the reader branch above; the `+ off` applies to the char* byte view. */
-      {
-        int wi = -1;
-        for (int fwi = 0; fwi < c->n_ffi_writers; fwi++)
-          if (sp_streq(c->ffi_writers[fwi].mod, rcmod) && sp_streq(c->ffi_writers[fwi].name, name)) {
-            wi = fwi; break;
-          }
-        if (wi >= 0 && argc >= 2) {
-          const char *kind = c->ffi_writers[wi].kind;
-          int off = c->ffi_writers[wi].offset;
-          ffi_check_buffer_bounds(c, id, argv[0], kind, off, "write");
-          int tv = ++g_tmp;
-          if (kind && sp_streq(kind, "ptr")) {
-            buf_printf(b, "({ void *_t%d = ", tv);
-            if (repr_of(c, argv[1]).kind == RK_BOXED) { buf_puts(b, "(void *)("); emit_expr(c, argv[1], b); buf_puts(b, ").v.p"); }
-            else { buf_puts(b, "(void *)(uintptr_t)("); emit_expr(c, argv[1], b); buf_puts(b, ")"); }
-            buf_puts(b, "; *(void **)((char *)(");
-            if (repr_of(c, argv[0]).kind == RK_BOXED) { emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-            else { emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-            buf_printf(b, " + %d) = _t%d; sp_box_foreign_ptr(_t%d); })", off, tv, tv);
-          }
-          else {
-            const char *ctype = ffi_scalar_ctype(kind);
-            if (!ctype) ctype = "uint32_t";
-            int fl = ffi_scalar_is_float(kind);
-            buf_printf(b, "({ %s _t%d = (%s)(", ctype, tv, ctype);
-            /* a float store converts its value as a :double argument does: an
-               Integer widens, a boxed value is checked, nil is the TypeError */
-            if (fl) emit_ffi_num_arg(c, argv[1], repr_of(c, argv[1]).as_ty, "double", 1, b);
-            else emit_int_expr(c, argv[1], b);
-            buf_printf(b, "); *(%s *)((char *)(", ctype);
-            if (repr_of(c, argv[0]).kind == RK_BOXED) { emit_expr(c, argv[0], b); buf_puts(b, ").v.p"); }
-            else { emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-            buf_printf(b, " + %d) = _t%d; (%s)_t%d; })", off, tv, fl ? "sp_float" : "sp_int", tv);
-          }
-          return 1;
-        }
-      }
-    }
-  }
-
-  /* Module.field = val  /  Module.field  -> singleton accessor sg_Mod_field */
+  /* Module.field = val / Module.field -> singleton accessor sg_Mod_field */
   if (recv >= 0) {
     NodeKind rk = nt_kind(nt, recv);
-    /* (a class body's self is its class: `self.v = x`) */
     int sci = rk == NK_SelfNode ? class_body_self_ci(c, recv) : -1;
     if (sci >= 0 && c->classes[sci].name && emit_sg_accessor(c, id, sci, c->classes[sci].name, name, argc, argv, b)) return 1;
     if (nt_is_const_ref_kind(rk)) {
-      /* (the class the node names, an alias's too: its own name spells its symbols) */
       int ci = const_node_class_index(c, recv);
       if (ci >= 0 && c->classes[ci].name && emit_sg_accessor(c, id, ci, c->classes[ci].name, name, argc, argv, b)) return 1;
     }
   }
-
-  /* self.field = val  /  self.field  inside a class method or module body --
-     and the same call written without a receiver, which a method reached
-     through `extend` makes ordinary (#3788) */
+  /* self.field = val / self.field inside a class method or module body (or receiverless via extend) */
   if ((recv >= 0 && nt_kind(nt, recv) == NK_SelfNode) ||
       (recv < 0 && argc == 0 && nt_ref(nt, id, "block") < 0)) {
-    Scope *_sgencl = comp_scope_of(c, id);
-    int _sg_cid = (_sgencl && _sgencl->is_cmethod && _sgencl->class_id >= 0)
-                  ? _sgencl->class_id : g_cg.self.class_body_id;
-    if (_sg_cid >= 0 && emit_sg_accessor(c, id, _sg_cid, c->classes[_sg_cid].name, name, argc, argv, b))
+    Scope *sgencl = comp_scope_of(c, id);
+    int sg_cid = (sgencl && sgencl->is_cmethod && sgencl->class_id >= 0)
+                 ? sgencl->class_id : g_cg.self.class_body_id;
+    if (sg_cid >= 0 && emit_sg_accessor(c, id, sg_cid, c->classes[sg_cid].name, name, argc, argv, b))
       return 1;
   }
-
-  /* obj.attr = val as an expression: store into the ivar and yield the value.
-     The statement form is handled in emit_stmt; this expression form is hit
-     when the assignment is the last statement of an instance_eval block. */
-  if (recv >= 0) {
-    TyKind _art = repr_as_ty(c, recv);
-    if (ty_is_object(_art)) {
-      char local[256];
-      char *base = setter_base_of(name, local, sizeof local);
-      if (base) {
-        int _arc = ty_object_class(_art), _adefc = -1;
-        /* An explicit writer or subclass dispatch takes priority over a field store. */
-        int _awins = cplan_attr_writer_field(c, id, _arc, base, name, &_adefc);
-        if (_awins && cplan_subclass_dispatch(c, id, _arc, name)) _awins = 0;
-        int owner = _adefc < 0 ? _arc : _adefc;
-        HolderRef _ah;
-        int _aiv = _awins && holder_ivar_attr(c, owner, base, &_ah) ? _ah.idx : -1;
-        if (base != local) free(base);
-        if (_aiv >= 0) {
-          if (emit_or_take_back(c, id, b, emit_vis_refusal)) return 1;   /* `private :x=` on the writer */
-          /* materialize the receiver so a frozen instance raises FrozenError
-             before the store, even in value position (#3078) */
-          int _atmp = ++g_tmp;
-          char _aself[32]; snprintf(_aself, sizeof _aself, "_t%d", _atmp);
-          buf_printf(b, "({ sp_%s *_t%d = ", c->classes[_arc].c_name, _atmp); emit_expr(c, recv, b); buf_puts(b, "; ");
-          ViewMark mark = view_mark();
-          if (!(argc == 1 && emit_attr_writer_splat_store(c, id, &_ah, owner, _arc, _atmp, _aself, argv[0], b))) {
-            emit_attr_store_pre(c, _arc, _aself, argc ? argv[0] : -1, _ah.r.as_ty, 1, b);
-            emit_attr_store_value(c, id, &_ah, owner, _atmp, _aself, argc, argv, b);
-          }
-          view_unwind(mark);
-          return 1;
-        }
-        /* its value is the argument (emit_setter_assign_value) */
-        if (argc == 1 && cplan_has_method(c, id, _arc, name, 0) &&
-            nt_ref(nt, id, "block") < 0 && !g_cg.arm.setter_value_inner &&
-            call_is_setter_assign(nt, id) &&   /* not a send's plain call (#4921) */
-            (name[0] == '_' || (name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z'))) {   /* a setter, not ==, <=, [] = */
-          if (emit_setter_assign_value(c, id, argv, b)) return 1;
-        }
-      }
-    }
-  }
-
+  if (recv >= 0 && emit_cmethod_attr_expr(c, id, nt, name, recv, argc, argv, b)) return 1;
   const CplanAccessorArms *a = cplan_recorded_accessor(c, id);
-  if (a) {
-    emit_accessor_call(c, id, recv, a, b);
-    return 1;
-  }
-
-  /* Class.cmethod(args) / M::Sub.cmethod(args) -> sp_<Class>_s_<method>(args) */
+  if (a) { emit_accessor_call(c, id, recv, a, b); return 1; }
   return emit_call_const_cmethod_arms(c, id, b, nt, name, recv);
 }
 
