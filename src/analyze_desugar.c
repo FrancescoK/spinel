@@ -45844,7 +45844,21 @@ static int bec_call_declined(Compiler *c, NodeTable *nt, int id, int n0,
       *changed = 1;
       return 1;
     }
-    if (!(an_enum_reopen_copy(c, id, rt, name) >= 0 && demr_user_method_ignores_block(c, id))) return 1;
+    if (!(an_enum_reopen_copy(c, id, rt, name) >= 0 && demr_user_method_ignores_block(c, id))) {
+      /* (a take_while or drop_while that no chain rule took by the late phase is the Enumerator the chain walks, and
+         under an `each { }` the walk itself, with that block) */
+      if (!g_enum_late || nt_ref(nt, id, "arguments") >= 0 || !(ty_is_hash(rt) || rt == TY_RANGE) ||
+          !(sp_streq(name, "take_while") || sp_streq(name, "drop_while"))) return 1;
+      /* (a program's own Hash#take_while or Range#drop_while is no walk: its answer's each has the block) */
+      if (an_reopen_owner(c, id, ty_is_hash(rt) ? CORE_HASH : CORE_RANGE) >= 0) return 1;
+      int up = comp_recv_parent(c, id);
+      if (up >= 0 && nt_name_is(nt, up, SYM_EACH) && nt_ref(nt, up, "arguments") < 0) {
+        nt_node_set_ref(nt, id, "block", nt_ref(nt, up, "block"));
+        nt_node_set_ref(nt, up, "block", -1);
+        nt_set_itself_call(nt, up);
+        c->an.pivs_hold_ready = 0;
+      }
+    }
   }
   if (g_infer_optimistic && !ty_is_object(rt) && rt != TY_POLY && enum_call_names_own_method(c, id))
     return 1;
