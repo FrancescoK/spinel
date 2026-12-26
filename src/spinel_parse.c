@@ -8120,8 +8120,9 @@ static struct {
   int text_open, text_mix;                 /* an evaluated text takes a statement from a value; a literal holds one that mixes in */
   SpAuBody *top; int ntop;                 /* each file's top-level code */
   SpSymId *target; int ntarget, ctarget;   /* the names registered at file level */
-  SpSymId *target_owner; int ctarget_owner;   /* ... and the module each is registered on, its last name ("Object" on
-                                                 main), SP_AU_OWNER_ANY for more than one or one not known */
+  SpSymId *target_owner; int ctarget_owner;   /* ... SP_AU_OWNER_ANY where a registration's module is not known */
+  struct { int t; SpSymId owner; } *owner; int nowner, cowner;   /* the modules each is registered on, by their last
+                                                                    names ("Object" on main) */
   SpAuReachOf *ro;
   SpAuPlace *place; int nplace, cplace;
   SpAuStmt *stmt; int nstmt, cstmt;        /* the statements asked so far in the file at hand, by address (sp_au_stmt_kept) */
@@ -8205,7 +8206,9 @@ static void sp_au_body_const(SpAuBody *b, pm_constant_id_t id) { sp_au_body_name
 static void sp_au_body_header_name(SpAuBody *b, SpSymId s, SpSymId in) {
   for (int t = 0; t < g_aur.ntarget; t++)
     if (g_aur.target[t] == s) {
-      if (g_aur.target_owner[t] == SP_AU_OWNER_ANY || g_aur.target_owner[t] == in) sp_au_body_name(b, s);
+      int on = g_aur.target_owner[t] == SP_AU_OWNER_ANY;
+      for (int i = 0; i < g_aur.nowner && !on; i++) on = g_aur.owner[i].t == t && g_aur.owner[i].owner == in;
+      if (on) sp_au_body_name(b, s);
       return;
     }
 }
@@ -8940,10 +8943,15 @@ static void sp_au_place_sites(SpLoadGraph *g) {
       if (t == g_aur.ntarget) {
         SP_VEC_ENSURE(g_aur.target, g_aur.ctarget, g_aur.ntarget + 1, 8);
         SP_VEC_ENSURE(g_aur.target_owner, g_aur.ctarget_owner, g_aur.ntarget + 1, 8);
-        g_aur.target_owner[g_aur.ntarget] = owner;
+        g_aur.target_owner[g_aur.ntarget] = 0;
         g_aur.target[g_aur.ntarget++] = s;
       }
-      else if (g_aur.target_owner[t] != owner) g_aur.target_owner[t] = SP_AU_OWNER_ANY;
+      if (owner == SP_AU_OWNER_ANY) g_aur.target_owner[t] = SP_AU_OWNER_ANY;
+      else {
+        SP_VEC_ENSURE(g_aur.owner, g_aur.cowner, g_aur.nowner + 1, 8);
+        g_aur.owner[g_aur.nowner].t = t;
+        g_aur.owner[g_aur.nowner++].owner = owner;
+      }
     }
   }
   if (!g_aur.ntarget) return;
@@ -9071,7 +9079,7 @@ static void sp_au_place_sites(SpLoadGraph *g) {
   g_parser = saved;
 }
 static void sp_au_place_reset(void) {
-  free(g_aur.target); free(g_aur.target_owner); free(g_aur.place);
+  free(g_aur.target); free(g_aur.target_owner); free(g_aur.owner); free(g_aur.place);
   memset(&g_aur, 0, sizeof g_aur);
 }
 
