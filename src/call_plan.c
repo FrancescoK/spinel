@@ -19716,6 +19716,10 @@ static int override_settled(Compiler *c, const SelfOnlyFacts *f, int g) {
 static int version_of_entry(Compiler *c, int e, int got);
 /* See call_plan.h. */
 int cplan_scope_runs_on(Compiler *c, int e, int k) {
+  /* (a proc-form clone runs on the selves its source does: a class's lookup finds the source, never the clone) */
+  if (e >= 0 && e < c->nscopes && c->scopes[e].is_proc_form && c->scopes[e].pf_source > 0 &&
+      c->scopes[e].pf_source <= c->nscopes)
+    e = c->scopes[e].pf_source - 1;
   if (!cplan_scope_runs_only_inherited(c, e)) return 1;
   const Scope *s = &c->scopes[e];
   int got = cplan_table_method(c, k, s->name, 0);
