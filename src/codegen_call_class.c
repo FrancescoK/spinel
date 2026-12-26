@@ -8176,6 +8176,11 @@ static void emit_sibling_cmethod_call(Compiler *c, int id, Scope *encl, int smi,
   free(cb.p);
 }
 
+/* (cm_fold_emit_arms: a folded copy's arm, the call of the class method its class binds) */
+static void emit_fold_arm(Compiler *c, int id, Scope *encl, int tmi, int cls, Buf *b) {
+  emit_sibling_cmethod_call(c, id, encl, tmi, cls, cls, 1, b);
+}
+
 int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   /* A bare call inside a method: the enclosing class's own chain answers it
      before the top-level table does. A top-level `def` lands on Object, which
@@ -8395,8 +8400,25 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             buf_puts(b, " : ");
           }
         }
-        emit_sibling_cmethod_call(c, id, encl, smi, new_cls, encl->class_id, nov > 0, b);
+        /* the copies of encl folded into it (cm_fold_plan): each runs this
+           call as its own class binds it, an arm of the switch on the
+           receiving class */
+        int nfold = 0, mark = cm_fold_marks_call(id);
+        if (mark) buf_puts(b, "\001");
+        if (nov == 0 && cmethod_takes_self_cls(c, encl)) {
+          char key[512];
+          class_value_key(c, -1, cmethod_cls_token(c, encl), key, sizeof key);
+          Buf arms = {0};
+          ucall_arm_push();
+          nfold = cm_fold_emit_arms(c, id, encl, smi, key, &arms, emit_fold_arm);
+          if (nfold) { buf_puts(b, "("); buf_puts(b, arms.p); }
+          else ucall_arm_pop();
+          free(arms.p);
+        }
+        emit_sibling_cmethod_call(c, id, encl, smi, new_cls, encl->class_id, nov > 0 || nfold > 0, b);
         if (nov > 0) { buf_puts(b, ")"); ucall_arm_pop(); }
+        if (nfold > 0) { buf_puts(b, ")"); ucall_arm_pop(); }
+        if (mark) buf_puts(b, "\002");
         free(ks); free(ts);
         return 1;
       }

@@ -8486,7 +8486,7 @@ static int alias_replaced_later(const ElabEntry *a, int n, int i) {
    its name was no method at all. Bound as the plain alias is: the flag its
    statement sets (rewrite_builtin_cm_alias_calls) tells each call whether
    the run made it. Only the one alias of the name on the class side, with no
-   def of either name in the class. */
+   def of it in the class, nor one of `[]` before the alias. */
 static void alias_register_cond_record_index(Compiler *c, const ElabEntry *a, int n) {
   int nm = 0;
   ElabEntry *m = elab_entries(c, 1u << LR_ALIAS | ELAB_ENTRY_MAY, &nm);
@@ -8499,7 +8499,8 @@ static void alias_register_cond_record_index(Compiler *c, const ElabEntry *a, in
       seen = i != j && m[i].cls == e->cls && m[i].sg && sp_streq(m[i].name, e->name);
     ClassInfo *cls = &c->classes[e->cls];
     if (seen || !cls->name || !cls->is_struct) continue;
-    if (comp_cmethod_in_class(c, e->cls, e->name) >= 0 || comp_cmethod_in_class(c, e->cls, e->target) >= 0) continue;
+    if (comp_cmethod_in_class(c, e->cls, e->name) >= 0 ||
+        (comp_cmethod_in_class(c, e->cls, e->target) >= 0 && alias_target_defined_before(c, cls, e->cls, e->target, e->node, 1))) continue;
     if (elab_builtin_cmethod_at(c, e->cls, "[]", elab_point_of(c, e->node)))
       alias_register(c, cls, e->name, e->target, e->node, 1);
   }
@@ -16680,6 +16681,28 @@ static int cmethod_needs_specialization_own(Compiler *c, int mi, int ci, int def
   if (cmethod_reaches_override(c, mi, ci, def_cls, 0)) need = 1;
   if (!need && cmethod_sends_to_own(c, mi, ci, def_cls)) need = 1;
   return need;
+}
+/* Is a copy of inherited class method mi (defined on def_cls) for ci one only
+   because a call of mi's on self reaches a class method ci overrides
+   (cmethod_reaches_override)? Not where it builds or allocates the class,
+   holds a class-level ivar, captures a method, sends by a computed name or
+   calls a sibling that needs a copy of its own: each of those reads the
+   class the copy is for in more than the call that reaches the override.
+   Codegen folds such a copy into mi (cm_fold_plan). */
+int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls) {
+  int has_new = 0;
+  if (!cmethod_needs_specialization_own(c, mi, ci, def_cls, &has_new) || has_new) return 0;
+  const NodeTable *nt = c->nt;
+  for (int id = sn_next(c, mi, -1); id >= 0; id = sn_next(c, mi, id)) {
+    if (allocate_super_reaches_class(c, id)) return 0;
+    if (nt_kind(nt, id) != NK_CallNode) continue;
+    if (allocate_on_own_class(c, id) >= 0) return 0;
+    if (!cm_call_on_self(nt, id)) continue;
+    if (c->has_cm_builtin_alias && cplan_inherited_record_alias(c, id, def_cls, cls_call_name(c, id)) >= 0) return 0;
+    if (nt_name_is(nt, id, SYM_INSTANCE_METHOD)) return 0;
+  }
+  if (cmethod_reaches_class_ivar(c, mi, def_cls, 0) || cmethod_sends_to_own(c, mi, ci, def_cls)) return 0;
+  return !cmethod_calls_specialized_sibling(c, mi, ci, def_cls, 0);
 }
 static int cmethod_needs_specialization_d(Compiler *c, int mi, int ci, int def_cls,
                                           int *has_new, int depth) {
