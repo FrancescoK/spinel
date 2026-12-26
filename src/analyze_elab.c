@@ -32001,6 +32001,20 @@ int elab_method_vis_at(Compiler *c, int cls, const char *name, int sg, LoadPoint
   return !sg && d && lr_word_gated(c, d) && elab_method_vis_gated(c, name) ? -1 : v;
 }
 
+/* Does the record prove that cls and its superclasses have no version of name of their own (a def, an alias, a
+   visibility word) at or before point p? 0 where p has no point or the record cannot tell. The modules they
+   include are not asked: the caller asks only for a name a builtin module gives (Enumerable's map). */
+static int lr_search_own(Compiler *c, int cls, int sg, const char *name, LoadPoint p, int late, int vis, const LrDef **out, int *unsure, unsigned how);
+int elab_no_version_before(Compiler *c, int cls, const char *name, int sg, LoadPoint p) {
+  if (!lr_ready(c, p) || p.region < 0) return 0;
+  for (int k = cls, g = 0; k >= 0 && k < c->nclasses && g <= c->nclasses; k = c->classes[k].parent, g++) {
+    const LrDef *d = NULL;
+    int unsure = 0;
+    if (lr_search_own(c, k, sg, name, p, 0, 1, &d, &unsure, 0) != ELAB_NO || unsure || d) return 0;
+  }
+  return 1;
+}
+
 /* A visibility change to an inherited method is barred from the normal
    version list (lr_body_word_barred). It must not hide the inherited
    visibility before the call. For reflection after a known run we can

@@ -78,3 +78,14 @@ class B1; include Enumerable; def each = yield(1); private :map; end
 p [B1.new.respond_to?(:map), B1.method_defined?(:map)]
 class B1; public :map; end
 p [B1.new.respond_to?(:map), B1.method_defined?(:map)]
+
+# asked before the class's first word of the name
+class B2; include Enumerable; p new.respond_to?(:map); p method_defined?(:map); private :map; end
+p [B2.new.respond_to?(:map), B2.method_defined?(:map)]
+
+# a #dup of an object whose singleton class has a private to_s has the plain class
+o = Object.new
+class << o; private def to_s = "o"; end
+d = o.dup
+def chk3(v) = v.respond_to?(:to_s)
+p [chk3(d), chk3(1)]

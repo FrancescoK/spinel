@@ -1939,7 +1939,8 @@ static int emit_respond_to_query(Compiler *c, int id, Buf *b, int recv, int argc
             int nonpublic = has && pr.vis != SP_VIS_PUBLIC;
             /* (...and one of Object's public names the class defines itself, `def to_s` with a `private :to_s`: the
                builtin surface below does not answer it for the class's values) */
-            if (nonpublic && uni_hid && !hid && pk != PR_ABSENT && pr.table && nhide < (int)(sizeof hide / sizeof hide[0]))
+            if (nonpublic && uni_hid && !hid && pk == PR_PRESENT && pr.table && !c->classes[k].is_singleton_of &&
+                (c->classes[k].instantiated || c->classes[k].is_builtin_const) && nhide < (int)(sizeof hide / sizeof hide[0]))
               hide[nhide++] = k;
             /* an exception class with no method of its own for the name
                answers through a builtin reopening its runtime class is under */

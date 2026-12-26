@@ -11597,6 +11597,20 @@ static int inherited_visibility_word(Compiler *c, int id, int cid, const char *n
   return vis;
 }
 
+/* The visibility of an Enumerable or Comparable name (or a Struct's) that class cid answers with no def of its own:
+   the class's word where call id runs, public where the record proves no word of the name has run yet, else
+   fallback (the tables' answer) */
+static int mixin_name_vis(Compiler *c, int id, int cid, const char *qm, int fallback) {
+  if (id >= 0) {
+    int framed = elab_plan_enter(c, id);
+    int none = elab_no_version_before(c, cid, qm, 0, elab_point_of(c, id));
+    if (framed) elab_plan_leave(c);
+    if (none) return SP_VIS_PUBLIC;
+  }
+  int word = inherited_visibility_word(c, id, cid, qm);
+  return word >= 0 ? word : fallback;
+}
+
 /* Preserve private versus protected through lookup. Only respond_to?
    collapses both to a single include_all answer. -1 means absent. */
 static int obj_response_vis(Compiler *c, int cid, const char *qm, int id) {
@@ -11613,7 +11627,8 @@ static int obj_response_vis(Compiler *c, int cid, const char *qm, int id) {
      `private :to_s`): that def's entry answers below, and Object's own one where the record has it not live yet */
   int uni = 0;
   for (int u = 0; !uni && respond_universal[u]; u++) uni = sp_streq(qm, respond_universal[u]);
-  if (uni && call_target(c, -1, cid, qm, CT_METHODS, NULL) < 0) return SP_VIS_PUBLIC;
+  /* (a singleton class keeps it: a #dup of its object has the parent's class, and the slot keeps the static id) */
+  if (uni && (c->classes[cid].is_singleton_of || call_target(c, -1, cid, qm, CT_METHODS, NULL) < 0)) return SP_VIS_PUBLIC;
   CplanPresence pr;
   /* (where the record proves none of the program's live at the call, the builtin tiers below answer) */
   PresenceKind pk = presence_at(c, id, cid, CT_REACH, qm, &pr);
@@ -11642,10 +11657,7 @@ static int obj_response_vis(Compiler *c, int cid, const char *qm, int id) {
      one raises for the missing each or <=>). Each answers by the class's
      visibility word where the call runs (`private :map`, and a later
      reopening's `public :map`). */
-  if (!found && (pr.implied || (cid >= 0 && cplan_mixin_name(c, cid, qm)))) {
-    int word = inherited_visibility_word(c, id, cid, qm);
-    return word >= 0 ? word : pr.vis;
-  }
+  if (!found && (pr.implied || (cid >= 0 && cplan_mixin_name(c, cid, qm)))) return mixin_name_vis(c, id, cid, qm, pr.vis);
   /* a class-gated accessor of the builtin exception the class descends from (K-055) */
   /* (a `private :key` the class declares on it is the class's own visibility word) */
   if (!found && exc_subclass_inherits_gated_acc(c, cid, qm)) return pr.vis;
@@ -18784,8 +18796,7 @@ static int md_class_answer(Compiler *c, int id, int ci, const char *qm, int inhe
                   : inherit ? 4 : cplan_builtin_method_vis(c, id, ci, NULL, qm, 0, 1);
     if (*bits < 0) *bits = 0;
   } else if (!pr.table && inherit && cplan_mixin_name(c, ci, qm)) {
-    int word = inherited_visibility_word(c, id, ci, qm);
-    *bits = core_bit_of_vis(word >= 0 ? word : pr.vis);
+    *bits = core_bit_of_vis(mixin_name_vis(c, id, ci, qm, pr.vis));
   }
   else if (!pr.table && c->classes[ci].is_native_class && comp_native_method_find(c, ci, qm, 0, 0) >= 0) {
     *bits = refl_explicit_vis(&c->classes[ci], qm);
@@ -37987,7 +37998,21 @@ static int rto_subtree_answer(Compiler *c, int cid, const char *qm,
 static int rto_subtree_defines(Compiler *c, int cid, const char *qm) {
   if (cid < 0) return 0;
   for (int k = 0; k < c->nclasses; k++)
-    if ((k == cid || cplan_slot_may_hold(c, k, cid)) && call_target(c, -1, k, qm, CT_METHODS, NULL) >= 0) return 1;
+    if ((k == cid || cplan_slot_may_hold(c, k, cid)) && !c->classes[k].is_singleton_of &&
+        call_target(c, -1, k, qm, CT_METHODS, NULL) >= 0) return 1;
+  return 0;
+}
+
+/* ...and does one of those defs, private or protected, sit where the record cannot place call id against it (a
+   block that runs later, `[o].lazy.map { |v| v.respond_to?(:to_s) }`)? Then Object's public method may still answer. */
+static int rto_subtree_def_unplaced(Compiler *c, int id, int cid, const char *qm) {
+  if (cid < 0 || id < 0) return 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (!(k == cid || cplan_slot_may_hold(c, k, cid)) || c->classes[k].is_singleton_of ||
+        call_target(c, -1, k, qm, CT_METHODS, NULL) < 0) continue;
+    CplanPresence pr;
+    if (presence_at(c, id, k, CT_REACH, qm, &pr) == PR_TABLE && pr.vis != SP_VIS_PUBLIC) return 1;
+  }
   return 0;
 }
 
@@ -38162,7 +38187,7 @@ CplanRespondTo cplan_respond_to_static(Compiler *c, int id, int recv, TyKind rt,
       if (!c->classes[k].instantiated) continue;
       /* (...or defines itself and makes private or protected, `def to_s` with a `private :to_s`) */
       if (call_target(c, -1, k, qm, CT_METHODS, NULL) >= 0) {
-        if (cplan_obj_responds(c, k, qm, -1) != 2) return rto;
+        if (cplan_obj_responds(c, k, qm, id) != 2) return rto;
         continue;
       }
       if (cplan_undefined(c, k, 0, qm) || (cplan_method_vis(c, -1, k, qm, 0, &kat) != SP_VIS_PUBLIC && kat >= 0)) return rto;
@@ -38217,6 +38242,10 @@ CplanRespondTo cplan_respond_to_static(Compiler *c, int id, int recv, TyKind rt,
     Scope *us = comp_scope_of(c, id);
     own_uni = us && us->class_id >= 0 && !us->is_cmethod && rto_subtree_defines(c, us->class_id, qm);
   }
+  int qm_uni = 0;
+  for (int u = 0; !qm_uni && uni[u]; u++) qm_uni = sp_streq(qm, uni[u]);
+  if (own_uni && qm_uni && rto_subtree_def_unplaced(c, id, recv >= 0 ? ty_object_class(rt) : comp_scope_of(c, id)->class_id, qm))
+    return rto;
   for (int u = 0; !resolved && !own_uni && uni[u]; u++) if (sp_streq(qm, uni[u])) { yes = resolved = 1; break; }
   if (!resolved && recv >= 0 && comp_ty_ary_root(c, rt) >= 0 &&
       comp_arysub_builtin_name(c, -1, ty_object_class(rt), qm) &&
