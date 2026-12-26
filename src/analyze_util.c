@@ -4382,6 +4382,7 @@ LocalVar *const_get_literal_const(Compiler *c, int id, int *cls) {
   NodeKind k = nt_kind(nt, argv[0]);
   const char *cgn = k == NK_SymbolNode ? nt_str(nt, argv[0], "value") : k == NK_StringNode ? nt_str(nt, argv[0], "content") : NULL;
   if (!cgn) return NULL;
+  if (const_get_io_const(c, recv, argv, argc, cgn)) return NULL;
   int rk = const_get_recv_class_for(c, id, recv, cgn);
   /* const_get(name, false) searches only the receiver's own constants, so an
      inherited one is a NameError, not that constant (#3762) */
@@ -11439,6 +11440,14 @@ int list_chain_shape(const NodeTable *nt, int id) {
   NodeKind ak = ac == 1 ? nt_kind(nt, av[0]) : NK_TrueNode;
   /* (an object's list takes the flag the run decides too, an_object_methods_all_arg's 2; a class's instance-method list does not) */
   return ak == NK_TrueNode || (!nt_name_has(nt, id, BN_INSTANCE_METHOD_LIST) && ak != NK_FalseNode && ak != NK_NilNode && ak != NK_SplatNode);
+}
+/* See analyze_internal.h. */
+int list_own_class_value(const NodeTable *nt, int id) {
+  int ac = 0, r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
+  NodeKind rk = r >= 0 ? nt_kind(nt, r) : NK_SelfNode;
+  if (rk == NK_SelfNode || nt_is_const_ref_kind(rk) || !is_instance_method_list(nt_str(nt, id, "name")) || nt_ref(nt, id, "block") >= 0) return 0;
+  const int *av = call_args(nt, id, &ac);
+  return ac == 1 && nt_kind(nt, av[0]) == NK_FalseNode;
 }
 /* See analyze_internal.h. */
 int list_own_object_shape(const NodeTable *nt, int id) {

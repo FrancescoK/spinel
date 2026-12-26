@@ -5669,7 +5669,9 @@ TyKind an_user_call(Compiler *c, int id, int mi, int via, int owner_ci) {
    non-Boolean), and records the method that supplied it. */
 static TyKind an_user_operator_ret(Compiler *c, int id, int mi, int ci) {
   an_user_call_record(c, id, mi, UC_INST, ci);
-  return (TyKind)c->scopes[mi].ret;
+  /* (a subclass's own operator, or the method_missing that takes one it undefines, may answer another type) */
+  TyKind r = (TyKind)c->scopes[mi].ret;
+  return sp_streq(nt_str(c->nt, id, "name"), "==") ? dispatch_ret_over(c, ci, "==", 0, mi, r, id) : r;   /* (`!` and `!=` run ci's) */
 }
 
 /* A block's break widens the answer without changing the call's target.
@@ -11163,19 +11165,19 @@ static int infer_user_method_call(Compiler *c, int id, const NodeTable *nt, cons
   }
   /* remove_instance_variable on a POLY receiver: the value the class that
      holds the ivar removed, boxed (emit_poly_ivar_remove) */
-  if (recv >= 0 && (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) &&
-      is_ivar_remove_name(name) && argc == 1 && nt_ref(nt, id, "block") < 0 && nt_kind(nt, argv[0]) != NK_SplatNode)
+  if (recv >= 0 && is_ivar_remove_name(name) && argc == 1 &&
+      (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) && nt_ref(nt, id, "block") < 0 && nt_kind(nt, argv[0]) != NK_SplatNode)
     { *out = TY_POLY; return 1; }
   /* instance_variable_defined? and instance_variables on a POLY receiver:
      answered per class, a bare Object from its own table */
-  if (recv >= 0 && (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) &&
-      sp_streq(name, "instance_variable_defined?") && argc == 1) {
+  if (recv >= 0 && sp_streq(name, "instance_variable_defined?") && argc == 1 &&
+      (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name)))) {
     /* a literal name, or a computed one (#8219); a class's own method of the
        name answers what it likes */
     { *out = poly_recv_defines(c, id, name) ? TY_POLY : TY_BOOL; return 1; }
   }
-  if (recv >= 0 && (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) &&
-      sp_streq(name, "instance_variables") && argc == 0 &&
+  if (recv >= 0 && sp_streq(name, "instance_variables") && argc == 0 &&
+      (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) &&
       nt_ref(nt, id, "block") < 0)
     { *out = poly_recv_defines(c, id, name) ? TY_POLY : TY_POLY_ARRAY; return 1; }
 
@@ -11208,8 +11210,8 @@ static int infer_user_method_call(Compiler *c, int id, const NodeTable *nt, cons
   }
   /* instance_variable_set(:@x, v) on a POLY receiver answers v, boxed (the
      codegen twin stores it per class) */
-  if (recv >= 0 && (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name))) &&
-      sp_streq(name, "instance_variable_set") && argc == 2) {
+  if (recv >= 0 && sp_streq(name, "instance_variable_set") && argc == 2 &&
+      (rt == TY_POLY || (rt == TY_EXCEPTION && !exc_class_defines(c, id, name)))) {
     *out = TY_POLY; return 1;   /* a literal name, or a computed one (#8219) */
   }
 
@@ -11873,7 +11875,7 @@ static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const
    (exc_user_method_name), -1 outside it */
 static int g_exc_um_infer = -1;
 int an_exc_um_reentry(int id) { return id >= 0 && id == g_exc_um_infer; }
-static int infer_exception_call(Compiler *c, int id, const NodeTable *nt, const char *name, int recv, int argc, TyKind rt, TyKind *out) {
+static int infer_exception_call_as(Compiler *c, int id, const NodeTable *nt, const char *name, int recv, int argc, TyKind rt, TyKind *out) {
   /* Exception.to_tty? answers whether stderr is a terminal (#2757). */
   if (recv >= 0 && (nt_kind(nt, recv) == NK_ConstantReadNode ||
                      (nt_kind(nt, recv) == NK_ConstantPathNode &&
@@ -11883,6 +11885,7 @@ static int infer_exception_call(Compiler *c, int id, const NodeTable *nt, const 
     if (ecn && is_builtin_exception_name(ecn) && sp_streq(name, "to_tty?")) { *out = TY_BOOL; return 1; }
   }
 
+  if (recv >= 0 && sp_streq(name, EXC_HOOKED_CALL)) { *out = TY_BOOL; return 1; }
   /* exception receiver methods */
   /* A specialized rescue var is typed as the exception subclass object, but
      its exception-shaped queries still answer as on a base exception, unless
@@ -11997,6 +12000,12 @@ static int infer_exception_call(Compiler *c, int id, const NodeTable *nt, const 
       { *out = TY_BOOL; return 1; }
   }
   return 0;
+}
+/* The answer of a missing name's hook (desugar_exc_missing_calls) is boxed where it is a number: it may be nil. */
+static int infer_exception_call(Compiler *c, int id, const NodeTable *nt, const char *name, int recv, int argc, TyKind rt, TyKind *out) {
+  if (!infer_exception_call_as(c, id, nt, name, recv, argc, rt, out)) return 0;
+  if (ty_is_int_or_float(*out) && nt_int(nt, id, "exc_missed", 0)) *out = TY_POLY;
+  return 1;
 }
 
 /* A runtime value receiver, typed or boxed: Fiber, Thread, Queue, Mutex, a native object's protocol, Process::Tms and Status, OpenStruct, Enumerator (infer_call_inner's rules, in their order) */
@@ -15470,8 +15479,8 @@ int builtin_io_const_own(Compiler *c, int recv, const char *nm) {
 }
 /* ...by the receiver's name, IO or File */
 int builtin_io_const_own_name(Compiler *c, const char *rn, const char *nm) {
-  if (!rn || !nm || builtin_scoped_const_type(c, -1, "File", nm) == TY_UNKNOWN) return 0;
-  if (sp_streq(nm, "SEPARATOR") || sp_streq(nm, "PATH_SEPARATOR") || sp_streq(nm, "ALT_SEPARATOR"))
+  if (!rn || !nm || builtin_scoped_const_type(c, -1, sp_streq(rn, "IO") ? "IO" : "File", nm) == TY_UNKNOWN) return 0;
+  if (sp_streq(nm, "SEPARATOR") || sp_streq(nm, "Separator") || sp_streq(nm, "PATH_SEPARATOR") || sp_streq(nm, "ALT_SEPARATOR"))
     return sp_streq(rn, "File");
   return sp_streq(rn, "IO") && (strncmp(nm, "SEEK_", 5) == 0 || sp_streq(nm, "READABLE") ||
                                 sp_streq(nm, "PRIORITY") || sp_streq(nm, "WRITABLE"));
@@ -15484,6 +15493,29 @@ int const_get_own_arg(Compiler *c, int recv, const int *argv, int argc, const ch
   if (k != NK_NilNode) return k == NK_FalseNode;
   if (!nm || strstr(nm, "::")) return 0;
   return (rk >= 0 && !c->classes[rk].is_builtin_const) || io_const_recv_name(c, recv) != NULL;
+}
+/* Has the builtin class RN, IO or File, its SEEK_DATA, SEEK_HOLE or Separator NM as CRuby gives it: the program neither
+   writes it into the class nor mixes it in ahead */
+static int io_const_kept(Compiler *c, const char *rn, const char *nm) {
+  /* (File finds its own Separator ahead of one the program writes into IO) */
+  return builtin_scoped_const_type(c, -1, rn, nm) != TY_UNKNOWN && !program_writes_const_in(c, rn, nm) &&
+         (sp_streq(nm, "Separator") || !program_writes_const_in(c, "IO", nm));
+}
+/* See compiler.h. */
+int io_const_path_kept(Compiler *c, int id) {
+  const char *nm = nt_str(c->nt, id, "name"), *rn = io_const_mixed_bit(nm) ? io_const_recv_name(c, nt_ref(c->nt, id, "parent")) : NULL;
+  return rn && io_const_kept(c, rn, nm);
+}
+/* Does the literal `RECV.const_get(:NM)` read the builtin IO's or File's own SEEK_DATA, SEEK_HOLE or Separator, ahead of
+   a top-level constant of the name: its class name, NULL for another call. Not where the program writes the constant
+   into the class or mixes it in ahead. */
+const char *const_get_io_const(Compiler *c, int recv, const int *argv, int argc, const char *nm) {
+  if (!io_const_mixed_bit(nm) || argc < 1 || argc > 2) return NULL;
+  const char *rn = io_const_recv_name(c, recv);
+  NodeKind k = argc == 2 ? nt_kind(c->nt, argv[1]) : NK_TrueNode;
+  if (!rn || !(k == NK_TrueNode || k == NK_FalseNode || k == NK_NilNode)) return NULL;
+  if (!builtin_io_const_own_name(c, rn, nm) && !(k == NK_TrueNode && !sp_streq(nm, "Separator"))) return NULL;
+  return io_const_kept(c, rn, nm) ? rn : NULL;
 }
 enum { SC_FLOAT = 1, SC_MATH, SC_REGEXP, SC_FILE, SC_IO, SC_PROCESS, SC_COMPLEX, SC_MARSHAL };
 static const struct { unsigned char grp; const char *name; TyKind ty; } AN_SCOPED_CONSTS[] = {
@@ -15498,7 +15530,7 @@ static const struct { unsigned char grp; const char *name; TyKind ty; } AN_SCOPE
   { SC_REGEXP, "IGNORECASE", TY_INT }, { SC_REGEXP, "EXTENDED", TY_INT },
   { SC_REGEXP, "MULTILINE", TY_INT }, { SC_REGEXP, "FIXEDENCODING", TY_INT },
   { SC_REGEXP, "NOENCODING", TY_INT },
-  { SC_FILE, "SEPARATOR", TY_STRING }, { SC_FILE, "PATH_SEPARATOR", TY_STRING },
+  { SC_FILE, "SEPARATOR", TY_STRING }, { SC_FILE, "Separator", TY_STRING }, { SC_FILE, "PATH_SEPARATOR", TY_STRING },
   { SC_FILE, "ALT_SEPARATOR", TY_STRING },
   /* File::Constants / IO flags, whence, event masks, NULL */
   { SC_IO, "RDONLY", TY_INT }, { SC_IO, "WRONLY", TY_INT }, { SC_IO, "RDWR", TY_INT },
@@ -15512,6 +15544,7 @@ static const struct { unsigned char grp; const char *name; TyKind ty; } AN_SCOPE
   { SC_IO, "FNM_CASEFOLD", TY_INT }, { SC_IO, "FNM_EXTGLOB", TY_INT },
   { SC_IO, "FNM_SYSCASE", TY_INT }, { SC_IO, "FNM_SHORTNAME", TY_INT },
   { SC_IO, "SEEK_SET", TY_INT }, { SC_IO, "SEEK_CUR", TY_INT }, { SC_IO, "SEEK_END", TY_INT },
+  { SC_IO, "SEEK_DATA", TY_INT }, { SC_IO, "SEEK_HOLE", TY_INT },
   { SC_IO, "READABLE", TY_INT }, { SC_IO, "PRIORITY", TY_INT }, { SC_IO, "WRITABLE", TY_INT },
   { SC_IO, "NULL", TY_STRING },
   { SC_PROCESS, "CLOCK_MONOTONIC", TY_INT }, { SC_PROCESS, "CLOCK_REALTIME", TY_INT },
@@ -15572,7 +15605,7 @@ TyKind builtin_scoped_const_type(Compiler *c, int par_id, const char *par_nm, co
     if (process_rlimit_const(nm) || process_clock_const(nm)) return TY_INT;
     grp = SC_PROCESS;
   }
-  if (!grp) return TY_UNKNOWN;
+  if (!grp || ((grp == SC_FILE || grp == SC_IO) && io_const_mixed(c, grp == SC_FILE ? "File" : "IO", nm))) return TY_UNKNOWN;
   for (int i = 0; AN_SCOPED_CONSTS[i].name; i++) {
     unsigned char rg = AN_SCOPED_CONSTS[i].grp;
     if ((rg == grp || (grp == SC_FILE && rg == SC_IO)) && sp_streq(nm, AN_SCOPED_CONSTS[i].name))

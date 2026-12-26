@@ -1723,6 +1723,8 @@ static int emit_rel_cmp_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       free(selfb.p);
       return 1;
     }
+    /* (a subclass's own operator may answer: the value was typed as what the run's dispatch gives) */
+    if (repr_of(c, id).kind == RK_BOXED && emit_subclass_dispatch(c, id, recv, rt, name, b)) return 1;
     if (class_is_comparable(c, cid)) {
       if (cplan_implied_target(c, id, recv, cid, "<=>", 0, NULL) >= 0) {
         if (user_cmp_invalid_ret(c, id, recv, cid) != TY_UNKNOWN)
@@ -1927,7 +1929,7 @@ static int emit_kind_query_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
   if (ty_is_object(rt) && !is_instance_of_query(name)) {
     const char *acn = nt_kind(nt, argv[0]) == NK_ConstantReadNode
                         ? key_name(c, argv[0]) : NULL;
-    if (acn && is_object_root(acn)) {
+    if (acn && is_object_root(acn) && !(sp_streq(acn, "Object") && class_is_blank_slate(c, ty_object_class(rt)))) {
       buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), 1)");
       return 1;
     }

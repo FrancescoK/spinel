@@ -4808,10 +4808,18 @@ static int emit_class_condition(Compiler *c, PmCx *px, int id, const char *tmp, 
 static int emit_poly_class_when(Compiler *c, int cond_id, const char *tmp, Buf *b) {
   return emit_class_condition(c, NULL, cond_id, tmp, 0, TY_UNKNOWN, -1, b);
 }
+struct WhenTest { int cond; const char *tmp; TyKind pt; const char *cn; int t; };
+static int poly_when_form(Compiler *c, void *ud, Buf *b) {
+  const struct WhenTest *w = ud;
+  return emit_poly_class_when_value(c, w->cond, w->tmp, b);
+}
 static int emit_poly_class_when_value(Compiler *c, int cond_id, const char *tmp, Buf *b) {
   const NodeTable *nt = c->nt;
   NodeKind ck = nt_kind(nt, cond_id);
   if (!nt_kind_is_constant(ck)) return 0;
+  struct WhenTest wt = { cond_id, tmp, TY_POLY, NULL, 0 };
+  int wrote;
+  if (emit_anc_forms(c, const_node_class_index(c, cond_id), poly_when_form, &wt, b, &wrote)) return wrote;
   const char *cn = key_name(c, cond_id);
   if (!cn) return 0;
   /* a qualified path naming a known builtin (exception) class matches by its
@@ -4887,9 +4895,9 @@ static int emit_poly_class_when_value(Compiler *c, int cond_id, const char *tmp,
         !comp_class_is_module(c, &c->classes[cid])) cid = -1;
     if (cid >= 0) {
       buf_printf(b, "(%s.tag == SP_TAG_OBJ && (", tmp);
-      int first = 1;
+      int first = 1, guarded = module_has_guarded_mixin(c, cid);
       for (int k = 0; k < c->nclasses; k++) {
-        if (class_isa_user(c, k, cid)) {
+        if (class_isa_user(c, k, cid) && !(guarded && class_module_guarded(c, k, cid))) {
           /* an Array subclass instance is boxed as its Array (#7449) */
           if (c->classes[k].ary_root > 0)
             buf_printf(b, "%ssp_bsub_cls_of(%s) == %d", first ? "" : " || ", tmp, k);
@@ -4903,7 +4911,7 @@ static int emit_poly_class_when_value(Compiler *c, int cond_id, const char *tmp,
       /* a module a builtin's reopening or a guarded (conditional/method-body)
          mixin includes: ask the ancestor walk, which reads those reopenings
          and link cells */
-      if (builtin_reopen_includes_module(c, cid) || module_has_guarded_mixin(c, cid))
+      if (builtin_reopen_includes_module(c, cid) || guarded)
         buf_printf(b, " || sp_poly_is_a(%s, (sp_Class){%d})", tmp, cid);
       /* a class value that extends the module (`class K; extend M; end`):
          `when M` matches K itself, as is_a?(M) does */
@@ -5785,6 +5793,11 @@ static int emit_io_kind_when(TyKind pt, const char *cn, int t, Buf *b) {
   buf_printf(b, "sp_io_is_a(_t%d, \"%s\")", t, cn);
   return 1;
 }
+static int emit_obj_class_when(Compiler *c, TyKind pt, const char *cn, int pat, int t, Buf *b);
+static int obj_when_form(Compiler *c, void *ud, Buf *b) {
+  const struct WhenTest *w = ud;
+  return emit_obj_class_when(c, w->pt, w->cn, w->cond, w->t, b);
+}
 /* The class arm of a `when` (statement or value form) or an `in` on a
    statically typed object subject, decided from the class table: 1 when it
    wrote a condition, 0 when the pattern names neither a root the object
@@ -5794,6 +5807,9 @@ static int emit_io_kind_when(TyKind pt, const char *cn, int t, Buf *b) {
    pat is the pattern's constant node, cn its name (an alias's class's). */
 static int emit_obj_class_when(Compiler *c, TyKind pt, const char *cn, int pat, int t, Buf *b) {
   int cid = ty_object_class(pt);
+  struct WhenTest wt = { pat, NULL, pt, cn, t };
+  int wrote;
+  if (emit_anc_forms(c, const_node_class_index(c, pat), obj_when_form, &wt, b, &wrote)) return wrote;
   /* (the class the pattern's constant names, at its point: an alias's among them) */
   int pk = const_node_class_index(c, pat);
   /* a class-aliasing constant (Alias = SomeClass) tests the aliased class,
@@ -15420,6 +15436,30 @@ static int rescue_is_catchall_name(const char *n) {
   return n && sp_streq(n, "Exception");
 }
 
+/* Does the program give some receiver a `===` of its own, which a rescue
+   clause calls? */
+static int rescue_program_defines_eqq(Compiler *c) {
+  if (an_scopes_named_first(c, "===") >= 0) return 1;
+  for (int k = 0; k < c->nclasses; k++)
+    for (int a = 0; a < c->classes[k].naliases; a++)
+      if (c->classes[k].alias_new[a] && sp_streq(c->classes[k].alias_new[a], "===")) return 1;
+  static const char *const definers[] = { "define_method", "define_singleton_method", "alias_method" };
+  for (int i = 0; i < 3; i++)
+    for (int id = an_calls_named_first(c, definers[i]); id >= 0; id = an_calls_named_next(id)) {
+      int ac = 0; const int *av = nt_call_args(c->nt, id, &ac);
+      NodeKind k = ac > 0 ? nt_kind(c->nt, av[0]) : NK_NONE;
+      const char *nm = k == NK_SymbolNode ? nt_str(c->nt, av[0], "value") : k == NK_StringNode ? nt_str(c->nt, av[0], "content") : NULL;
+      if (nm && sp_streq(nm, "===")) return 1;
+    }
+  return 0;
+}
+/* Each exception is a Kernel, an Object and a BasicObject */
+static int rescue_is_root_name(Compiler *c, int ci, const char *n) {
+  /* (the class the clause resolves to, where it names one) */
+  if (ci >= 0) n = class_ruby_name(c, ci);
+  return n && (sp_streq(n, "Kernel") || sp_streq(n, "Object") || sp_streq(n, "BasicObject"));
+}
+
 /* Whether rescue operand `op` is matched by the class's name. A constant is a
    value like any other operand when the program itself defines it as no class
    (`XN = nil`, `XI = 5`, an alias `XA = ArgumentError`, `Config::NONE`): it is
@@ -15454,6 +15494,13 @@ static int rescue_operand_is_class_name(Compiler *c, int op) {
      that was actually stored once its write has run. */
   if (an_const_read_effect(c, op).presence) return 0;
   const char *n = key_name(c, op);
+  /* (a constant the program writes under a root class's name is a value:
+     `Object = ArgumentError` in a module takes ArgumentError alone) */
+  const char *leaf = nt_str(c->nt, op, "name");
+  if (leaf && rescue_is_root_name(c, -1, leaf) && !rescue_is_root_name(c, const_node_class_index(c, op), NULL)) {
+    const char *key = const_key_at(c, op);
+    if (key && holder_const(c, -1, key, NULL)) return 0;
+  }
   if (!n || !holder_const(c, -1, n, NULL)) return 1;
   /* (a class alias no read reaches before its assignment names its class) */
   return const_node_class_index(c, op) >= 0 || is_builtin_class_name(n) || is_builtin_module_name(n) ||
@@ -15770,6 +15817,11 @@ static void emit_rescue(Compiler *c, int id, Buf *b, int indent, int fr, const c
         if (qn) ename = qn;
       }
       else if (class_is_exc_reopen(c, rci)) ename = c->classes[rci].name;   /* (`X = KeyError; rescue X`) */
+      if (rescue_is_root_name(c, rci, ename) && !rescue_program_defines_eqq(c)) {
+        buf_puts(b, "1");
+        if (effect) buf_puts(b, ")");
+        continue;
+      }
       /* use hierarchy-aware check for exception classes */
       int is_exc_cls = (ename && is_exc_name(ename)) ||
                        (uci >= 0 && class_is_exc_subclass(c, uci));

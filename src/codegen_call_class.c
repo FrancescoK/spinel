@@ -1115,6 +1115,10 @@ static const char *builtin_const_defined_text(Compiler *c, int recv, int cls, co
     snprintf(buf, size, "sp_process_rlim_defined(%d)", sp_streq(nm, "RLIM_SAVED_MAX") ? 1 : 2);
     return buf;
   }
+  if (is_io_class_name(rn) && !io_const_mixed(c, rn, nm) && (sp_streq(nm, "SEEK_DATA") || sp_streq(nm, "SEEK_HOLE")) && !(own && sp_streq(rn, "File"))) {
+    snprintf(buf, size, "sp_File_seek_defined(%d)", sp_streq(nm, "SEEK_HOLE"));
+    return buf;
+  }
   if (sp_streq(rn, "Process") && process_clock_const(nm)) {
     snprintf(buf, size, "sp_process_clock_defined(\"%s\")", nm + 6);
     return buf;
@@ -1123,7 +1127,7 @@ static const char *builtin_const_defined_text(Compiler *c, int recv, int cls, co
   snprintf(q, sizeof q, "%s::%s", rn, nm);
   int yes = builtin_class_id(q) != 0 || is_builtin_class_name(q) || is_builtin_module_name(q);
   if (!yes && builtin_scoped_const_type(c, own && !sp_streq(rn, "Math") ? -1 : recv, rn, nm) != TY_UNKNOWN)
-    yes = !(own && sp_streq(rn, "File") && !sp_streq(nm, "SEPARATOR") && !sp_streq(nm, "PATH_SEPARATOR") &&
+    yes = !(own && sp_streq(rn, "File") && !sp_streq(nm, "SEPARATOR") && !sp_streq(nm, "Separator") && !sp_streq(nm, "PATH_SEPARATOR") &&
             !sp_streq(nm, "ALT_SEPARATOR")) &&
           !(own && sp_streq(rn, "IO") && !(strncmp(nm, "SEEK_", 5) == 0 || sp_streq(nm, "READABLE") ||
                                            sp_streq(nm, "PRIORITY") || sp_streq(nm, "WRITABLE")));
@@ -1276,6 +1280,8 @@ static int emit_runtime_builtin_const(Compiler *c, const char *owner, const char
       buf_printf(&owners, " && sp_process_rlim_defined(%d)", sp_streq(name, "RLIM_SAVED_MAX") ? 1 : 2);
     if (sp_streq(row->name, "Process") && process_clock_const(name))
       buf_printf(&owners, " && sp_process_clock_defined(\"%s\")", name + 6);
+    if (is_io_class_name(row->name) && (io_const_mixed_bit(name) & 3))
+      buf_printf(&owners, " && sp_File_seek_defined(%d)", (io_const_mixed_bit(name) & 3) >> 1);
     buf_puts(&owners, ")");
   }
   if (!owners.p) return 0;
@@ -2340,6 +2346,14 @@ static int emit_const_get_call(Compiler *c, int id, Buf *b, int recv, int argc, 
   if (emit_sclass_const_reflect(c, id, b, recv, argc, argv, 1)) return 1;
   if (recv >= 0 && argc >= 1 && !obj_defines_own(c, id, recv, "const_get")) {
     const char *cg_qm = vis_arg_name(nt, argv[0]);
+    const char *cg_io = const_get_io_const(c, recv, argv, argc, cg_qm);
+    if (cg_io) {
+      Buf vb = {0};
+      emit_builtin_scoped_const(c, -1, cg_io, cg_qm, &vb);
+      emit_boxed_text(c, builtin_scoped_const_type(c, -1, cg_io, cg_qm), vb.p, b);
+      free(vb.p);
+      return 1;
+    }
     /* const_get(name, false) searches only the receiver's own constants */
     int cg_own = 0;
     int cg_rk = cg_qm ? const_get_recv_class_for(c, id, recv, cg_qm) : CG_NONE;
@@ -2573,6 +2587,14 @@ static int emit_const_get_call(Compiler *c, int id, Buf *b, int recv, int argc, 
   return 0;
 }
 
+/* `IO.const_defined?(:SEEK_DATA)` and the others const_get_io_const knows: the platform's, whatever the top level has */
+static int emit_io_const_defined(Compiler *c, int recv, int argc, const int *argv, const char *nm, Buf *b) {
+  if (!const_get_io_const(c, recv, argv, argc, nm)) return 0;
+  int seek = io_const_mixed_bit(nm) & 3;
+  if (seek) buf_printf(b, "sp_File_seek_defined(%d)", seek >> 1);
+  else buf_puts(b, "1");
+  return 1;
+}
 static int emit_const_defined_call(Compiler *c, int id, Buf *b, int recv, int argc, const int *argv) {
   const NodeTable *nt = c->nt;
   if (emit_sclass_const_reflect(c, id, b, recv, argc, argv, 0)) return 1;
@@ -2608,6 +2630,7 @@ static int emit_const_defined_call(Compiler *c, int id, Buf *b, int recv, int ar
     if (effects) buf_puts(b, ")");
     return 1;
   }
+  if (emit_io_const_defined(c, recv, argc, argv, qm, b)) return 1;
   int cd_rk = const_get_recv_class(c, id, recv);
   /* a builtin nested in another (File::Constants, Enumerator::Lazy): the
      tables lack some of its constants, so a miss there is no answer */
@@ -4965,6 +4988,8 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
     /* (a yielding initialize takes the block as `C.new` hands it) */
     if (emit_ctor_yield_inline(c, id, cid, rtid, b) || emit_ctor_new_with_proc(c, id, cid, rtid, b) ||
         emit_ctor_site_alloc(c, id, cid, nt_ref(nt, id, "arguments"), rtid, b)) return 1;
+    /* (an exception class with no initialize takes the message) */
+    if (cp.table_initm < 0 && cp.is_exc) { emit_exc_new_no_init(c, id, cid, argc, argv, b); return 1; }
     buf_printf(b, "sp_%s_new(", c->classes[cid].c_name);
     if (cp.table_initm >= 0) emit_ctor_new_args(c, id, cid, cp.table_initm, rtid, b);
     else {
@@ -7282,6 +7307,7 @@ static int emit_cls_value_const_defined(Compiler *c, int id, const NodeTable *nt
     buf_printf(b, ")), 0)");
     return 1;
   }
+  if (emit_io_const_defined(c, recv, argc, argv, cn0, b)) return 1;
   int vci = view_class_is(c, recv, ELAB_GAIN_CONSTS);
   int lit0 = vci >= 0 || nt_is_const_ref_kind(rk0);
   int rk0c = lit0 ? (vci >= 0 ? vci : const_get_recv_class(c, id, recv)) : CG_NONE;
@@ -8150,6 +8176,11 @@ static void emit_sibling_cmethod_call(Compiler *c, int id, Scope *encl, int smi,
   free(cb.p);
 }
 
+/* (cm_fold_emit_arms: a folded copy's arm, the call of the class method its class binds) */
+static void emit_fold_arm(Compiler *c, int id, Scope *encl, int tmi, int cls, Buf *b) {
+  emit_sibling_cmethod_call(c, id, encl, tmi, cls, cls, 1, b);
+}
+
 int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   /* A bare call inside a method: the enclosing class's own chain answers it
      before the top-level table does. A top-level `def` lands on Object, which
@@ -8369,8 +8400,25 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             buf_puts(b, " : ");
           }
         }
-        emit_sibling_cmethod_call(c, id, encl, smi, new_cls, encl->class_id, nov > 0, b);
+        /* the copies of encl folded into it (cm_fold_plan): each runs this
+           call as its own class binds it, an arm of the switch on the
+           receiving class */
+        int nfold = 0, mark = cm_fold_marks_call(id);
+        if (mark) buf_puts(b, "\001");
+        if (nov == 0 && cmethod_takes_self_cls(c, encl)) {
+          char key[512];
+          class_value_key(c, -1, cmethod_cls_token(c, encl), key, sizeof key);
+          Buf arms = {0};
+          ucall_arm_push();
+          nfold = cm_fold_emit_arms(c, id, encl, smi, key, &arms, emit_fold_arm);
+          if (nfold) { buf_puts(b, "("); buf_puts(b, arms.p); }
+          else ucall_arm_pop();
+          free(arms.p);
+        }
+        emit_sibling_cmethod_call(c, id, encl, smi, new_cls, encl->class_id, nov > 0 || nfold > 0, b);
         if (nov > 0) { buf_puts(b, ")"); ucall_arm_pop(); }
+        if (nfold > 0) { buf_puts(b, ")"); ucall_arm_pop(); }
+        if (mark) buf_puts(b, "\002");
         free(ks); free(ts);
         return 1;
       }

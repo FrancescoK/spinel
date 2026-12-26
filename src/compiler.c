@@ -732,7 +732,7 @@ static void comp_class_free(ClassInfo *ci) {
   free_str_vec(ci->removes, ci->nremoves);
   free_str_vec(ci->vis_names, ci->nvis); free(ci->vis_kinds); free(ci->vis_ix);
   free_str_vec(ci->cm_vis_names, ci->ncm_vis); free(ci->cm_vis_kinds);
-  free_str_vec(ci->xcm_vis_names, ci->nxcm_vis); free(ci->xcm_vis_kinds);
+  free_str_vec(ci->xcm_vis_names, ci->nxcm_vis); free(ci->xcm_vis_kinds); free(ci->xcm_vis_ix);
   free_str_vec(ci->sg_readers, ci->nsg_readers);
   free_str_vec(ci->sg_writers, ci->nsg_writers);
   free_str_vec(ci->sg_civ, ci->nsg_civ);
@@ -948,6 +948,7 @@ void comp_free(Compiler *c) {
     for (int i = 0; i < c->stmt_wr.cap; i++) free(c->stmt_wr.names[i]);
   free(c->stmt_wr.names); free(c->stmt_wr.state); free(c->stmt_wr.mark);
   comp_free_node_arrays(c);
+  free(c->cmp_reach);
   free(c->ctr_site_node); free(c->ctr_site_kind); free(c->ctr_site_kind_of);
   free(c->ctr_site_why_scope); free(c->ctr_site_why_node);
   free(c->oa_walked_node);
@@ -4708,41 +4709,46 @@ static void vis_table_set(char ***names, int **kinds, int *n, int *cap, const ch
   (*n)++;
 }
 
-/* The place of `name` in a class's instance visibility table, or -1: from the table's index by name, which
-   comp_method_vis_set, the table's one writer, keeps (a name has one entry, and none is removed). A scan of
-   the table per ask and per entry set grew as the square of a class's methods (test/scale/splices.sh). */
-static int vis_ix_find(const ClassInfo *ci, const char *name) {
-  if (!ci->vis_ix) return -1;
-  unsigned mask = (unsigned)ci->vis_ix_cap - 1, j = sp_strhash(name) & mask;
-  for (; ci->vis_ix[j] >= 0; j = (j + 1) & mask)
-    if (sp_streq(ci->vis_names[ci->vis_ix[j]], name)) return ci->vis_ix[j];
+/* The place of `name` in a class's visibility table (its instance methods', or its extend copies'), or -1: from the
+   table's index by name, which vis_table_set_ix, the table's one writer, keeps (a name has one entry, and none is
+   removed). A scan of the table per ask and per entry set grew as the square of a class's methods
+   (test/scale/splices.sh). */
+static int vis_ix_find(char **names, const int *ix, int cap, const char *name) {
+  if (!ix) return -1;
+  unsigned mask = (unsigned)cap - 1, j = sp_strhash(name) & mask;
+  for (; ix[j] >= 0; j = (j + 1) & mask)
+    if (sp_streq(names[ix[j]], name)) return ix[j];
   return -1;
 }
-static void vis_ix_put(ClassInfo *ci, int i) {
-  unsigned mask = (unsigned)ci->vis_ix_cap - 1, j = sp_strhash(ci->vis_names[i]) & mask;
-  while (ci->vis_ix[j] >= 0) j = (j + 1) & mask;
-  ci->vis_ix[j] = i;
+static void vis_ix_put(char **names, int *ix, int cap, int i) {
+  unsigned mask = (unsigned)cap - 1, j = sp_strhash(names[i]) & mask;
+  while (ix[j] >= 0) j = (j + 1) & mask;
+  ix[j] = i;
 }
+static void vis_table_set_ix(char ***names, int **kinds, int *n, int *cap, int **ix, int *ixcap, const char *name, int kind) {
+  if (!name) return;
+  int i = vis_ix_find(*names, *ix, *ixcap, name);
+  if (i >= 0) { (*kinds)[i] = kind; return; }
+  if (*n >= *cap) {
+    *cap = *cap ? *cap * 2 : 8;
+    *names = sp_xrealloc(*names, sizeof(char *) * (size_t)*cap);
+    *kinds = sp_xrealloc(*kinds, sizeof(int) * (size_t)*cap);
+  }
+  (*names)[*n] = sp_xstrdup(name);
+  (*kinds)[*n] = kind;
+  ++*n;
+  if (*n * 2 > *ixcap) {   /* (the index grows with the table: made again over every entry) */
+    *ixcap = *ixcap ? *ixcap * 2 : 16;
+    *ix = sp_xrealloc(*ix, sizeof(int) * (size_t)*ixcap);
+    for (int k = 0; k < *ixcap; k++) (*ix)[k] = -1;
+    for (int k = 0; k < *n; k++) vis_ix_put(*names, *ix, *ixcap, k);
+  }
+  else vis_ix_put(*names, *ix, *ixcap, *n - 1);
+}
+static int vis_find(const ClassInfo *ci, const char *name) { return vis_ix_find(ci->vis_names, ci->vis_ix, ci->vis_ix_cap, name); }
 void comp_method_vis_set(ClassInfo *ci, const char *name, int kind) {
   comp_vis_gen++;
-  if (!name) return;
-  int i = vis_ix_find(ci, name);
-  if (i >= 0) { ci->vis_kinds[i] = kind; return; }
-  if (ci->nvis >= ci->cvis) {
-    ci->cvis = ci->cvis ? ci->cvis * 2 : 8;
-    ci->vis_names = sp_xrealloc(ci->vis_names, sizeof(char *) * (size_t)ci->cvis);
-    ci->vis_kinds = sp_xrealloc(ci->vis_kinds, sizeof(int) * (size_t)ci->cvis);
-  }
-  ci->vis_names[ci->nvis] = sp_xstrdup(name);
-  ci->vis_kinds[ci->nvis] = kind;
-  ci->nvis++;
-  if (ci->nvis * 2 > ci->vis_ix_cap) {   /* (the index grows with the table: made again over every entry) */
-    ci->vis_ix_cap = ci->vis_ix_cap ? ci->vis_ix_cap * 2 : 16;
-    ci->vis_ix = sp_xrealloc(ci->vis_ix, sizeof(int) * (size_t)ci->vis_ix_cap);
-    for (int k = 0; k < ci->vis_ix_cap; k++) ci->vis_ix[k] = -1;
-    for (int k = 0; k < ci->nvis; k++) vis_ix_put(ci, k);
-  }
-  else vis_ix_put(ci, ci->nvis - 1);
+  vis_table_set_ix(&ci->vis_names, &ci->vis_kinds, &ci->nvis, &ci->cvis, &ci->vis_ix, &ci->vis_ix_cap, name, kind);
 }
 
 void comp_cmethod_vis_set(ClassInfo *ci, const char *name, int kind) {
@@ -4752,7 +4758,7 @@ void comp_cmethod_vis_set(ClassInfo *ci, const char *name, int kind) {
 
 void comp_cmethod_extend_vis_set(ClassInfo *ci, const char *name, int kind) {
   comp_vis_gen++;
-  vis_table_set(&ci->xcm_vis_names, &ci->xcm_vis_kinds, &ci->nxcm_vis, &ci->cxcm_vis, name, kind);
+  vis_table_set_ix(&ci->xcm_vis_names, &ci->xcm_vis_kinds, &ci->nxcm_vis, &ci->cxcm_vis, &ci->xcm_vis_ix, &ci->xcm_vis_ix_cap, name, kind);
 }
 
 /* On each class, the class body's entry comes before an extend copy's. The
@@ -4774,8 +4780,8 @@ int comp_cmethod_vis_declared(Compiler *c, int class_id, const char *name, int *
     ClassInfo *ci = &c->classes[cid];
     for (int i = 0; i < ci->ncm_vis; i++)
       if (sp_streq(ci->cm_vis_names[i], name)) { dc = cid; v = ci->cm_vis_kinds[i]; goto done; }
-    for (int i = 0; i < ci->nxcm_vis; i++)
-      if (sp_streq(ci->xcm_vis_names[i], name)) { dc = cid; v = ci->xcm_vis_kinds[i]; goto done; }
+    int x = vis_ix_find(ci->xcm_vis_names, ci->xcm_vis_ix, ci->xcm_vis_ix_cap, name);
+    if (x >= 0) { dc = cid; v = ci->xcm_vis_kinds[x]; goto done; }
     if (comp_cmethod_in_class(c, cid, name) >= 0) break;
   }
 done:
@@ -4786,7 +4792,7 @@ done:
 
 int comp_method_vis(ClassInfo *ci, const char *name) {
   if (!name) return SP_VIS_PUBLIC;
-  int i = vis_ix_find(ci, name);
+  int i = vis_find(ci, name);
   return i >= 0 ? ci->vis_kinds[i] : SP_VIS_PUBLIC;
 }
 
@@ -4803,14 +4809,14 @@ static int vis_declared_in_chain(Compiler *c, int class_id, const char *name, in
   int root = -1;
   for (int cid = class_id; cid >= 0; cid = c->classes[cid].parent) {
     ClassInfo *ci = &c->classes[cid];
-    int i = vis_ix_find(ci, name);
+    int i = vis_find(ci, name);
     if (i >= 0) { if (at) *at = cid; return ci->vis_kinds[i]; }
     root = cid;
   }
   /* (and the reopenings of the builtins above the chain's builtin superclass, chain_lookup_core_above) */
   int ks[32], n = core_above_classes(c, class_id, root, ks, 32);
   for (int j = 0; j < n; j++) {
-    int i = vis_ix_find(&c->classes[ks[j]], name);
+    int i = vis_find(&c->classes[ks[j]], name);
     if (i >= 0) { if (at) *at = ks[j]; return c->classes[ks[j]].vis_kinds[i]; }
   }
   return -1;
@@ -5177,18 +5183,27 @@ int socket_table_path(Compiler *c, int v) {
 }
 
 /* See compiler.h. */
+int io_const_mixed_bit(const char *nm) {
+  return !nm ? 0 : sp_streq(nm, "SEEK_DATA") ? 1 : sp_streq(nm, "SEEK_HOLE") ? 2 : sp_streq(nm, "Separator") ? 4 : 0;
+}
+int io_const_mixed(const Compiler *c, const char *own, const char *nm) {
+  return ((c->an.io_consts_mixed >> (sp_streq(own, "File") ? IO_MIXED_FILE : 0)) & io_const_mixed_bit(nm)) != 0;
+}
 int process_platform_path(Compiler *c, int v) {
   const NodeTable *nt = c->nt;
   int par = nt_ref(nt, v, "parent");
   NodeKind pk = nt_kind(nt, par);
   const char *nm = nt_str(nt, v, "name");
   if (!(pk == NK_ConstantReadNode || (pk == NK_ConstantPathNode && nt_ref(nt, par, "parent") < 0)) ||
-      !sp_streq(nt_str(nt, par, "name"), "Process") || !nm)
+      !nt_str(nt, par, "name") || !nm)
     return SP_PPATH_NONE;
-  int k = process_clock_const(nm) ? SP_PPATH_CLOCK : process_rlimit_const(nm) ? SP_PPATH_RLIMIT :
+  int io = sp_streq(nt_str(nt, par, "name"), "IO") || sp_streq(nt_str(nt, par, "name"), "File");
+  if (!io && !sp_streq(nt_str(nt, par, "name"), "Process")) return SP_PPATH_NONE;
+  int k = io ? (sp_streq(nm, "SEEK_DATA") || sp_streq(nm, "SEEK_HOLE") ? SP_PPATH_SEEK : SP_PPATH_NONE) :
+          process_clock_const(nm) ? SP_PPATH_CLOCK : process_rlimit_const(nm) ? SP_PPATH_RLIMIT :
           sp_streq(nm, "RLIM_SAVED_MAX") ? SP_PPATH_RLIM_SAVED_MAX : sp_streq(nm, "RLIM_SAVED_CUR") ? SP_PPATH_RLIM_SAVED_CUR :
           SP_PPATH_NONE;
-  if (k == SP_PPATH_NONE || (comp_const(c, const_key_at(c, v)) && const_path_reaches_leaf_const(c, v))) return SP_PPATH_NONE;
+  if (k == SP_PPATH_NONE || (io && io_const_mixed(c, nt_str(nt, par, "name"), nm)) || (comp_const(c, const_key_at(c, v)) && const_path_reaches_leaf_const(c, v))) return SP_PPATH_NONE;
   return k;
 }
 
@@ -6052,8 +6067,11 @@ static int subclass_answers(Compiler *c, int class_id, const char *name, int bui
     int k = ds[i];
     if (built && !c->classes[k].ctor_reachable) continue;
     int mi = j != -2 ? chain_lookup_at(c, k, name, NULL, 0, j) : -1;
-    if (mi >= 0 && !comp_module_undef_hides(c, k, name, mi)) { IMEMO_DEP_SCOPE(mi); ans = 1; continue; }
-    if (j != -2 && accessor_chain_at(c, k, name, NULL, 0, j)) { ans = 1; continue; }
+    /* (a superclass's method the subclass finds behind Comparable is no answer of the subclass's) */
+    if (mi >= 0 && !comp_module_undef_hides(c, k, name, mi) && !comp_comparable_precedes(c, -1, k, name)) {
+      IMEMO_DEP_SCOPE(mi); ans = 1; continue;
+    }
+    if (j != -2 && accessor_chain_at(c, k, name, NULL, 0, j) && !comp_comparable_precedes(c, -1, k, name)) { ans = 1; continue; }
     if (wr && wj != -2 && accessor_chain_at(c, k, wbase, NULL, 1, wj) && comp_method_vis_in_chain(c, k, name) == SP_VIS_PUBLIC)
       ans = 1;
   }
@@ -6132,9 +6150,20 @@ static int mixin_reaches(Compiler *c, int k, int what, const char *name) {
   const ClassInfo *ci = &c->classes[k];
   /* a class with no includes answers by its own flags, with no set */
   if (!ci->nincluded_mods && (what != MX_ANSWERS || !ci->nprepended_mods)) return mixin_here(ci, what, name);
+  /* (Comparable is asked of a whole chain at each call of an operator: kept until an include is recorded) */
+  if (what == MX_CMP) {
+    if (c->cmp_reach_n != c->nclasses || c->cmp_reach_gen != c->mixin_gen) {
+      c->cmp_reach = sp_xrealloc(c->cmp_reach, (size_t)c->nclasses);
+      memset(c->cmp_reach, -1, (size_t)c->nclasses);
+      c->cmp_reach_n = c->nclasses;
+      c->cmp_reach_gen = c->mixin_gen;
+    }
+    if (c->cmp_reach[k] >= 0) return c->cmp_reach[k];
+  }
   unsigned char *seen = sp_xcalloc((size_t)c->nclasses, 1);
   int r = mixin_reaches_from(c, k, what, name, seen);
   free(seen);
+  if (what == MX_CMP) c->cmp_reach[k] = (signed char)r;
   return r;
 }
 static int mixin_level_walk_from(Compiler *c, int id, int k, const char *name, int own_enum, int comparable, unsigned char *seen) {
@@ -6227,6 +6256,60 @@ int comp_enum_answers_first(Compiler *c, int id, int cid, const char *name) {
 }
 int comp_comparable_answers_first(Compiler *c, int id, int cid, const char *name) {
   return mixin_answers_first(c, id, cid, name, 1);
+}
+/* Is class a a superclass of class k, k itself left out? */
+static int class_above(Compiler *c, int a, int k) {
+  for (int n = 0; k >= 0 && k < c->nclasses && n < c->nclasses && k != c->classes[k].parent; n++)
+    if ((k = c->classes[k].parent) == a) return a >= 0;
+  return 0;
+}
+/* See compiler.h. */
+int comp_comparable_precedes(Compiler *c, int id, int cid, const char *name) {
+  if (cid < 0 || cid >= c->nclasses || !is_comparable_module_method(name)) return 0;
+  if (id >= 0 && nt_kind(c->nt, id) == NK_CallNode && nt_ref(c->nt, id, "receiver") < 0) return 0;
+  /* the class whose method the tables find, and whose visibility word */
+  int def = -1, rd = -1, word = -1;
+  mtab_enter(c);
+  if (comp_method_in_chain(c, cid, name, &def) < 0) def = -1;
+  if (comp_reader_in_chain(c, cid, name, &rd) && (def < 0 || class_above(c, def, rd))) def = rd;
+  if (def >= 0 && comp_method_vis_declared(c, cid, name, &word) == SP_VIS_PUBLIC) word = -1;
+  mtab_leave(c);
+  if (def < 0) return 0;
+  /* the topmost class that brings Comparable: an include below it is a no-op */
+  int top = -1;
+  for (int k = cid, n = 0; k >= 0 && k < c->nclasses && n < c->nclasses; k = c->classes[k].parent, n++) {
+    if (c->classes[k].cmp_unplaced) return 0;
+    if (mixin_reaches(c, k, MX_CMP, NULL)) top = k;
+    if ((k == def && top < 0) || k == c->classes[k].parent) break;
+  }
+  if (top < 0) return 0;
+  static const int roots[] = { CORE_OBJECT, CORE_KERNEL };
+  for (int u = 0; u < 2; u++) {
+    int r = comp_core_class(c, roots[u]);
+    if (r >= 0 && r != top && comp_comparable_reaches(c, r)) return 0;
+  }
+  /* a method or word below top comes first, one above it (`private :between?` in a superclass) after; at top the
+     includes' order tells */
+  if (word >= 0 && !class_above(c, word, top)) return 0;
+  return def == top ? mixin_level_walk(c, id, top, name, 1, 1) == 2 : class_above(c, def, top);
+}
+/* See compiler.h. */
+int comp_comparable_closed(Compiler *c, int cid, const char *name) {
+  int top = -1, word = -1, vis;
+  for (int k = cid, n = 0; k >= 0 && k < c->nclasses && n < c->nclasses; k = c->classes[k].parent, n++) {
+    if (mixin_reaches(c, k, MX_CMP, NULL)) top = k;
+    if (k == c->classes[k].parent) break;
+  }
+  mtab_enter(c);
+  vis = comp_method_vis_declared(c, cid, name, &word);
+  mtab_leave(c);
+  for (int k = cid, n = 0; k >= 0 && k < c->nclasses && n < c->nclasses; k = c->classes[k].parent, n++) {
+    int undef = name_list_has(c->classes[k].undefs, c->classes[k].nundefs, name);
+    if (undef || (vis != SP_VIS_PUBLIC && k == word))
+      return !elab_closed_early(c, k, name) ? 0 : undef ? SP_VIS_PUBLIC + 1 : vis + 1;
+    if (k == top || k == c->classes[k].parent) break;
+  }
+  return 0;
 }
 /* Enumerable reaches class cid through it or a superclass: a subclass of a
    class that includes it (Journey's Cat < Binary < Node) answers its

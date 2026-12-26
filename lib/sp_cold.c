@@ -2149,6 +2149,23 @@ sp_RbVal sp_process_rlim_const(int k) {
 #endif
   return sp_rlimit_box(RLIM_INFINITY);
 }
+/* IO::SEEK_DATA (0) and SEEK_HOLE (1), and whether this system has them */
+int sp_File_seek_defined(int hole) {
+  (void)hole;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  return 1;
+#else
+  return 0;
+#endif
+}
+sp_int sp_File_seek_const(int hole) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  return hole ? SEEK_HOLE : SEEK_DATA;
+#else
+  sp_raise_cls("NameError", hole ? "uninitialized constant IO::SEEK_HOLE" : "uninitialized constant IO::SEEK_DATA");
+  return 0;
+#endif
+}
 int sp_process_rlim_defined(int k) {
 #ifdef RLIM_SAVED_MAX
   (void)k;
@@ -4325,11 +4342,18 @@ sp_RbVal sp_File_ungetc(sp_File *f, sp_RbVal v) {
 }
 sp_int sp_File_sysseek(sp_File *f, sp_int off, sp_int whence) {
   SP_IO_OPEN(f);
-  int w = (whence == 0) ? SEEK_SET : (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END :
-#ifdef SEEK_DATA
-          (whence == 3) ? SEEK_DATA : (whence == 4) ? SEEK_HOLE :
+  int w = (whence == 0) ? SEEK_SET : (whence == 1) ? SEEK_CUR : (whence == 2) ? SEEK_END : -1;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+  if (whence == SEEK_DATA || whence == SEEK_HOLE) {
+    sp_io_write_settle(f);
+    int fd = sp_io_fd_use(f);
+    off_t at = lseek(fd, (off_t)off, (int)whence);
+    sp_io_fd_unuse(f);
+    if (at < 0) sp_io_raise_path_errno(f, "rb_io_sysseek");
+    off = (sp_int)at;
+    w = SEEK_SET;
+  }
 #endif
-          -1;
   if (w == -1) { errno = EINVAL; sp_io_raise_path_errno(f, "rb_io_sysseek"); }
   if (sp_io_seek(f, (off_t)off, w) != 0) sp_io_raise_path_errno(f, "rb_io_sysseek");
   return sp_File_tell(f);   /* (with a use of the stream) */
@@ -5603,12 +5627,13 @@ sp_Enumerator *sp_Enumerator_clone(sp_Enumerator *e) {SP_GC_ROOT(e);
 /* find(ifnone)'s Enumerator: a new one over what the receiver's each
    answered, from its start and with no size. The answered one may be an
    object the program holds, so it is left as it is. */
-sp_Enumerator *sp_enum_sizeless_copy(sp_Enumerator *e) {SP_GC_ROOT(e);
+sp_Enumerator *sp_enum_sizeless_copy(sp_Enumerator *e, sp_RbVal ifnone) {SP_GC_ROOT(e); SP_GC_ROOT_RBVAL(ifnone);
   if (!e) return e;
   sp_Enumerator *d = sp_Enumerator_dup(e);
   d->frozen = FALSE; d->size_nil = TRUE; d->cursor = 0; d->peeked = FALSE;
   d->fib = NULL; d->gen_finished = FALSE; d->gen_result = sp_box_nil();
   d->feed = sp_box_nil(); d->has_feed = FALSE;
+  d->has_ifnone = TRUE; d->ifnone = ifnone;
   return d;
 }
 /* Public dup clears frozen state; internal walkers keep raw copies. */
@@ -5648,6 +5673,7 @@ void sp_Enumerator_scan(void *p) {
   if (e->walk_buf) sp_gc_mark(e->walk_buf);
   if (e->walk_of) sp_gc_mark(e->walk_of);
   if (e->insp_meth) { sp_mark_rbval(e->insp_src); sp_mark_rbval(e->insp_arg); }
+  if (e->has_ifnone) sp_mark_rbval(e->ifnone);
 }
 sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth) { sp_gc_wb((void*)e);
   e->source = src;

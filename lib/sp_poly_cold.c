@@ -8687,6 +8687,16 @@ sp_RbVal sp_poly_binop_bad(const char *op, sp_RbVal recv, sp_RbVal arg) { recv =
     sp_RbVal _r = sp_user_binop_hook(op, recv, arg, &_h);
     if (_h) return _r;
   }
+  /* an operator Comparable answers, which no arm of the hook names (`objs.inject(op)`); one the class closes has an arm,
+     which raises */
+  if (sp_poly_is_user_obj(recv) && sp_obj_comparable_hook && sp_obj_comparable_hook(recv.cls_id)) {
+    if (!strcmp(op, "==")) return sp_box_bool(sp_poly_eq(recv, arg));
+    int less = op[0] == '<', or_equal = op[0] && op[1] == '=';
+    if ((less || op[0] == '>') && !op[1 + or_equal]) {
+      sp_int order = sp_poly_cmp_ck(recv, arg);
+      return sp_box_bool(order == 0 ? or_equal : less ? order < 0 : order > 0);
+    }
+  }
   /* a Time or Range whose reopening defines the operator, once:
      the builtin it captured runs inside and comes back here (SP_POLY_RECUR_BHOOK) */
   if (recv.tag == SP_TAG_OBJ && sp_user_binop_hook &&
@@ -11069,6 +11079,7 @@ sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
   sp_RbVal feed = sp_box_nil(), out = sp_box_nil(), r = sp_box_nil();
   SP_GC_ROOT_RBVAL(feed); SP_GC_ROOT_RBVAL(out); SP_GC_ROOT_RBVAL(r);
   sp_int cursor = 0;
+  volatile sp_bool hit = FALSE;   /* find(ifnone)'s: the block picked an element */
   const char *ecls = NULL, *emsg = NULL; void *eobj = NULL; int excf = 0;
   SP_GC_ROOT_STR(emsg); SP_GC_ROOT(eobj);
   sp_exc_check_depth();
@@ -11086,6 +11097,7 @@ sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
         feed = _sp_proc_poly_ret;
       }
       else feed = sp_penum_call1(blk, sp_yielded_first(pair, out));
+      if (e->has_ifnone && sp_poly_truthy(feed)) { hit = TRUE; r = out; break; }
     }
     sp_exc_top--;
   }
@@ -11105,6 +11117,7 @@ sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
   sp_enum_run_close(run, fiber);
   if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
   if (excf) { sp_pending_exc_obj = eobj; sp_raise_cls(ecls, emsg); }
+  if (e->has_ifnone) return hit ? r : sp_poly_callable_call(e->ifnone, 0, NULL);
   if (!run || !run->gen) r = sp_enum_walk_result(run);
   return r;
 }
@@ -19230,6 +19243,7 @@ void sp_big_step_cap_scan(void *p) {
 
 sp_RbVal sp_enum_walk_result(sp_Enumerator *e) {
   if (!e) return sp_box_nil();
+  if (e->has_ifnone) sp_raise_cls("NotImplementedError", "the value of a walk over a stored find enumerator");
   /* an enumerator of a method that answers by the block's values (a stored
      `a.reject`, `h.map`) does not answer its collection: the walk here
      keeps no block values, so say so rather than hand back the source */
@@ -19378,6 +19392,7 @@ int sp_enum_collector_op(sp_RbVal v) {
   if (!(v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p)) return -1;
   const sp_Enumerator *e = (const sp_Enumerator *)v.v.p;
   const char *m = e->meth;
+  if (e->has_ifnone) return SP_ENUM_FIND_IFNONE_OP;
   /* a generator (`Enumerator.new { |y| y.yield(v) }`, a blockless
      take_while): y.yield answers what the block answers for v, and each
      the body's value, which the inline walk feeding y.yield nil does not
@@ -25438,7 +25453,8 @@ sp_RbVal sp_poly_enum_proc_add(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVal (*a
   int pair = sp_poly_yields_pair(recv);
   if (recv.tag == SP_TAG_OBJ && recv.cls_id == SP_BUILTIN_ENUMERATOR) {
     /* a generator's each hands the block's value back to its y.yield */
-    if (op == SP_PENUM_EACH && blk && sp_enum_collector_op(recv) == SP_ENUM_GEN_OP)
+    int each_op = op == SP_PENUM_EACH && blk ? sp_enum_collector_op(recv) : -1;
+    if (each_op == SP_ENUM_GEN_OP || each_op == SP_ENUM_FIND_IFNONE_OP)
       return sp_enum_gen_each((sp_Enumerator *)recv.v.p, blk);
     first_of_pair = sp_poly_yields_pair(recv) && blk && blk->arity == 1 &&
       (op == SP_PENUM_MAP || op == SP_PENUM_FIND_INDEX || op == SP_PENUM_COUNT ||
@@ -26190,6 +26206,10 @@ sp_bool sp_poly_lacks_builtin_method(sp_RbVal v, const char *m) {
   /* a boxed exception lacks a class-gated accessor (KeyError#key, LoadError#path)
      that its class does not define */
   if (m && v.tag == SP_TAG_OBJ && v.v.p && v.cls_id == SP_BUILTIN_EXCEPTION && sp_exc_acc_gated_name(m))
+    return !sp_poly_responds_builtin(v, m);
+  /* a boxed exception, and a plain Object (Object.new), whose surfaces hold
+     every name of CRuby's too (Exception's and Kernel's, public and private) */
+  if (m && v.tag == SP_TAG_OBJ && v.v.p && (v.cls_id == SP_BUILTIN_EXCEPTION || v.cls_id == SP_BUILTIN_OBJECT))
     return !sp_poly_responds_builtin(v, m);
   const char *cn = sp_poly_class_name(v);
   if (!m || !cn || !sp_str_in_list(cn, known)) return 0;
