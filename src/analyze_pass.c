@@ -20260,10 +20260,53 @@ static int wbp_array(Compiler *c, int v, int how, void *ctx) {
   if (how == BV_WHOLE) return widen_boxed_array_sources(c, v, x->elem, x->depth + 1);
   return wbp_elem(c, v, how == BV_ELEM ? BV_WHOLE : BV_ELEM, ctx);
 }
+/* 1 when the calls that run holder's block or literal are not all in sight of block_param_values: a proc or
+   lambda literal read where no call shows (proc_literal_calls_in_sight), or a call's block a method of the
+   program takes as its `&block`, which it may keep and run anywhere */
+static int bp_holder_out_of_sight(Compiler *c, int holder) {
+  const NodeTable *nt = c->nt;
+  if (nt_kind(nt, holder) == NK_LambdaNode || is_proc_create(c, holder)) return !proc_literal_calls_in_sight(c, holder);
+  if (nt_kind(nt, holder) != NK_CallNode) return 0;
+  int targets[CPT_MAX], n = cplan_entries(c, holder, targets, CPT_MAX);
+  for (int i = 0; i < n; i++)
+    if (targets[i] >= 0 && targets[i] < c->nscopes && c->scopes[targets[i]].blk_param) return 1;
+  return 0;
+}
+/* #10058's rule where a block's or a literal's runs are out of sight (bp_holder_out_of_sight): the arrays a call
+   running a Proc (`f.call(a)`, `f[a]`, `f.yield(a)` on a Proc, a curried one or a boxed value that may be a Proc) hands in the
+   parameter's place are the general Array where they are built, as the arrays any path inference does not
+   follow are. Which Proc a call runs is not followed: every such call hands it. */
+static int widen_unseen_proc_call_args(Compiler *c, Scope *sc, const char *nm, TyKind elem, int depth) {
+  const NodeTable *nt = c->nt;
+  int si = (int)(sc - c->scopes), pos[8], np = 0, ch = 0;
+  for (int e = bp_ix_first(c, nm, si); e >= 0 && np < 8; e = bp_ix.next[e]) {
+    if (bp_ix.scope[e] != si || bp_ix.pos[e] == BLOCK_REST || !sp_streq(bp_ix.name[e], nm)) continue;
+    if (!bp_holder_out_of_sight(c, bp_ix.call[e])) continue;
+    int seen = 0;
+    for (int i = 0; i < np; i++) seen |= pos[i] == bp_ix.pos[e];
+    if (!seen) pos[np++] = bp_ix.pos[e];
+  }
+  static const char *const runs[] = { "call", "[]", "yield" };
+  for (int q = 0; q < 3 && np; q++)
+    for (int u = an_calls_named_first(c, runs[q]); u >= 0; u = an_calls_named_next(u)) {
+      int r = nt_ref(nt, u, "receiver");
+      if (r < 0 || !sp_streq(nt_str(nt, u, "name"), runs[q])) continue;
+      TyKind rt = infer_type(c, r);
+      if (rt != TY_PROC && rt != TY_CURRY && (rt != TY_POLY || !cls_fact_may_hold_builtin(c, r, CORE_PROC))) continue;
+      int ac = 0; const int *av = nt_call_args(nt, u, &ac);
+      for (int i = 0; i < np; i++) {
+        int splat = 0;
+        for (int k = 0; k <= pos[i] && k < ac; k++) splat |= nt_kind(nt, av[k]) == NK_SplatNode;
+        if (!splat && pos[i] < ac) ch |= widen_boxed_array_sources(c, av[pos[i]], elem, depth + 1);
+      }
+    }
+  return ch;
+}
 static int widen_block_param_arrays(Compiler *c, Scope *sc, const char *nm, TyKind elem, int depth) {
   if (depth > 6) return 0;
   WbpCtx x = { elem, depth };
-  return block_param_index_values(c, sc, nm, 0, ELEM_ANY, wbp_array, &x);
+  return block_param_index_values(c, sc, nm, 0, ELEM_ANY, wbp_array, &x) |
+         widen_unseen_proc_call_args(c, sc, nm, elem, depth);
 }
 /* The Hashes that bind boxed block parameter nm, written as a Hash
    (`proc { |t| t[:k] = 2 }`): each takes the key and the value, as a
