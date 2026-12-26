@@ -177,6 +177,7 @@ int writers_change_param(Compiler *c, int id);
 /* ivar_set_kind and ivar_order, the analysis's answers read here, are declared in compiler.h */
 int *ivar_listing_order_new(Compiler *c, int cid, int *n); /* malloc'd; the caller frees */
 void emit_ivar_order_open(Compiler *c, int cid, const char *obj, Buf *b);
+int ivar_order_fns_emitted(Compiler *c, int cid);   /* does ranked class cid get sp_X_ivar_order and sp_X_ivar_renumber */
 void emit_ivar_order_close(Buf *b);
 void emit_ivar_list_fill(Compiler *c, int k, const char *obj, const char *arr, int create, Buf *b);
 void emit_ivar_list_fill_declared(Compiler *c, int k, const char *obj, const char *arr, int create, Buf *b);
@@ -1433,6 +1434,10 @@ int class_mixes_in(Compiler *c, int cid, int mod, int depth);
 int class_mixin_set(Compiler *c, int cid, int **out, int *cap);
 /* Is x one of v[0..n)? */
 int mixin_set_has(const int *v, int n, int x);
+/* The call id of name on recv, typed as object class rt, dispatched on the class recv has at run time: 1 where only a
+   subclass answers the name (cplan_subclass_dispatch); 0, with nothing written, where none does or it is dispatched so
+   already */
+int emit_subclass_dispatch(Compiler *c, int id, int recv, TyKind rt, const char *name, Buf *b);
 int class_is_comparable(Compiler *c, int cid);
 void emit_visible_cls_id(Compiler *c, int ci, const char *obj, const char *id, int masq, Buf *b);
 int obj_default_name(Compiler *c, int ci, const char *obj, char *name, size_t nn, char *arg, size_t na);
@@ -2643,6 +2648,8 @@ int builtin_reopen_includes_module(Compiler *c, int mod);
    Class's. 1 also where the record cannot place a mixin; 2 where only a mixin into Class under a condition places it. */
 int module_on_class_object_path(Compiler *c, int mod, int object_own, int module_recv);
 int module_has_guarded_mixin(Compiler *c, int mod);
+int class_module_guarded(Compiler *c, int k, int mod);
+int emit_anc_forms(Compiler *c, int mod, int (*emit)(Compiler *, void *, Buf *), void *ud, Buf *b, int *wrote);
 int class_is_builtin_module_reopen(Compiler *c, int cid);
 int class_is_builtin_class_reopen(Compiler *c, int cid);
 void emit_method_call(Compiler *c, int id, Buf *b);

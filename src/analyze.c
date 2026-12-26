@@ -7465,8 +7465,15 @@ static void synth_enum_to_a(Compiler *c) {
     int ycount = -1, ymixed = 0;
     RangeEachVersions versions;
     cplan_range_each_versions(c, cls[k], &versions);
-    for (int v = 0; v < (versions.n ? versions.n : 1); v++) {
-      int esi = versions.n ? versions.arms[v].scope : call_target(c, -1, cls[k], "each", CT_OWN | CT_SHARED, NULL);
+    int *escopes = NULL, nescopes = 0;
+    if (versions.n) {
+      escopes = sp_xmalloc((size_t)versions.n * sizeof *escopes);
+      for (int v = 0; v < versions.n; v++) escopes[nescopes++] = versions.arms[v].scope;
+    } else {
+      nescopes = cplan_each_yield_scopes(c, cls[k], &escopes);
+    }
+    for (int v = 0; v < nescopes; v++) {
+      int esi = escopes[v];
       if (esi >= 0)
         NT_FOREACH_KIND(nt, NK_YieldNode, nid) {
           if (c->nscope[nid] != esi) continue;
@@ -7474,7 +7481,7 @@ static void synth_enum_to_a(Compiler *c) {
           int yn2 = 0;
           const int *yav = ya >= 0 ? nt_arr(nt, ya, "arguments", &yn2) : NULL;
           if (nt_argv_has_splat(nt, yav, yn2)) ysplat = 1;
-          if (versions.n && ymany && yn2 != yarity) ysplat = 1;
+          if ((versions.n || nescopes > 1) && ymany && yn2 != yarity) ysplat = 1;
           if (ycount >= 0 && yn2 != ycount) ymixed = 1;
           ycount = yn2;
           if (yn2 >= 2) ymany = 1; else yone = 1;
@@ -7498,7 +7505,7 @@ static void synth_enum_to_a(Compiler *c) {
           int cn2 = 0;
           const int *cav = ca2 >= 0 ? nt_arr(nt, ca2, "arguments", &cn2) : NULL;
           if (nt_argv_has_splat(nt, cav, cn2)) ysplat = 1;
-          if (versions.n && ymany && cn2 != yarity) ysplat = 1;
+          if ((versions.n || nescopes > 1) && ymany && cn2 != yarity) ysplat = 1;
           if (ycount >= 0 && cn2 != ycount) ymixed = 1;
           ycount = cn2;
           if (cn2 >= 2) ymany = 1; else yone = 1;
@@ -7506,6 +7513,7 @@ static void synth_enum_to_a(Compiler *c) {
         }
       }
     }
+    free(escopes);
     if (yarity > 8) yarity = 8;
     c->classes[cls[k]].enum_yield_arity = yarity;
     int packed = ysplat || (ymany && (yone || ymixed)) || (ymixed && yone) || mm_each;
@@ -12032,6 +12040,39 @@ static int bam_bool_def_unfit(Compiler *c, int recv, const char *sym, int rd) {
 }
 
 static int ts_arg_may_nil(Compiler *c, int a);
+/* The module of a guarded include's copy rd of sym in a builtin class (cplan_guarded_include_module); -1 where rd
+   is no such copy */
+static int bam_guarded_copy_module(Compiler *c, int rd, const char *sym) {
+  return cplan_guarded_include_module(c, c->scopes[rd].class_id, sym);
+}
+/* A capture id of sym on a builtin value whose class has it only from such a copy rd: CRuby's NameError where the
+   include has not run. The capture becomes `(K.include?(M) || raise(NameError, ...); capture)`, the capture made on
+   its next round as an ordinary one; 0 where rd is no such copy or the capture is that one */
+static int bam_guarded_copy_capture(Compiler *c, int id, int rd, const char *sym) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int k = c->scopes[rd].class_id, mod = nt_int(nt, id, "bam_guard_done", 0) ? -1 : bam_guarded_copy_module(c, rd, sym);
+  if (mod < 0) return 0;
+  const char *kn = class_ruby_name(c, k) ? class_ruby_name(c, k) : c->classes[k].name;
+  const char *mn = class_ruby_name(c, mod) ? class_ruby_name(c, mod) : c->classes[mod].name;
+  if (!kn || !mn) return 0;
+  int base = nt->count, fb = bo_shallow_copy(nt, id);
+  if (fb < 0) return 0;
+  nt_node_set_int(nt, fb, "bam_guard_done", 1);
+  char msg[256];
+  snprintf(msg, sizeof msg, "undefined method '%s' for class '%s'", sym, kn);
+  int ra[2] = { te_const(nt, "NameError"), nt_new_str_like(nt, -1, msg) };
+  int rargs = nt_new_node(nt, "ArgumentsNode");
+  nt_node_set_arr(nt, rargs, "arguments", ra, 2);
+  /* (`(K.include?(M) || raise(NameError, msg); capture)`: the Method's readers take the last statement) */
+  int test = nt_new_node(nt, "OrNode");
+  nt_node_set_ref(nt, test, "left", te_call(nt, te_class_test(nt, kn), "include?", te_args1(nt, te_class_test(nt, mn)), -1));
+  nt_node_set_ref(nt, test, "right", te_call(nt, -1, "raise", rargs, -1));
+  int body[2] = { test, fb };
+  nt_node_reset_keep_loc(nt, id, "ParenthesesNode");
+  nt_node_set_ref(nt, id, "body", ast_stmts(nt, body, 2));
+  comp_stamp_scope_from(c, base, id);
+  return 1;
+}
 static int desugar_builtin_method_obj(Compiler *c) {
   int rebound = 0;
   /* (a wrapper made in an earlier round takes its receiver as the type the receiver has now: a store through
@@ -12543,9 +12584,16 @@ static int desugar_builtin_method_obj(Compiler *c) {
         /* (a true-or-false receiver may be of either class: the def both of them meet) */
         int rd = cplan_builtin_reopen_def(c, id, rt != TY_BOOL ? bcls : bool_cls ? bool_cls : "TrueClass", sym, NULL);
         if (rt == TY_BOOL && !bool_cls && rd != cplan_builtin_reopen_def(c, id, "FalseClass", sym, NULL)) rd = -1;
-        if (rd >= 0 && nt_int(nt, id, "public_capture", 0) && !cplan_reopen_def_public(c, id, rd, sym)) rd = -1;
+        if (rd >= 0 && nt_int(nt, id, "public_capture", 0) && !cplan_reopen_def_public(c, id, rd, sym)) {
+          /* (a guarded include's copy, which the class may not have there: public where its module's is) */
+          int gm = bam_guarded_copy_module(c, rd, sym);
+          if (gm < 0 || cplan_method_vis(c, id, gm, sym, 0, NULL) != SP_VIS_PUBLIC) rd = -1;
+        }
         if (rd >= 0 && rt == TY_BOOL && bam_bool_def_unfit(c, recv, sym, rd)) rd = -1;
         if (rd < 0 && !bpriv) continue;
+        /* (a guarded include's copy, `class String; include M if c`: the capture raises CRuby's NameError where the
+           include has not run, bam_guarded_copy_capture) */
+        if (rd >= 0 && bam_guarded_copy_capture(c, id, rd, sym)) { changed = 1; continue; }
         if (rd >= 0) {
           reopen_def = 1;
           reopen_scope = rd;
@@ -12572,6 +12620,8 @@ static int desugar_builtin_method_obj(Compiler *c) {
       if (rt == TY_NIL && sub_bcls) owner_name = "NilClass";
       /* (a def the program gave TrueClass or FalseClass is that class's) */
       if (rt == TY_BOOL && reopen_def && !owner_name) owner_name = c->classes[c->scopes[reopen_scope].class_id].name;
+      /* (a guarded include's copy is its module's) */
+      if (reopen_def && owner_ci < 0) owner_ci = bam_guarded_copy_module(c, reopen_scope, sym);
       if (!owner_name && sub_bcls) owner_name = builtin_super_owner(bcls, sym, 0);
       /* (a private one, `Array.instance_method(:initialize)`: the class or module the private method facts
          name, and its arity) */
@@ -19274,9 +19324,7 @@ static int enum_root_split(Compiler *c, int id, DemrPass *ctx) {
     /* (a Range subclass's first with no count is its begin, and an Enumerator one makes is sized and shown by the
        Range) */
     if (!an_builtin_root_enum_each(c, k, qn) ||
-        (blk < 0 && an_range_sub_own_each(c, k) &&
-         ((an == 0 && sp_streq(qn, "first")) || srange_blockless_enum_name(qn) || is_each_window(qn) ||
-          sp_streq(qn, "each_with_index") || sp_streq(qn, "each_entry"))) ||
+        (blk < 0 && an_range_sub_own_each(c, k) && an == 0 && sp_streq(qn, "first")) ||
         call_target(c, id, k, to_each ? "__enum_to_a_args" : "__enum_to_a", CT_METHODS, NULL) < 0 ||
         !comp_enum_answers_first(c, id, k, qn) || !poly_recv_may_be(c, id, k)) continue;
     arms[narms++] = k;
@@ -32042,6 +32090,48 @@ static void mark_mixed_key_hash_locals(Compiler *c) {
   }
   g_hkb_wix = NULL;
   free(uses); mp_free(&uix); mp_free(&wix);
+}
+/* Marks value `v`, a Hash literal or a Hash.new, to be built as the general
+   Hash, and each literal it may be a copy of. */
+static void hash_value_widen(Compiler *c, int v) {
+  v = nt_paren_single(c->nt, v);
+  if (v < 0 || v >= c->node_cap) return;
+  if (nt_kind(c->nt, v) == NK_CallNode && an_empty_container_kind(c, v) == 2) {
+    comp_set_hash_want(c, v, TY_POLY_POLY_HASH);
+    return;
+  }
+  int srcs[32], ns = hash_literal_sources(c, v, srcs, 32);
+  for (int q = 0; q < ns; q++)
+    if (srcs[q] < c->node_cap) comp_set_hash_want(c, srcs[q], TY_POLY_POLY_HASH);
+}
+/* A Hash a storing Method is taken on (`h.method(:store)`, `@h.method(:[]=)`)
+   may be handed a key or a value of any class wherever that Method goes, and
+   the store its wrapper makes names no variable to widen: the general Hash,
+   from the start. */
+static void mark_method_stored_hashes(Compiler *c) {
+  if (!c->hash_want) return;
+  const NodeTable *nt = c->nt;
+  static const char *const stores[] = { "store", "[]=", "merge!", "update", "replace" };
+  for (int id = an_calls_named_first(c, "method"); id >= 0; id = an_calls_named_next(id)) {
+    if (nt_kind(nt, id) != NK_CallNode) continue;
+    int r = nt_paren_single(nt, nt_ref(nt, id, "receiver"));
+    const char *sym = r >= 0 ? method_sym_arg(c, id) : NULL;
+    int hit = 0;
+    for (size_t k = 0; sym && k < sizeof stores / sizeof stores[0]; k++) hit |= sp_streq(sym, stores[k]);
+    if (!hit) continue;
+    NodeKind rk = nt_kind(nt, r);
+    hash_value_widen(c, r);
+    if (rk != NK_LocalVariableReadNode && rk != NK_InstanceVariableReadNode) continue;
+    int iv = rk == NK_InstanceVariableReadNode;
+    const char *nm = nt_str(nt, r, "name");
+    const Scope *rs = comp_scope_of(c, r);
+    if (!nm || !rs) continue;
+    NT_FOREACH_KIND(nt, iv ? NK_InstanceVariableWriteNode : NK_LocalVariableWriteNode, w) {
+      const Scope *ws = comp_scope_of(c, w);
+      if (ws && sp_streq(nt_str(nt, w, "name"), nm) && (iv ? ws->class_id == rs->class_id : ws == rs))
+        hash_value_widen(c, nt_ref(nt, w, "value"));
+    }
+  }
 }
 
 /* A bare `{}` indexed or fetched with a statically-typed key takes the variant
@@ -58538,7 +58628,7 @@ static void an_phase_desugar_register(Compiler *c) {
   lower_run(c, &lc, LW_SOCKET_OPEN);               /* TCPSocket.send(:open, h, p), made an open just above */
   lower_run(c, &lc, LW_CLASS_VALUE_RECORD_BUILDERS);   /* v.define(:a) -> v.equal?(Data) ? Data.define(:a) : v.define(:a) */
   lower_run(c, &lc, LW_BODY_MIXIN_EACH);           /* LIST.each { |m| include m } in a class body -> include A; include B */
-  AN_STEP_V("desugar_mixin_args_split", desugar_mixin_args_split(c));   /* include A, B -> include B; include A, where a feature hook is defined */
+  AN_STEP_V("desugar_mixin_args_split", desugar_mixin_args_split(c));   /* include A, B -> include B; include A, where a mixin hook is defined */
   lower_run(c, &lc, LW_BODY_SEND_DECL);            /* send(:attr_accessor, :v) in a class body -> attr_accessor :v */
   lower_run(c, &lc, LW_BODY_CLASS_EXEC_ARGS);      /* class_exec(7) { |n| .. } in a class body -> class_eval do n = 7; .. end */
   /* class X < DelegateClass(C) -> class DelegateClass_C < ::Delegator (C's delegating methods); class X < it */
@@ -59247,6 +59337,7 @@ static void an_phase_class_structure(Compiler *c) {
      the node table with method lookups underneath. */
   comp_scope_index_set_frozen(1);
   AN_STEP_V("mark_mixed_key_hash_locals", mark_mixed_key_hash_locals(c));
+  AN_STEP_V("mark_method_stored_hashes", mark_method_stored_hashes(c));
   AN_STEP_V("mark_empty_hash_cmp_peers", mark_empty_hash_cmp_peers(c));
   g_eh_pre_infer = 1; comp_touch_global();   /* (a mode inference reads) */
   (void)mark_empty_hash_key_ctx(c);
@@ -60924,6 +61015,7 @@ static void an_fixpoint_pf_rounds(Compiler *c, int optimistic) {
     mmch |= AN_PASS("desugar_missing_cmethod_calls", desugar_missing_cmethod_calls(c)); /* K.m(a) no class method answers, K's own method_missing -> K.method_missing(:m, a) */
     mmch |= AN_PASS("desugar_missing_method_calls", desugar_missing_method_calls(c));   /* proxy.m(a) no method answers -> proxy.method_missing(:m, a) */
     mmch |= AN_PASS("desugar_missing_cvalue_calls", desugar_missing_cvalue_calls(c));   /* v.m(a) on Class values none answers, one with a class-side hook -> v.method_missing(:m, a) */
+    mmch |= AN_PASS("desugar_exc_missing_calls", desugar_exc_missing_calls(c));   /* e.m(a) no exception answers -> e.method_missing(:m, a) */
     ch |= mmch;
     if (mmch) AN_PASS_V("ie_rself_mark_mm_literals", ie_rself_mark_mm_literals(c));
     ch |= AN_PASS("desugar_nilable_object_nil_methods", desugar_nilable_object_nil_methods(c)); /* obj_or_nil.m nil answers itself -> (nil == r ? nil.m : r.m) */

@@ -1142,6 +1142,7 @@ typedef struct {
   char **xcm_vis_names;
   int  *xcm_vis_kinds;
   int nxcm_vis, cxcm_vis;
+  int *xcm_vis_ix, xcm_vis_ix_cap;   /* as vis_ix */
   /* class << self attr_accessor/reader/writer: singleton-level accessors
      stored in static globals (cst_<Class>_<field>), not in per-instance ivars */
   char **sg_readers;   /* singleton reader names */
@@ -1357,6 +1358,9 @@ typedef struct {
                           1 also marks a builtin Comparable superclass. */
   int cmp_prepended;    /* 1: direct prepend Comparable; 2: a prepended module
                           reaches it, behind that module's own methods. */
+  int cmp_unplaced;     /* the includes do not tell where Comparable stands for a call: it came by an include or
+                          prepend a call may run ahead of (a reopening's, or a module's that has it so), or from a
+                          builtin superclass, whose reopening's methods come first */
   int cmp_extended;     /* Comparable is on its singleton chain: `extend
                           Comparable` in a body, `include Comparable` in its
                           `class << self`, `K.extend(Comparable)` */
@@ -2045,6 +2049,7 @@ typedef struct {
   /* the program calls Kernel#Integer / Kernel#Float somewhere: codegen emits
      and installs the conversion bridge (sp_obj_conv_sw) only then, so a
      program that never converts an object carries no extra dispatch. */
+  int uses_exc_hooked;   /* a call asks EXC_HOOKED_CALL */
   int uses_kconv;
   int gen_comparable; /* program needs the boxed Comparable membership callback */
   /* the program has a `**` operand and defines #to_hash: the bridge carries
@@ -2212,6 +2217,9 @@ typedef struct {
      poly_ivar_set_reaches), built on first use and freed with the compiler */
   struct PivsFacts *pivs;
   unsigned mixin_gen;   /* bumped when a class records an include or a prepend */
+  signed char *cmp_reach;   /* by class, whether its own includes bring Comparable: -1 not asked (mixin_reaches) */
+  int cmp_reach_n;          /* its length, the classes there were */
+  unsigned cmp_reach_gen;   /* and the mixin_gen it was filled at */
   struct BuiltinGiven *builtin_given; /* the names the program gives to builtin scopes (analyze_util.c) */
   /* an ivar of a builtin value can be written (desugar_builtin_ivars): a
      reflective read, list or copy of an Array, a Hash or a Random asks the
@@ -2458,6 +2466,9 @@ typedef struct {
      `to` their count and then they are, 0 for a scope not asked yet;
      dropped with ver_memo */
   struct GuardMemo { int *at, nat, *to, nto, cto; } guard_memo, pos_memo, posv_memo, pnext_memo;   /* (call_plan.c: a late layer's runs, pos_runs_front; its versions, pos_versions; the position behind it, pos_next; each dropped when the scope index's generation, a scope's shape edit, a class's shape or mixin record, or the copies made, posv_ns, change (posv_key), and the first and last when the entries are made) */
+  /* the builtin's mixins a class reaches, by class and side (call_plan.c, other_builtin_mixins): at[2 * class + side] - 1
+     is where in `to` they are; of the record's histories, the constants and the classes it was made for */
+  struct OtherMixins { int *at, *to, n, cap, ncls; unsigned const_ver; unsigned long hgen; } other_mixins;
   /* a mixin pass's cell writes, recorded together at its end, and the 0
      seeds it puts ahead of a file's first statement, placed there together,
      one rebuild of each statement list (analyze_scope.c, cell_writes_flush) */
@@ -3728,6 +3739,17 @@ int        comp_is_own_reader(ClassInfo *ci, const char *name);
 /* id: the call whose name is asked of cid (-1: none) */
 int        comp_enum_answers_first(Compiler *c, int id, int cid, const char *name);
 int        comp_comparable_answers_first(Compiler *c, int id, int cid, const char *name);
+/* Is `name` one of Comparable's methods that class cid's lookup finds in Comparable ahead of the program's method
+   (`Kid < Base`, Kid includes Comparable, Base defines `<`)? By the include order alone, with no question of
+   call_target, which asks it. 0 where a method of the class or of a module it includes later comes first, where the
+   includes do not tell (cmp_unplaced), where every class has Comparable (Object includes it), where the class closes
+   the name itself (`private :clamp`), and for a receiverless call, whose Comparable method (`clamp(a, b)` in the
+   class's own method) no route of the compiler answers. */
+int        comp_comparable_precedes(Compiler *c, int id, int cid, const char *name);
+/* Does class cid, or one between it and the class that brings Comparable, close Comparable's method `name`? 0: no, or
+   by a word that a call may run ahead of (a reopening's); else 1 + the visibility its word gives it,
+   1 + SP_VIS_PUBLIC for an undef */
+int        comp_comparable_closed(Compiler *c, int cid, const char *name);
 int        comp_comparable_reaches(Compiler *c, int cid);
 int        comp_enum_reaches(Compiler *c, int cid);   /* Enumerable among its ancestors */
 int        comp_enum_prepended(Compiler *c, int cid);   /* Enumerable prepended by it or a superclass */
@@ -3738,6 +3760,11 @@ int        comp_cycle_object(Compiler *c, int recv);   /* the program object a c
 int        const_single_write(Compiler *c, const char *name);   /* analyze_scope.c */
 int        class_builtin_parent(Compiler *c, int cid);   /* codegen.c: the builtin class above the user chain of the class */
 int        class_is_exc_subclass(Compiler *c, int ci);   /* analyze.c */
+/* By class id, whether an exception of the class runs a method_missing of the program's for a name it lacks, and in
+   *other that of an exception none of the program's classes is above; *yields where such a hook yields. NULL where none
+   does. The caller frees it. (analyze_desugar.c) */
+unsigned char *exc_hooked_classes(Compiler *c, int *other, int *yields);
+#define EXC_HOOKED_CALL "__sp_exc_hooked?"   /* the call a desugar writes to ask it of a value */
 int        comp_plain_class(Compiler *c, int cid);    /* only Object's and Kernel's builtin methods behind the class: no core class or core module among its ancestors */
 int        comp_chain_includes_core(Compiler *c, int cid, const char *mod);   /* builtin module mod is among the class's ancestors */
 int        comp_const_path_on_math(Compiler *c, int par_id);   /* a path's parent is Math or a program class that includes it */

@@ -1263,6 +1263,7 @@ int desugar_object_definers(Compiler *c);
 int refuse_instance_eval_defs(Compiler *c);
 int desugar_user_send_others(Compiler *c);
 int desugar_method_missing_super(Compiler *c);
+int desugar_exc_missing_calls(Compiler *c);
 int desugar_ostruct_delete_field_block(Compiler *c);
 int desugar_super_method_missing(Compiler *c);
 int desugar_missing_cmethod_calls(Compiler *c);
@@ -1841,6 +1842,7 @@ int program_name_makers(Compiler *c, int **out);
    frees *out); their number. */
 int name_mention_nodes(Compiler *c, const char *nm, int **out);
 int pum_name_is_callback(const char *nm);   /* a name builtin code may call unspelled */
+int lr_name_makes_code(const char *name);   /* a builtin name that hands back code to run later (analyze_elab.c) */
 int sym_block_open(Compiler *c, int id);
 int sym_block_arms(Compiler *c, int id, const char *name, int by, int lo, int hi);
 int desugar_open_sym_block(Compiler *c);

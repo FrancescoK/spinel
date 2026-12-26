@@ -439,8 +439,11 @@ typedef enum { LR_INCLUDE, LR_EXTEND, LR_PREPEND, LR_SG_PREPEND } LrMixKind;   /
    is no point the call runs at. may: it may not run where its
    statement does (a body in a value in a rescued begin, behind a part
    that may raise, lr_nested_body), as a may LrDef of LR_MAY_IN;
-   elab_mixin_may reads it with the statement's. */
-typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may; int body; } LrMixin;
+   elab_mixin_may reads it with the statement's. asked: code that may ask
+   whether the class has the module, or call one of its methods on the
+   class's objects, runs ahead of it in the body that made the class
+   (lr_asked_settle). */
+typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may, asked; int body; } LrMixin;
 typedef enum { ELAB_GVAR, ELAB_MAIN_IVAR, ELAB_CONST } ElabVar;
 struct HostStep;
 /* ELAB_UNKNOWN for an unresolved receiver, ELAB_YES for possible shadowing on a resolved chain. */
@@ -578,6 +581,11 @@ int elab_word_meets_builtin(Compiler *c, int cls, const char *name, int node, in
 /* Has the load record recorded any LR_UNDEF entry for method `name`? O(1) presence filter so undef-only
    queries skip LoadPoint / chain work when `name` is never undefined in the program. */
 int elab_name_has_undef(const Compiler *c, const char *name);
+int elab_name_has_multi(const Compiler *c, const char *name);
+int elab_chain_has_unplaced(Compiler *c, int cls, const char *name);
+int elab_class_has_explicit_super(const Compiler *c, int cls);
+int elab_class_super_resolved(Compiler *c, int cls);
+int elab_super_is_unreopened_core(Compiler *c, int cls);
 typedef struct { char **v; int n, cap; char **cb; int ncb, ccb; } ElabMade;   /* the names class-body macros made, sorted */
 void elab_made_add(ElabMade *m, const char *name);
 int elab_made_has(const ElabMade *m, const char *name);
@@ -891,6 +899,8 @@ int elab_method_defs_only(Compiler *c, const char *name);
 int elab_module_has_method(Compiler *c, int mod, const char *nm);
 /* does class cls's own body undef or remove name */
 int elab_removes_name(Compiler *c, int cls, const char *name);
+/* Does class cls, or a module it includes or prepends, undef instance method name, wherever that runs? */
+int elab_class_undefs(Compiler *c, int cls, const char *name, unsigned char *memo);
 /* Can a module included or prepended by cls supply name through its chain? */
 int elab_mixin_has_method(Compiler *c, int cls, const char *name);
 /* Include the full superclass chain and implicit Object tail. */
@@ -1088,6 +1098,13 @@ int elab_mixin_may_not_run(const LrMixin *m);   /* under a condition, after one 
    body that did not make cls (a reopening, `K.include(M)`), which a query on cls itself (`K.ancestors`, `K < M`) can
    run ahead of with no object of cls */
 int elab_mixin_anc_late(Compiler *c, int cls, const LrMixin *m);
+/* Does a superclass of class cls surely have module mod, and its methods (elab_mixin_lost), where statement stmt runs?
+   asked: only where code ahead of an
+   include or prepend among the superclasses' may ask about it (LrMixin.asked) */
+int elab_super_mixed(Compiler *c, int cls, int mod, int stmt, int asked);
+/* Does class cls have module mod, by a mixin of its own or of a superclass, only by a prepend inside a prepended
+   module, whose methods the class gets no copy of? */
+int elab_mixin_lost(Compiler *c, int cls, int mod);
 /* Does the lookup of instance method nm on cls, from node, meet an include or prepend that may not run where its
    statement does (LrMixin.may: behind a part of its statement that may raise first) in a module that cls or a
    superclass mixes in, whose module brings nm, ahead of a def of the class that surely ran (lr_class_def_sure)? (One
@@ -1347,6 +1364,11 @@ int elab_history_first_unsure(Compiler *c, int cls, int sg, const char *name);
 /* class id (>= 0) whose cell write for version ev must be guarded by self's
    class (LrDef.multi), or -1 for an unconditional write */
 int elab_version_by_class(Compiler *c, const ElabVersion *ev);
+/* Does class cls undefine method name or give it a visibility in words of its own, each of which surely runs ahead of
+   every call on an object of cls? */
+int elab_closed_early(Compiler *c, int cls, const char *name);
+/* Is stmt a statement of the body that made class cls, with none ahead of it there that runs a call? */
+int class_body_starts_to(Compiler *c, int cls, int stmt);
 /* A direct definition in the class's original body, before the header
    or any earlier statement can run program code. */
 int elab_version_at_creation(Compiler *c, int cls, const ElabVersion *ev);

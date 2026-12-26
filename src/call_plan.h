@@ -449,6 +449,10 @@ typedef struct {
   int *missing, n, class_value;
   CplanCaptureVis *overrides;
   int root_vis, noverrides;
+  /* (the classes whose method of the name has cells, a version the run may not have made yet where the capture
+     runs: each class's cells, the respond_to? of the name reads them so, cplan_presence_cells; ncells of them) */
+  int *cell_cls, ncells;
+  struct CplanCells *cells;
 } CplanCaptureGuard;
 CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const char *sym);
 /* The method scope call `id` runs when it asks for `name`: on cls's
@@ -541,6 +545,10 @@ struct IcCall *call_node_implied_names(Compiler *c, int id, struct IcCall *buf, 
    literal first argument (a send of a send unwound); *used is the number
    of arguments the sends took. NULL when that name is computed or absent. */
 const char *call_sent_name(const NodeTable *nt, int id, int *used);
+/* The names a send's name argument v may be where every value it can answer is a Symbol or String literal
+   (`f ? :a : :b`: an if, unless or else of such, in parentheses or a statements list's last): at most cap of them
+   into out from out[n], their count, or -1 for any other argument */
+int sent_literal_names(const NodeTable *nt, int v, const char **out, int n, int cap);
 /* The method a reopened Random or Enumerator (rt) gives call id's receiver
    ahead of the builtin: public, and surely defined when the call runs; -1
    otherwise, where the call stays the builtin's arms' to answer. */
@@ -986,6 +994,10 @@ void ver_cells_settle(Compiler *c);
    (CallPlan.vis_cell): an Integer, SP_VIS_PRIVATE where the live version is private. NULL
    for a call with no guard, and for a cell no emitted code reads (ver_cells_settle) */
 const LocalVar *cplan_vis_cell_var(Compiler *c, const CallPlan *p);
+/* The global holding the version cell of the undef of `name` that class cls inherits from below class `above` (or makes
+   itself): the undef has run where it holds *n. NULL where there is none, where the method has another version there,
+   and for a cell no emitted code reads. */
+const LocalVar *cplan_undef_cell_var(Compiler *c, int cls, int above, const char *name, int *n);
 /* Does a module Object includes have a method `name` of its own, which answers a call on any object while a private
    top-level def of the name has not run? */
 int cplan_object_mixin_answers(Compiler *c, const char *name);
@@ -1855,6 +1867,7 @@ int *cplan_exc_block_targets(Compiler *c, int id, const char *name, int *n);
 /* May the super of s, a method of an exception class, reach a reopened builtin exception's method that takes a block? */
 int cplan_exc_super_takes_block(Compiler *c, const Scope *s);
 int cplan_exc_reopened(Compiler *c, const char *name, int skip);
+int cplan_exc_missing_name(Compiler *c, const char *name);
 int exc_subclass_defines(Compiler *c, const char *name);
 int exc_own_eq_name(Compiler *c, const char *name);
 int exc_own_object_call(Compiler *c, int id, const char *name);
@@ -3419,6 +3432,7 @@ int cplan_instance_target(Compiler *c, int id, int cls, const char *sym, MethodL
 typedef enum { CP_IM_ABSENT, CP_IM_UNDEF, CP_IM_UNTOLD, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_GUARD, CP_IM_BUILTIN, CP_IM_METHOD } CplanInstanceKind;
 /* In lookup order. A nonempty cell selects this arm at capture time.
    CP_IM_GUARD adds a required cell to the following builtin arm.
+   One without a cell ends the list: the method where no arm ahead of it was.
    An undef stops lookup, a remove falls through to the next owner.
    The first arm records whether falling off the chain reaches a builtin. */
 typedef struct {
@@ -3620,6 +3634,9 @@ int cplan_env_per_class_ok(Compiler *c, int id);
    protected 2, private 4), or 0 for an absent method. A null output asks
    only whether the selector decides the answer. */
 int cplan_guarded_presence(Compiler *c, int cls, const char *name, int own, CplanCells *out);
+/* The module of a conditional include of class k's, one that may not run, whose def of sym is the copy the class
+   has of it (`class String; include M if c`); -1 where there is none, or a prepend that may not run defines it too */
+int cplan_guarded_include_module(Compiler *c, int k, const char *sym);
 /* ...of class cls's class method name, where a mixin that may not have run brings it: the cells a reader with no site
    tests (the switch a respond_to? of a run-time name takes, emit_class_value_responds_helper), for the visibilities
    mask counts; 0 where none are to be read, and the table answers */
@@ -4344,6 +4361,7 @@ typedef struct {
   struct { int scope, value; } *arms;
 } RangeEachVersions;
 void cplan_range_each_versions(Compiler *c, int ci, RangeEachVersions *out);
+int cplan_each_yield_scopes(Compiler *c, int ci, int **out);
 int cplan_range_each_call(Compiler *c, const RangeEachVersions *plan, int call);
 int cplan_range_each_source(Compiler *c, int mi);
 int cplan_range_each_deferred(Compiler *c, int id);
