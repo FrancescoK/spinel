@@ -79676,6 +79676,17 @@ static int vwa_runtime_arg(const NodeTable *nt, int x) {
   return !cn || !(is_attr_name(cn) || is_define_method_name(cn) || is_alias_method_name(cn) ||
                   is_define_singleton_method_name(cn) || nt_ref(nt, x, "block") >= 0);
 }
+/* ...and the expression of a splat argument, `private *instance_methods(false).grep(/\An/)`: any but a literal Array
+   or a constant (desugar_visibility_names), a call with a block of its own (`.select { }`) too */
+static int vwa_runtime_splat_arg(const NodeTable *nt, int x) {
+  NodeKind k = nt_kind(nt, x);
+  if (k == NK_CallNode && nt_ref(nt, x, "block") >= 0) {
+    const char *cn = nt_str(nt, x, "name");
+    return cn && !(is_attr_name(cn) || is_define_method_name(cn) || is_alias_method_name(cn) ||
+                   is_define_singleton_method_name(cn));
+  }
+  return vwa_runtime_arg(nt, x);
+}
 /* A `when` of the case vwa_runtime_case builds for the name of def d, written to src */
 static void vwa_when_def(const NodeTable *nt, int d, const char *w, Buf *src) {
   const char *nm = nt_kind(nt, d) == NK_DefNode && nt_ref(nt, d, "receiver") < 0 ? nt_str(nt, d, "name") : NULL;
@@ -79726,9 +79737,80 @@ static int vwa_runtime_case(Compiler *c, const int *bb, int i, int word, int x, 
   nt_node_set_ref(nt, cs, "predicate", x);
   return cs;
 }
+/* ...and for a splat of a run-time value, `private *instance_methods(false).grep(/\An/)`: statements that test the
+   Array for each def ahead of it (word i of body bb), after one that raises where it holds a name none of them is.
+   Their count, written to out (at most cap), or 0. Their local is the body's (scope), named as its others are
+   (comp_name_locals) */
+static int vwa_runtime_splat(Compiler *c, int scope, const int *bb, int i, int word, int x, int serial, int *out, int cap) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  const char *w = nt_str(nt, word, "name");
+  Buf src = {0}, names = {0};
+  buf_printf(&src, "__sp_vwa%d = [*nil]\n", serial);
+  for (int j = 0; j < i; j++) {
+    int d = bb[j], dn = 0;
+    const int *dv = nt_kind(nt, d) == NK_CallNode && visibility_of_name(nt_str(nt, d, "name")) ? nt_call_args(nt, d, &dn) : NULL;
+    if (dn == 1) d = dv[0];   /* (`private def m`) */
+    const char *nm = nt_kind(nt, d) == NK_DefNode && nt_ref(nt, d, "receiver") < 0 ? nt_str(nt, d, "name") : NULL;
+    if (!nm || strchr(nm, '"') || strchr(nm, '\\')) continue;
+    buf_printf(&names, "%s:\"%s\", \"%s\"", names.p ? ", " : "", nm, nm);
+  }
+  buf_printf(&src, "Kernel.raise(NotImplementedError, \"%s of a method whose name is known only at run time "
+                   "(use a literal Symbol or String)\") unless (__sp_vwa%d - [%s]).empty?\n", w, serial, names.p ? names.p : "");
+  for (int j = 0; j < i; j++) {
+    int d = bb[j], dn = 0;
+    const int *dv = nt_kind(nt, d) == NK_CallNode && visibility_of_name(nt_str(nt, d, "name")) ? nt_call_args(nt, d, &dn) : NULL;
+    if (dn == 1) d = dv[0];
+    const char *nm = nt_kind(nt, d) == NK_DefNode && nt_ref(nt, d, "receiver") < 0 ? nt_str(nt, d, "name") : NULL;
+    if (!nm || strchr(nm, '"') || strchr(nm, '\\')) continue;
+    buf_printf(&src, "%s :\"%s\" if __sp_vwa%d.include?(:\"%s\") || __sp_vwa%d.include?(\"%s\")\n", w, nm, serial, nm, serial, nm);
+  }
+  free(names.p);
+  SnipFrame sf; memset(&sf, 0, sizeof sf); sf.line = 1;
+  NodeTable *tmp = sp_parse_snippet_in(src.p, &sf);
+  free(src.p);
+  if (!tmp) return 0;
+  int ss = nt_ref(tmp, tmp->root_id, "statements"), tn = 0;
+  const int *ts = ss >= 0 ? nt_arr(tmp, ss, "body", &tn) : NULL;
+  int from = nt->count, n = 0;
+  for (int k = 0; k < tn && n < cap; k++) {
+    int s = comp_import_subtree(c, tmp, ts[k]);
+    if (s < 0) break;
+    out[n++] = s;
+  }
+  nt_free(tmp);
+  if (n != tn || n < 2) return 0;
+  const char *slot = NULL;
+  for (int id = from; id < nt->count; id++) {
+    nt_copy_loc(nt, id, word);
+    if (nt_kind(nt, id) != NK_LocalVariableWriteNode && nt_kind(nt, id) != NK_LocalVariableReadNode) continue;
+    const char *wr = nt_str(nt, id, "name");
+    char *w = wr ? sp_xstrdup(wr) : NULL;
+    if (!w) continue;
+    slot = nt_slot_name(nt, w, comp_node_tag(c, scope));
+    nt_node_set_str(nt, id, "wname", w);
+    nt_node_set_str(nt, id, "name", slot);
+    nt_node_set_int(nt, id, "decl", scope);
+    free(w);
+  }
+  if (slot) {
+    int ln = 0;
+    const char *const *ls = nt_scope_locals(nt, scope, &ln);
+    const char **all = sp_xmalloc(sizeof *all * (size_t)(ln + 1));
+    for (int k = 0; k < ln; k++) all[k] = ls[k];
+    all[ln] = slot;
+    nt_scope_locals_set(nt, scope, all, ln + 1);
+    free(all);
+  }
+  /* (the first one's `[*nil]`: the splat takes the word's value) */
+  int arr = nt_ref(nt, out[0], "value"), en = 0;
+  const int *ev = arr >= 0 && nt_kind(nt, arr) == NK_ArrayNode ? nt_arr(nt, arr, "elements", &en) : NULL;
+  if (en != 1 || nt_kind(nt, ev[0]) != NK_SplatNode) return 0;
+  nt_node_set_ref(nt, ev[0], "expression", x);
+  return n;
+}
 int desugar_vis_word_args(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
-  int changed = 0, n0 = nt->count;
+  int changed = 0, n0 = nt->count, splats = 0;
   for (int d = 0; d < n0; d++) {
     NodeKind dk = nt_kind(nt, d);
     if (dk != NK_ClassNode && dk != NK_ModuleNode && dk != NK_SingletonClassNode) continue;
@@ -79811,6 +79893,26 @@ int desugar_vis_word_args(Compiler *c) {
         free(nb);
         bb = nt_arr(nt, body, "body", &bn);
         changed = 1;
+      }
+      else if (an == 1 && (sp_streq(w, "private") || sp_streq(w, "public") || sp_streq(w, "protected")) &&
+               nt_kind(nt, av[0]) == NK_SplatNode && nt_ref(nt, av[0], "expression") >= 0 &&
+               vwa_runtime_splat_arg(nt, nt_ref(nt, av[0], "expression"))) {
+        int ns = i + 2;
+        int *ss = sp_xmalloc(sizeof(int) * (size_t)ns);
+        int n = vwa_runtime_splat(c, d, bb, i, st, nt_ref(nt, av[0], "expression"), ++splats, ss, ns);
+        if (n > 0) {
+          int *nb = sp_xmalloc(sizeof(int) * (size_t)(bn + n - 1));
+          memcpy(nb, bb, sizeof(int) * (size_t)i);
+          memcpy(nb + i, ss, sizeof(int) * (size_t)n);
+          nt_node_reset_keep_loc(nt, st, "NilNode");   /* (the word it replaces: no pass that scans the table meets it) */
+          memcpy(nb + i + n, bb + i + 1, sizeof(int) * (size_t)(bn - i - 1));
+          nt_node_set_arr(nt, body, "body", nb, bn + n - 1);
+          free(nb);
+          bb = nt_arr(nt, body, "body", &bn);
+          i += n - 1;
+          changed = 1;
+        }
+        free(ss);
       }
     }
   }
