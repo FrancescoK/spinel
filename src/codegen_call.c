@@ -8897,7 +8897,11 @@ static void emit_poly_time_zone_shift(Compiler *c, const char *name, int recv, i
                                       const int *argv, const char *fn, int mutates, Buf *b) {
   int tv = ++g_tmp, ov = argc == 1 ? ++g_tmp : -1;
   buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b);
-  if (ov >= 0) { buf_printf(b, "; sp_RbVal _t%d = ", ov); emit_boxed(c, argv[0], b); }
+  buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d)", tv);
+  if (ov >= 0) {
+    buf_printf(b, "; sp_RbVal _t%d = ", ov); emit_boxed(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d)", ov);
+  }
   buf_printf(b, "; _t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_TIME ? ", tv, tv);
   char call[128];
   if (ov >= 0) snprintf(call, sizeof call, "%s%s((sp_Time *)_t%d.v.p, _t%d, 1)", fn, mutates ? "_bang" : "", tv, ov);
@@ -8936,7 +8940,7 @@ static int emit_poly_time_method(Compiler *c, int id, const char *name, int recv
   if (argc == 1 && is_iso8601_alias(name) && sp_feature_enabled("time")) {
     int tv = ++g_tmp, dv = ++g_tmp;
     buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b);
-    buf_printf(b, "; sp_int _t%d = ", dv); emit_int_expr(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_int _t%d = ", tv, dv); emit_int_expr(c, argv[0], b);
     buf_printf(b, "; _t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_TIME"
                   " ? sp_time_iso8601_frac((sp_Time *)_t%d.v.p, _t%d)"
                   " : (const char *)(sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)), NULL); })",
