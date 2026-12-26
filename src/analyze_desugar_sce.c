@@ -2097,6 +2097,12 @@ static int dmu_defines(const NodeTable *nt, int node, int want) {
       if (an != 1 || blk < 0 || nt_kind(nt, blk) != NK_BlockNode) return -1;
       if (want & DMU_DEFINES) n = 1;
     }
+    else if (nm && sp_streq(nm, "alias_method") && (want & DMU_DEFINES)) {
+      /* (the frame's own: `alias_method("convert_#{i}".to_sym, :convert_em)`) */
+      int args = nt_ref(nt, node, "arguments"), an = 0, recv = nt_ref(nt, node, "receiver");
+      if (args >= 0) (void)nt_arr(nt, args, "arguments", &an);
+      if ((recv < 0 || nt_kind(nt, recv) == NK_SelfNode) && an == 2 && nt_ref(nt, node, "block") < 0) n = 1;
+    }
     else if (nm && sp_streq(nm, "const_set") && (want & DMU_CONST_SETS)) {
       int args = nt_ref(nt, node, "arguments"), an = 0, recv = nt_ref(nt, node, "receiver");
       if (args >= 0) (void)nt_arr(nt, args, "arguments", &an);
@@ -2297,6 +2303,41 @@ static void dmu_fold_names(Compiler *c, int node) {
         }
         free(nm);
       }
+    }
+  }
+  /* an alias_method's two names, each a literal written in pieces, or such a
+     String turned to a Symbol (`"convert_#{"b"}".to_sym`): one Symbol each */
+  if (fn && sp_streq(fn, "alias_method") &&
+      (nt_ref(nt, node, "receiver") < 0 || nt_kind(nt, nt_ref(nt, node, "receiver")) == NK_SelfNode)) {
+    int args = nt_ref(nt, node, "arguments"), an = 0;
+    const int *av0 = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
+    int av[2] = { an >= 1 ? av0[0] : -1, an >= 2 ? av0[1] : -1 };
+    for (int i = 0; an == 2 && i < 2; i++) {
+      int v = av[i];
+      NodeKind k = nt_kind(nt, v);
+      if (k == NK_CallNode) {
+        const char *cn = nt_str(nt, v, "name");
+        int r = nt_ref(nt, v, "receiver"), ca = nt_ref(nt, v, "arguments"), cb = nt_ref(nt, v, "block");
+        if (!cn || !(sp_streq(cn, "to_sym") || sp_streq(cn, "intern")) || r < 0 || ca >= 0 || cb >= 0) continue;
+        NodeKind rk = nt_kind(nt, r);
+        if (rk != NK_StringNode && rk != NK_InterpolatedStringNode) continue;
+        /* (a program's own String#to_sym or #intern answers what it does) */
+        if (core_method_redefined(nt, "String", cn)) continue;
+        v = r;
+      }
+      else if (k != NK_InterpolatedStringNode && k != NK_InterpolatedSymbolNode) continue;
+      char *nm = dm_eval_name(c, v, NULL, -1);
+      if (!nm) continue;
+      int sym = nt_new_node(nt, "SymbolNode");
+      if (sym >= 0) {
+        nt_node_set_str(nt, sym, "value", nm);
+        nt_node_set_int(nt, sym, "node_line", nt_int(nt, av[i], "node_line", 0));
+        nt_node_set_int(nt, sym, "node_file", nt_int(nt, av[i], "node_file", 0));
+        nt_replace_child(nt, args, av[i], sym);
+        if (dmu_hook_name(nm)) dmu_runs_code = 1;
+        comp_grow_node_arrays(c);
+      }
+      free(nm);
     }
   }
   for (int j = 0; j < nt_num_refs(nt, node); j++) dmu_fold_names(c, nt_ref_at(nt, node, j));
