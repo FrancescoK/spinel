@@ -486,6 +486,7 @@ int an_rational_operand_own_conv(Compiler *c, TyKind t);   /* a Kernel#Rational 
 int an_rational_operand_conv_free(Compiler *c, TyKind t);   /* a Kernel#Rational operand no number that no program #to_r or #to_int reaches (analyze_infer.c) */
 /* Can the value of `node` be a Hash literal (a local's, a parameter's, a
    program method's, followed as a block argument's Symbols are)? */
+int psb_may_be_symbol(Compiler *c, int node);
 int psb_may_be_hash(Compiler *c, int node);
 int an_complex_operand_no_number(Compiler *c, TyKind t);   /* a Kernel#Complex operand that is no number (analyze_infer.c) */
 int an_complex_operand_object(Compiler *c, TyKind t);      /* a Kernel#Complex operand that is a program object (analyze_infer.c) */

@@ -5373,34 +5373,45 @@ static int emit_array_hash_literal_expr(Compiler *c, int id, Buf *b, const NodeT
         if (ek == NK_SplatNode) {
           /* [*arr] or [*range] -- expand into poly */
           int inner = nt_ref(nt, els[j], "expression");
+          if (inner < 0) {
+            Buf el; memset(&el, 0, sizeof el);
+            emit_splat_operand_array(c, els[j], &el);
+            emit_indent(g_pre, g_indent);
+            buf_printf(g_pre, "{ sp_PolyArray *_sa = %s; if (_sa) sp_PolyArray_append_all(_t%d, _sa); }\n",
+                       el.p ? el.p : "NULL", t);
+            free(el.p);
+            continue;
+          }
           if (is_empty_array_lit(nt, inner)) continue;
           Repr ir = repr_of(c, inner);
           TyKind it = ir.as_ty;
+          int use_boxed = !(ir.range == TY_FLOAT || ir.range == TY_INT || ir.range == TY_STRING ||
+                            ir.elem == TY_INT || ir.elem == TY_STRING || ir.elem == TY_FLOAT ||
+                            ir.elem == TY_POLY || ir.kind == RK_BOXED ||
+                            it == TY_MATCHDATA || it == TY_ENUMERATOR || it == TY_OBJ_RANGE ||
+                            it == TY_TIME_RANGE || it == TY_NIL);
+          if (use_boxed) {
+            Buf bx; memset(&bx, 0, sizeof bx); emit_boxed(c, inner, &bx);
+            emit_indent(g_pre, g_indent);
+            buf_printf(g_pre, "{ sp_RbVal _sv = %s; if (_sv.tag != SP_TAG_NIL) sp_PolyArray_push(_t%d, _sv); }\n",
+                       bx.p ? bx.p : "sp_box_nil()", t);
+            free(bx.p);
+            continue;
+          }
           Buf el; memset(&el, 0, sizeof el); emit_expr(c, inner, &el);
           const char *ep = el.p ? el.p : "NULL";
           emit_indent(g_pre, g_indent);
           if (ir.range == TY_FLOAT)
             buf_printf(g_pre, "sp_frange_iter_raise(%s, 1);\n", ep);
-          else if (ir.range == TY_INT || ir.range == TY_STRING) {
-            /* check if it's a string range (bounds are TY_STRING) */
-            int rn = nt_kind(nt, inner) == NK_RangeNode ? inner : -1;
-            int rlo = rn >= 0 ? nt_ref(nt, rn, "left") : -1;
-            int rhi = rn >= 0 ? nt_ref(nt, rn, "right") : -1;
-            /* the runtime tests the argument for truth; it has always been given Prism's bit */
-            int rexcl = nt_range_excl(nt, rn) ? NT_RANGE_EXCLUDE_END : 0;
-            if (rlo >= 0 && repr_as_ty(c, rlo) == TY_STRING) {
-              Buf lo_b; memset(&lo_b, 0, sizeof lo_b); emit_expr(c, rlo, &lo_b);
-              Buf hi_b; memset(&hi_b, 0, sizeof hi_b); emit_expr(c, rhi, &hi_b);
-              buf_printf(g_pre, "{ sp_StrArray *_sa = sp_StrArray_from_string_range(%s, %s, %d); if (_sa) for (sp_int _si = 0; _si < _sa->len; _si++) sp_PolyArray_push(_t%d, %s); }\n",
-                         lo_b.p ? lo_b.p : "NULL", hi_b.p ? hi_b.p : "NULL", rexcl, t, ONE_SA_BOX);
-              free(lo_b.p); free(hi_b.p);
-            }
-            else if (ir.range == TY_STRING)
-              /* a String Range held in a variable: its bounds are in the value */
-              buf_printf(g_pre, "{ sp_StrArray *_sa = sp_srange_to_a(%s); if (_sa) for (sp_int _si = 0; _si < _sa->len; _si++) sp_PolyArray_push(_t%d, %s); }\n", ep, t, ONE_SA_BOX);
-            else {
-              buf_printf(g_pre, "{ sp_Range _sr = %s; sp_range_to_a_check(_sr); sp_int _e = _sr.last+(_sr.excl?0:1); for (sp_int _si = _sr.first; _si < _e; _si++) sp_PolyArray_push(_t%d, sp_box_int(_si)); }\n", ep, t);
-            }
+          else if (ir.range == TY_STRING) {
+            int tsa = ++g_tmp;
+            buf_puts(g_pre, "{ ");
+            emit_root_ptrf(g_pre, "sp_StrArray", tsa, " ", "sp_srange_to_a(%s)", ep);
+            buf_printf(g_pre, "if (_t%d) for (sp_int _si = 0; _si < _t%d->len; _si++) sp_PolyArray_push(_t%d, %s_t%d->data[_si])); }\n",
+                       tsa, tsa, t, ONE_SA_BOXO, tsa);
+          }
+          else if (ir.range == TY_INT) {
+            buf_printf(g_pre, "{ sp_Range _sr = %s; sp_range_to_a_check(_sr); sp_int _e = _sr.last+(_sr.excl?0:1); for (sp_int _si = _sr.first; _si < _e; _si++) sp_PolyArray_push(_t%d, sp_box_int(_si)); }\n", ep, t);
           }
           else if (ir.elem == TY_INT) {
             /* an element that is nil (the array's nil bit) streams as nil */
@@ -5422,33 +5433,20 @@ static int emit_array_hash_literal_expr(Compiler *c, int id, Buf *b, const NodeT
                through sp_splat_to_array for their pairs, members or items, and
                so does a program object, or a String subclass's instance, when a
                class defines #to_a. */
-            buf_printf(g_pre, "{ sp_RbVal _sv = %s; if (_sv.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(_sv.cls_id) || _sv.cls_id == SP_BUILTIN_RANGE || _sv.cls_id == SP_BUILTIN_STR_RANGE || _sv.cls_id == SP_BUILTIN_FLOAT_RANGE || _sv.cls_id == SP_BUILTIN_OBJ_RANGE || _sv.cls_id == SP_BUILTIN_ENUMERATOR || _sv.cls_id == SP_BUILTIN_MATCHDATA || _sv.cls_id == SP_BUILTIN_TIME || _sv.cls_id == SP_BUILTIN_IO || _sv.cls_id == SP_BUILTIN_DIR || _sv.cls_id == SP_BUILTIN_ENV%s || ((_sv.cls_id == SP_BUILTIN_OBJECT || _sv.cls_id == SP_BUILTIN_BASIC_OBJECT) && _sv.v.p && ((sp_Object *)_sv.v.p)->singleton_to_a))) _sv = sp_splat_to_array(_sv); if (!sp_poly_nil_p(_sv)) sp_PolyArray_flatten_into_n(_t%d, _sv, 1); }\n",
+            buf_printf(g_pre, "{ sp_RbVal _sv = %s; if (_sv.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(_sv.cls_id) || _sv.cls_id == SP_BUILTIN_RANGE || _sv.cls_id == SP_BUILTIN_STR_RANGE || _sv.cls_id == SP_BUILTIN_FLOAT_RANGE || _sv.cls_id == SP_BUILTIN_OBJ_RANGE || _sv.cls_id == SP_BUILTIN_TIME_RANGE || _sv.cls_id == SP_BUILTIN_ENUMERATOR || _sv.cls_id == SP_BUILTIN_MATCHDATA || _sv.cls_id == SP_BUILTIN_TIME || _sv.cls_id == SP_BUILTIN_IO || _sv.cls_id == SP_BUILTIN_DIR || _sv.cls_id == SP_BUILTIN_ENV%s || ((_sv.cls_id == SP_BUILTIN_OBJECT || _sv.cls_id == SP_BUILTIN_BASIC_OBJECT) && _sv.v.p && ((sp_Object *)_sv.v.p)->singleton_to_a))) _sv = sp_splat_to_array(_sv); if (!sp_poly_nil_p(_sv)) sp_PolyArray_flatten_into_n(_t%d, _sv, 1); }\n",
                        ep, !obj_to_a_any(c, els[j], inner) ? ""
                            : program_has_arysub(c) ? " || _sv.cls_id >= 0 || sp_poly_is_str_subclass(_sv)" : " || _sv.cls_id >= 0", t);
-          /* (not pushed whole: `*md` is md.to_a, its match and its groups) */
-          else if (it == TY_MATCHDATA) {
-            Buf bx; memset(&bx, 0, sizeof bx); emit_boxed(c, inner, &bx);
-            buf_printf(g_pre, "sp_PolyArray_flatten_into_n(_t%d, sp_splat_to_array(%s), 1);\n", t, bx.p ? bx.p : "sp_box_nil()");
-            free(bx.p);
-          }
-          else if (it == TY_ENUMERATOR) {
-            /* an Enumerator spreads the items it yields */
-            Buf bx; memset(&bx, 0, sizeof bx); emit_boxed(c, inner, &bx);
-            buf_printf(g_pre, "sp_PolyArray_flatten_into_n(_t%d, sp_splat_to_array(%s), 1);\n", t, bx.p ? bx.p : "sp_box_nil()");
+          /* (not pushed whole: MatchData, Enumerator, and object/Time Ranges expand via sp_splat_to_array) */
+          else if (it == TY_MATCHDATA || it == TY_ENUMERATOR || it == TY_OBJ_RANGE || it == TY_TIME_RANGE) {
+            Buf bx; memset(&bx, 0, sizeof bx); emit_boxed_text(c, it, ep, &bx);
+            buf_printf(g_pre, "{ sp_RbVal _sv = sp_splat_to_array(%s); sp_PolyArray_flatten_into_n(_t%d, _sv, 1); }\n",
+                       bx.p ? bx.p : "sp_box_nil()", t);
             free(bx.p);
           }
           else if (it == TY_NIL)
             /* a statically-nil splat contributes nothing (`[*nil]` == []);
                a call answering it still runs */
             buf_printf(g_pre, "(void)(%s);\n", ep);
-          /* a nullable Integer or Float holding nil is that nil */
-          else if ((ty_is_int_or_float(it)) && repr_has_opt(c, inner)) {
-            Buf bx; memset(&bx, 0, sizeof bx); emit_boxed(c, inner, &bx);
-            buf_printf(g_pre, "{ sp_RbVal _sv = %s; if (_sv.tag != SP_TAG_NIL) sp_PolyArray_push(_t%d, _sv); }\n",
-                       bx.p ? bx.p : "sp_box_nil()", t);
-            free(bx.p);
-          }
-          else { Buf bx; memset(&bx, 0, sizeof bx); emit_boxed(c, inner, &bx); buf_printf(g_pre, "sp_PolyArray_push(_t%d, %s);\n", t, bx.p ? bx.p : "sp_box_nil()"); free(bx.p); }
           free(el.p);
         }
         else if (kwh_only_spreads(nt, els[j])) {
@@ -5498,28 +5496,31 @@ static int emit_array_hash_literal_expr(Compiler *c, int id, Buf *b, const NodeT
         if (is_empty_array_lit(nt, inner)) continue;
         Repr ir = repr_of(c, inner);
         TyKind it = ir.as_ty;
+        if (((it == TY_INT && sp_streq(k, "Int")) || (it == TY_FLOAT && sp_streq(k, "Float"))) &&
+            repr_has_opt(c, inner)) {
+          Buf ov; memset(&ov, 0, sizeof ov);
+          emit_oint_expr(c, inner, it, &ov);
+          emit_indent(g_pre, g_indent);
+          buf_printf(g_pre, "{ %s _sv = %s; if (!_sv.nil) sp_%sArray_push(_t%d, _sv.v); }\n",
+                     oint_ctype(it), ov.p ? ov.p : "", k, t);
+          free(ov.p);
+          continue;
+        }
         Buf el; memset(&el, 0, sizeof el); emit_expr(c, inner, &el);
         const char *ep = el.p ? el.p : "NULL";
         emit_indent(g_pre, g_indent);
         if (ir.range == TY_FLOAT)
           buf_printf(g_pre, "sp_frange_iter_raise(%s, 1);\n", ep);
-        else if (ir.range == TY_INT || ir.range == TY_STRING) {
-          int rn2 = nt_kind(nt, inner) == NK_RangeNode ? inner : -1;
-          int rlo2 = rn2 >= 0 ? nt_ref(nt, rn2, "left") : -1;
-          /* the argument is Prism's bit, as above */
-          int rexcl2 = nt_range_excl(nt, rn2) ? NT_RANGE_EXCLUDE_END : 0;
-          if (rlo2 >= 0 && repr_as_ty(c, rlo2) == TY_STRING) {
-            int rhi2 = nt_ref(nt, rn2, "right");
-            Buf lo2; memset(&lo2, 0, sizeof lo2); emit_expr(c, rlo2, &lo2);
-            Buf hi2; memset(&hi2, 0, sizeof hi2); emit_expr(c, rhi2, &hi2);
-            buf_printf(g_pre, "{ sp_StrArray *_sa = sp_StrArray_from_string_range(%s, %s, %d); if (_sa) for (sp_int _si = 0; _si < _sa->len; _si++) ",
-                       lo2.p ? lo2.p : "NULL", hi2.p ? hi2.p : "NULL", rexcl2);
-            emit_array_entry(g_pre, "Str", "push"); buf_printf(g_pre, "(_t%d, _sa->data[_si]); }\n", t);
-            free(lo2.p); free(hi2.p);
-          }
-          else {
-            buf_printf(g_pre, "{ sp_Range _sr = %s; sp_range_to_a_check(_sr); sp_int _e = _sr.last+(_sr.excl?0:1); for (sp_int _si = _sr.first; _si < _e; _si++) sp_%sArray_push(_t%d, _si); }\n", ep, k, t);
-          }
+        else if (ir.range == TY_STRING) {
+          int tsa = ++g_tmp;
+          buf_puts(g_pre, "{ ");
+          emit_root_ptrf(g_pre, "sp_StrArray", tsa, " ", "sp_srange_to_a(%s)", ep);
+          buf_printf(g_pre, "if (_t%d) for (sp_int _si = 0; _si < _t%d->len; _si++) ", tsa, tsa);
+          emit_array_entry(g_pre, "Str", "push");
+          buf_printf(g_pre, "(_t%d, _t%d->data[_si]); }\n", t, tsa);
+        }
+        else if (ir.range == TY_INT) {
+          buf_printf(g_pre, "{ sp_Range _sr = %s; sp_range_to_a_check(_sr); sp_int _e = _sr.last+(_sr.excl?0:1); for (sp_int _si = _sr.first; _si < _e; _si++) sp_%sArray_push(_t%d, _si); }\n", ep, k, t);
         }
         else if (ir.elem == TY_INT && sp_streq(k, "Int"))
           /* not the slot itself: a nil lives in the bitmap, and the slot alone reads 0 */
@@ -5533,15 +5534,6 @@ static int emit_array_hash_literal_expr(Compiler *c, int id, Buf *b, const NodeT
           /* a statically-nil splat contributes nothing (`[*nil]` == []);
              a call answering it still runs */
           buf_printf(g_pre, "(void)(%s);\n", ep);
-        /* nor does a nullable Integer or Float holding nil */
-        else if (((it == TY_INT && sp_streq(k, "Int")) || (it == TY_FLOAT && sp_streq(k, "Float"))) &&
-                 repr_has_opt(c, inner)) {
-          Buf ov; memset(&ov, 0, sizeof ov);
-          emit_oint_expr(c, inner, it, &ov);
-          buf_printf(g_pre, "{ %s _sv = %s; if (!_sv.nil) sp_%sArray_push(_t%d, _sv.v); }\n",
-                     oint_ctype(it), ov.p ? ov.p : "", k, t);
-          free(ov.p);
-        }
         else {
           /* Mismatched or unknown element type: emit_expr fallback */
           const char *ns = nil_store_sfx(c, k, inner);

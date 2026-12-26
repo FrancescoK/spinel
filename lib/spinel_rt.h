@@ -3574,6 +3574,7 @@ static SP_INLINE const char *sp_poly_match_subject(sp_RbVal v) {
 }
 /* ...its miss with the call's arguments staged on the NoMethodError (#args): any value but a String or a Symbol */
 SP_COLD const char *sp_nomethod_msg_args(const char *m, sp_RbVal v, sp_int n, sp_RbVal *args);
+void sp_poly_match_check(sp_RbVal a, const char *m, sp_int n, sp_RbVal *args);
 static SP_INLINE const char *sp_poly_match_miss_args(sp_RbVal v, sp_int n, sp_RbVal *args) {
   sp_raise_nomethod(sp_nomethod_msg_args("match", v, n, args));
   return NULL;
@@ -8969,12 +8970,15 @@ static SP_INLINE SP_UNUSED sp_RbVal sp_poly_pattern_conv(sp_RbVal v) {
    Symbol or nil (TypeError otherwise). An object with a #to_str is
    converted first, as CRuby converts it, and args[0] takes the String the
    helpers then match. */
-void sp_poly_match_check(sp_RbVal a, const char *m, sp_int n, sp_RbVal *args);
 /* Boxed 1-arg #match: MatchData#match returns a capture String (or nil),
    while Regexp/String/Symbol#match returns a MatchData (or nil). */
 sp_RbVal sp_poly_match_call(sp_RbVal recv, sp_RbVal arg);
 /* Coercing the position can run Ruby code that changes the subject. */
 sp_bool sp_poly_match_p_at_arg(sp_RbVal subject, mrb_regexp_pattern *pattern, sp_RbVal position);
+sp_MatchData *sp_poly_match_data_at_arg(sp_RbVal subject, mrb_regexp_pattern *pattern, sp_RbVal position);
+sp_MatchData *sp_poly_match_data_splat_arg(sp_RbVal subject, mrb_regexp_pattern *pattern, sp_PolyArray *rest);
+sp_MatchData *sp_re_matchdata_at_arg(mrb_regexp_pattern *pattern, sp_RbVal subject, sp_RbVal pos);
+sp_MatchData *sp_re_matchdata_splat_arg(mrb_regexp_pattern *pattern, sp_PolyArray *args);
 /* start_with? of a candidate known only at run time: a Regexp matches at
    the start of s, anything else is a String prefix or CRuby's TypeError */
 sp_bool sp_str_start_with_boxed(const char *s, sp_RbVal pat);
@@ -12723,13 +12727,11 @@ static SP_O0_INLINE sp_Proc *sp_poly_to_block(sp_RbVal v) {
    a block operand: nil, a Proc, a curried Proc and a Method as they are (the
    call turns them into its block, sp_poly_to_block); a Symbol as it is too,
    for the call to convert; a Hash through Hash#to_proc; a program object
-   through its #to_proc, found at run time (the generated bridge's row 6,
-   Compiler.uses_blk_conv), whatever the method's visibility, and an answer
-   that is no Proc is CRuby's TypeError naming both classes. A program
-   object with no #to_proc passes as it is only when `user_ok` (some class
-   defines method_missing, which may answer it); any other value is the
-   TypeError sp_poly_to_block raises (asked here, ahead of the call). */
-sp_RbVal sp_poly_blk_conv(sp_RbVal v, int user_ok);
+   through its #to_proc (or method_missing(:to_proc) via __mmc to_proc), found at
+   run time (the generated bridge's row 6, Compiler.uses_blk_conv), whatever the
+   method's visibility, and an answer that is no Proc is CRuby's TypeError naming
+   both classes. Any other value raises the TypeError sp_poly_to_block raises. */
+sp_RbVal sp_poly_blk_conv(sp_RbVal v);
 
 /* A Method read back out of a container has only its sp_BoundMethod: #owner
    and #source_location come from the facts its bind site stamped, and

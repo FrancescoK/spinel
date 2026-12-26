@@ -1430,7 +1430,7 @@ static void emit_block_arg_check(Compiler *c, int fe, const char *cn, Buf *b) {
   if (!cn) {
     buf_puts(b, "sp_poly_blk_conv(");
     emit_boxed(c, fe, b);
-    buf_printf(b, ", %d)", kw_splat_user_may_convert(c));
+    buf_puts(b, ")");
     return;
   }
   int tv = ++g_tmp;
