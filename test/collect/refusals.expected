@@ -2902,12 +2902,6 @@ spinel: 1 refusal, nothing written
 == test/reject/cond_builtin_reopen_block_def.rb [promote] rc=1
 spinel: test/reject/cond_builtin_reopen_block_def.rb:6: a def under a condition only the run time decides, of a name another method answers (a builtin's, another def's or an accessor's), is not supported: which one answers when the branch did not run is not known at compile time; see docs/limitations.md
 spinel: 1 refusal, nothing written
-== test/reject/cond_def_module_function_split.rb [default] rc=1
-spinel: unsupported call: node N (CallNode `m#__cond1`) recv=-/ty-1 argc=0
-spinel: 1 refusal, nothing written
-== test/reject/cond_def_module_function_split.rb [promote] rc=1
-spinel: unsupported call: node N (CallNode `m#__cond1`) recv=-/ty-1 argc=0
-spinel: 1 refusal, nothing written
 == test/reject/cond_include_module_brings_math.rb [default] rc=1
 spinel: test/reject/cond_include_module_brings_math.rb:9: include of the module Mid, which brings the builtin module Math, under a condition only the run time decides is not supported where the ancestry does not hold it already: the ancestry and Math's methods would answer as if it had not run; include it unconditionally (see docs/limitations.md)
 == test/reject/cond_include_module_brings_math.rb [promote] rc=1
