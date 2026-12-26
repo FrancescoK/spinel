@@ -2970,688 +2970,435 @@ static void yield_refill_fallback(int was) {
    body emitted in place, as statements at `indent`, or with as_expr as a
    statement expression whose value is the block's, read into a slot of
    type want_ty. */
+typedef struct {
+  int own, carried, tail_stmt, tmp, h;
+  TyKind bt;
+  char var[32];
+} SpliceNext;
+
+/* Reset block-local slots and emit the leading statements bd[0..bn-2], placing
+   any `redo` label right after the parameter-rebind prologue. */
+static void emit_block_spliced_prefix(Compiler *c, int bbody, const int *bd, int bn,
+                                      int rd_lbl, int rd_head, Buf *b) {
+  int bidx = block_of_body(c, bbody);
+  if (bidx >= 0) emit_block_locals_reset(c, bidx, b, 0);
+  for (int k = 0; k < bn - 1; k++) {
+    if (rd_lbl && k == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
+    emit_stmt(c, bd[k], b, 0);
+  }
+  if (rd_lbl && rd_head >= bn - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
+}
+
+/* Bind the call's literal block into the block's `&param` slot if used;
+   lexical `yield` stays unchanged. */
+static void emit_block_bind_block_param(Compiler *c, int site, int blk, const int *yargs, int yc,
+                                        int as_expr, int indent, BiRen *bi, Buf *b) {
+  const NodeTable *nt = c->nt;
+  const char *bpn = used_block_param(c, blk);
+  if (!bpn || !bpn[0]) return;
+  int cb = call_literal_block(c, site), t = -1;
+  if (cb >= 0) {
+    emit_args_before(c, yargs, yc, NULL, 0, g_pre);
+    int kw = nt_argv_kwh(nt, yargs, yc);
+    if (kw >= 0 && nt_hash_has_splat(nt, kw)) {
+      int kt = hold_operand_pre_repr(c, kw, repr_of(c, kw), ++g_tmp, 1);
+      view_hold(view_bind_temp(kw, kt));
+    }
+    t = hoist_block_proc(c, cb);
+  }
+  char ref[32] = "NULL";
+  if (t >= 0) snprintf(ref, sizeof ref, "_t%d", t);
+  bi_block_side(bi);
+  Scope *bsc = comp_scope_of(c, blk);
+  LocalVar *blv = bsc ? scope_local(bsc, bpn) : NULL;
+  emit_param_cell_fresh(c, blk, bpn, b, as_expr ? 0 : indent);
+  if (emit_proc_cell_lvalue(c, blk, bpn, b)) buf_printf(b, "%s);\n", ref);
+  else if (blv && blv->is_cell) {
+    emit_local_ref(c, blk, bpn, b); buf_puts(b, " = ");
+    emit_boxed_text(c, TY_PROC, ref, b); buf_puts(b, ";\n");
+  }
+  else emit_iter_param_assign(c, blk, bpn, rename_local(bpn), TY_PROC, ref, b, indent);
+  bi_method_side(bi);
+}
+
+/* Set up the `do { ... } while(0)` frame and typed result carrier when the
+   spliced block body contains its own `next`. */
+static void emit_block_next_enter(Compiler *c, int bbody, const int *bd, int bn, int as_expr,
+                                  int want_poly, int want_h, int ywo, int indent, SpliceNext *nx, Buf *b) {
+  const NodeTable *nt = c->nt;
+  memset(nx, 0, sizeof *nx);
+  nx->bt = TY_NIL;
+  nx->own = vp_first_jump(nt, bbody, VJ_NEXT) >= 0;
+  if (!nx->own) return;
+  g_cg.loop.exc_base = g_cg.fn.exc_frame_depth;
+  g_cg.loop.rescue_base = g_cg.fn.rescue_save_depth;
+  g_cg.loop.ensure_base = g_cg.fn.ensure_depth;
+  g_cg.loop.c_depth++;
+  if (!as_expr) {
+    g_cg.loop.next_var = NULL; g_cg.loop.res_poly = 0; g_cg.loop.next_ty = TY_UNKNOWN;
+    g_cg.loop.next_handle = 0; g_cg.loop.next_oint = 0;
+    emit_indent(b, indent); buf_puts(b, "do {\n");
+    return;
+  }
+  TyKind bt = bn > 0 ? repr_as_ty(c, bd[bn - 1]) : TY_NIL;
+  if (bt == TY_VOID) bt = TY_NIL;
+  TyKind nxv = block_next_value_ntype(c, bbody);
+  if (!ty_is_unknown_or_void(nxv)) bt = ty_unify(bt, nxv);
+  if (want_h) { bt = TY_STRING; nx->h = 1; }
+  nx->bt = bt;
+  if (bn > 0) {
+    NodeKind tk = nt_kind(nt, bd[bn - 1]);
+    nx->tail_stmt = (tk == NK_IfNode || tk == NK_CaseNode || nt_is_while_or_until_kind(tk) ||
+                     tk == NK_BeginNode || tk == NK_NextNode || tk == NK_ReturnNode);
+  }
+  nx->tmp = ++g_tmp;
+  snprintf(nx->var, sizeof nx->var, "_t%d", nx->tmp);
+  g_cg.loop.next_var = nx->var;
+  int string_result = ty_is_string(bt);
+  g_cg.loop.res_poly = bt == TY_POLY || (want_poly && (string_result || ty_is_object(bt) ||
+                                                       oint_kind(bt) || stmts_diverge(c, bbody) ||
+                                                       ((ty_is_array(bt) || ty_is_hash(bt)) && bn > 0 &&
+                                                        const_read_raises(c, nt_paren_single(nt, bd[bn - 1])))));
+  g_cg.loop.next_ty = (bt == TY_INT || bt == TY_FLOAT || bt == TY_STRING || nx->h ||
+                       bt == TY_BOOL || ty_is_array(bt) || ty_is_hash(bt)) ? bt : TY_UNKNOWN;
+  if ((bt == TY_SYMBOL || bt == TY_NIL) && next_value_emitted_boxed(c, bbody)) g_cg.loop.next_ty = bt;
+  g_cg.loop.next_handle = nx->h;
+  g_cg.loop.next_oint = ywo && oint_kind(bt);
+  if (g_cg.loop.res_poly) {
+    buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); ", nx->tmp);
+    if (string_result) buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); ", nx->tmp);
+    else if (emit_bv_root(c, bbody, TY_POLY, nx->tmp, b)) buf_puts(b, " ");
+  } else if (g_cg.loop.next_oint) {
+    buf_printf(b, "%s _t%d = %s; ", oint_ctype(bt), nx->tmp, oint_nil(bt));
+  } else if (bt == TY_INT || bt == TY_BOOL || bt == TY_SYMBOL) {
+    buf_printf(b, "sp_int _t%d = 0; ", nx->tmp);
+  } else if (proc_slot_is_ptr(bt)) {
+    emit_repr_ctype(c, repr_rendered(c, bt, nx->h), b);
+    buf_printf(b, " _t%d = %s; ", nx->tmp, comp_ty_value_obj(c, bt) ? res_zero(c, bt, 0) : "NULL");
+    if (ty_is_array(bt) || ty_is_hash(bt)) { emit_gc_root_tmp(c, bt, nx->tmp, b); buf_puts(b, " "); }
+    else if (emit_bv_root_h(c, bbody, bt, nx->h, nx->tmp, b)) buf_puts(b, " ");
+  } else if (bt != TY_UNKNOWN && bt != TY_VOID && bt != TY_NIL && bt != TY_POLY && is_scalar_ret(bt) &&
+             (bt == TY_FLOAT || bt == TY_RANGE || bt == TY_FLOAT_RANGE || bt == TY_STR_RANGE ||
+              bt == TY_RATIONAL || bt == TY_COMPLEX || bt == TY_TIME || bt == TY_CLASS)) {
+    emit_ctype(c, bt, b);
+    buf_printf(b, " _t%d = %s; ", nx->tmp, res_zero(c, bt, 0));
+    if (emit_bv_root(c, bbody, bt, nx->tmp, b)) buf_puts(b, " ");
+  } else {
+    buf_printf(b, "sp_int _t%d = 0; ", nx->tmp);
+  }
+  buf_puts(b, "do { ");
+}
+
+/* Tail of a block spliced in expression position with no `next`: emit leading
+   statements and the tail expression in the form the consumer slot needs.
+   Returns 1 if handled, 0 to fall back to `emit_stmts`. */
+static int emit_block_spliced_expr_tail(Compiler *c, int bbody, const int *bd, int bn,
+                                        TyKind want_ty, int want_poly, int want_h, int ywo,
+                                        int rd_lbl, int rd_head, Buf *b) {
+  const NodeTable *nt = c->nt;
+  int tl = bd[bn - 1];
+  NodeKind tk = nt_kind(nt, tl);
+  int has_type = nt_type(nt, tl) != NULL;
+  enum { ST_NONE, ST_HANDLE, ST_VALUE_FORM, ST_ARG_RAISES, ST_POLY_BOX, ST_RAISES_UNTYPED, ST_OINT, ST_PLAIN_EXPR } mode = ST_NONE;
+
+  if (want_h && !stmts_diverge(c, bbody)) {
+    mode = ST_HANDLE;
+  } else if (has_type &&
+             (tk == NK_IfNode || tk == NK_UnlessNode || tk == NK_CaseNode || tk == NK_CaseMatchNode ||
+              tk == NK_RescueModifierNode || tk == NK_BeginNode ||
+              (want_poly && (tk == NK_WhileNode || tk == NK_UntilNode)) ||
+              (want_ty == TY_STRING && !want_h && block_tail_writes_string_var(c, tl)) ||
+              (!ywo && block_tail_writes_oint_var(c, tl)) ||
+              block_tail_needs_value_form(c, tl))) {
+    mode = ST_VALUE_FORM;
+  } else if (want_poly && tk == NK_CallNode && block_tail_arg_raises(c, tl)) {
+    mode = ST_ARG_RAISES;
+  } else if (want_poly && has_type && tk != NK_ReturnNode &&
+             (ty_is_object(repr_as_ty(c, tl)) ||
+              (tk == NK_CallNode && repr_of(c, tl).kind == RK_BOXED) ||
+              repr_as_ty(c, tl) == TY_INT || repr_as_ty(c, tl) == TY_FLOAT ||
+              repr_as_ty(c, tl) == TY_STRING || repr_is_strbuf(repr_of(c, tl)) ||
+              repr_as_ty(c, tl) == TY_BOOL || repr_as_ty(c, tl) == TY_SYMBOL ||
+              ty_is_array(repr_as_ty(c, tl)) || ty_is_hash(repr_as_ty(c, tl)))) {
+    mode = ST_POLY_BOX;
+  } else if (block_tail_raises_untyped(c, nt_paren_single(nt, tl), want_ty)) {
+    mode = ST_RAISES_UNTYPED;
+  } else if (ywo && !nt_is_jump(nt, tl)) {
+    mode = ST_OINT;
+  } else if ((!rd_lbl &&
+              (tk == NK_CallOrWriteNode || tk == NK_CallAndWriteNode ||
+               tk == NK_IndexOrWriteNode || tk == NK_IndexAndWriteNode ||
+               tk == NK_IndexOperatorWriteNode ||
+               (c->has_arysub && tk == NK_CallNode && nt_str(nt, tl, "name") &&
+                sp_streq(nt_str(nt, tl, "name"), "[]=")))) ||
+             stmt_form_drops_value(c, tl) ||
+             (tk == NK_CallNode &&
+              ((repr_of(c, tl).opt_producer && tail_iter_receiver(c, tl) < 0) ||
+               sn_guard_pending(c, tl) ||
+               (iter_fwd_proc_to_driver(c, tl) && !an_fwd_block_may_be_nil(c, tl)) ||
+               cplan_nil(c, tl) == CN_ANSWER || cplan_nil(c, tl) == CN_PROGRAM ||
+               output_tail_drops_block(c, tl))) ||
+             (!ty_is_nil_void_or_unknown(repr_as_ty(c, tl)) && upl_call_site(c, tl)) ||
+             ivar_write_tail_marked(c, tl)) {
+    mode = ST_PLAIN_EXPR;
+  }
+  if (mode == ST_NONE) return 0;
+
+  emit_block_spliced_prefix(c, bbody, bd, bn, rd_lbl, rd_head, b);
+  Buf tb = {0};
+  CgPre svp = cg_pre_enter(b, 0);
+  switch (mode) {
+  case ST_HANDLE:
+    emit_strbuf_handle_of(c, tl, &tb);
+    break;
+  case ST_VALUE_FORM:
+    if (want_poly && repr_of(c, tl).kind != RK_BOXED)
+      emit_boxed(c, tl, &tb);
+    else if (ywo)
+      emit_oint_expr(c, tl, want_ty, &tb);
+    else if (!want_poly && repr_of(c, tl).kind == RK_BOXED && tk == NK_BeginNode &&
+             is_scalar_ret(want_ty) && !ty_is_nil_void_or_unknown(want_ty)) {
+      Buf eb = {0};
+      emit_expr(c, tl, &eb);
+      emit_unbox_text(c, want_ty, eb.p ? eb.p : "sp_box_nil()", &tb);
+      free(eb.p);
+    } else if (!want_poly && !ywo && block_tail_raises_untyped(c, nt_paren_single(nt, tl), want_ty)) {
+      Buf eb = {0};
+      emit_expr(c, tl, &eb);
+      buf_printf(&tb, "((void)(%s), %s)", eb.p ? eb.p : "0", default_value_from_compiler(c, want_ty));
+      free(eb.p);
+    } else if (!want_poly && !ty_is_nil_void_or_unknown(want_ty) && untyped_cond_node(c, tl)) {
+      emit_unresolved_coerced(c, tl, want_ty, &tb);
+    } else {
+      emit_expr(c, tl, &tb);
+    }
+    break;
+  case ST_ARG_RAISES:
+    emit_expr(c, tl, &tb);
+    break;
+  case ST_POLY_BOX:
+    emit_boxed(c, tl, &tb);
+    break;
+  case ST_RAISES_UNTYPED:
+    if (want_ty == TY_POLY) {
+      buf_puts(&tb, "((void)(");
+      emit_expr_for_effect(c, tl, &tb);
+      buf_puts(&tb, "), sp_box_nil())");
+    } else {
+      emit_unresolved_coerced(c, tl, want_ty, &tb);
+    }
+    break;
+  case ST_OINT:
+    emit_oint_expr(c, tl, want_ty, &tb);
+    break;
+  case ST_PLAIN_EXPR:
+    emit_expr(c, tl, &tb);
+    break;
+  case ST_NONE:
+    break;
+  }
+  cg_pre_leave(svp);
+  if (mode == ST_ARG_RAISES) {
+    buf_puts(b, "(void)(");
+    buf_drain_to(&tb, b);
+    buf_puts(b, "); sp_box_nil(); ");
+    return 1;
+  }
+  if (mode == ST_RAISES_UNTYPED && ywo) {
+    buf_printf(b, "((void)(%s), %s)", tb.p ? tb.p : "0", oint_nil(want_ty));
+    free(tb.p);
+  } else {
+    buf_drain_to(&tb, b);
+  }
+  buf_puts(b, "; ");
+  return 1;
+}
+
+/* Emit the spliced block body: `next`-carrier paths, expression-tail paths,
+   or general `emit_stmts` with trailing statement-expression value fixups. */
+static void emit_block_spliced_body(Compiler *c, int bbody, const int *bd, int bn, int as_expr,
+                                    TyKind want_ty, int want_poly, int want_h, int ywo, int indent,
+                                    int rd_lbl, int rd_head, const SpliceNext *nx, Buf *b) {
+  const NodeTable *nt = c->nt;
+  if (nx->own && as_expr && g_cg.loop.next_var && !nx->tail_stmt && bn > 0) {
+    emit_block_spliced_prefix(c, bbody, bd, bn, rd_lbl, rd_head, b);
+    int tl = bd[bn - 1];
+    TyKind tlt = repr_as_ty(c, tl);
+    int tlv = tl;
+    if (nt_kind(nt, tl) == NK_ParenthesesNode &&
+        (vp_one(nt, tl, VPS_NONE, &tlv) != VP1_NODE || !ty_is_unknown_or_void(repr_as_ty(c, tlv))))
+      tlv = tl;
+    int void_tail = (ty_is_unknown_or_void(tlt) && nt_kind(nt, tlv) == NK_CallNode && nt_ref(nt, tlv, "receiver") >= 0) ||
+                    nx->bt == TY_NIL ||
+                    (nt_kind(nt, nt_paren_single(nt, tl)) == NK_CallNode && stmts_diverge(c, bbody)) ||
+                    const_read_raises(c, nt_paren_single(nt, tl));
+    Buf tb = {0};
+    CgPre svp = cg_pre_enter(b, 0);
+    if (void_tail) emit_expr(c, tl, &tb);
+    else if (g_cg.loop.res_poly) emit_boxed(c, tl, &tb);
+    else if (g_cg.loop.next_oint && oint_kind(nx->bt)) emit_oint_expr(c, tl, nx->bt, &tb);
+    else if (nx->h) emit_strbuf_handle_of(c, tl, &tb);
+    else emit_expr_slot(c, tl, nx->bt, &tb);
+    cg_pre_leave(svp);
+    if (void_tail) buf_puts(b, "(void)(");
+    else buf_printf(b, "%s = ", nx->var);
+    buf_drain_to(&tb, b);
+    if (void_tail) buf_puts(b, ")");
+    buf_puts(b, "; ");
+    return;
+  }
+  if (nx->own && as_expr && g_cg.loop.next_var && bn > 0) {
+    NodeKind tk = nt_kind(nt, bd[bn - 1]);
+    if (tk == NK_IfNode || tk == NK_UnlessNode || tk == NK_CaseNode || tk == NK_BeginNode) {
+      emit_block_spliced_prefix(c, bbody, bd, bn, rd_lbl, rd_head, b);
+      const char *sv_rv = g_cg.fn.res.var; int sv_rp = g_cg.fn.res.poly; TyKind sv_rty = g_cg.fn.res.ty;
+      int sv_rh = g_cg.fn.res.handle; int sv_ro = g_cg.fn.res.oint;
+      g_cg.fn.res.var = nx->var; g_cg.fn.res.poly = g_cg.loop.res_poly;
+      g_cg.fn.res.ty = g_cg.loop.res_poly ? TY_POLY : nx->bt;
+      g_cg.fn.res.handle = g_cg.loop.res_poly ? 0 : nx->h;
+      g_cg.fn.res.oint = g_cg.loop.next_oint && !g_cg.loop.res_poly && oint_kind(nx->bt);
+      emit_stmt_tail(c, bd[bn - 1], b, 0);
+      g_cg.fn.res.var = sv_rv; g_cg.fn.res.poly = sv_rp; g_cg.fn.res.ty = sv_rty;
+      g_cg.fn.res.handle = sv_rh; g_cg.fn.res.oint = sv_ro;
+      return;
+    }
+  }
+  if (as_expr && !nx->own && bn > 0 &&
+      emit_block_spliced_expr_tail(c, bbody, bd, bn, want_ty, want_poly, want_h, ywo, rd_lbl, rd_head, b))
+    return;
+
+  if (rd_lbl && block_of_body(c, bbody) >= 0) g_redo.pending = rd_lbl;
+  else if (rd_lbl && as_expr) buf_printf(b, "_redo_%d: ; ", rd_lbl);
+  else if (rd_lbl) { emit_indent(b, indent); buf_printf(b, "_redo_%d: ;\n", rd_lbl); }
+  emit_stmts(c, bbody, b, as_expr ? 0 : (nx->own ? indent + 1 : indent));
+  if (as_expr && bbody >= 0) {
+    int bn4 = 0; const int *bd4 = nt_arr(c->nt, bbody, "body", &bn4);
+    int rr4 = (bd4 && bn4 > 0) ? tail_iter_receiver(c, bd4[bn4 - 1]) : -1;
+    if (rr4 >= 0) { emit_tail_recv_value(c, bd4[bn4 - 1], rr4, b); buf_puts(b, "; "); }
+    if (rr4 < 0 && bd4 && bn4 > 0 && nt_is_jump(c->nt, bd4[bn4 - 1])) {
+      if (want_poly || ty_is_untyped(want_ty)) buf_puts(b, "sp_box_nil(); ");
+      else if (ywo) buf_printf(b, "%s; ", oint_nil(want_ty));
+      else if (want_ty != TY_VOID) buf_printf(b, "%s; ", default_value_from_compiler(c, want_ty));
+    } else if (bd4 && bn4 > 0 && (want_poly || !ty_is_nil_void_or_unknown(want_ty)) &&
+               block_tail_lacks_value(c, nt_paren_single(c->nt, bd4[bn4 - 1]), want_poly)) {
+      buf_printf(b, "%s; ", want_poly ? "sp_box_nil()" : default_value_from_compiler(c, want_ty));
+    } else if (bd4 && bn4 > 0 && want_poly && is_block_call(c, bd4[bn4 - 1]) &&
+               ty_is_nil_void_or_unknown(repr_as_ty(c, bd4[bn4 - 1])) && block_site_tail_untyped(c)) {
+      buf_puts(b, "sp_box_nil(); ");
+    }
+  }
+}
+
+/* Emit a consumer-typed unreachable filler when an expression-position splice
+   ends in `return`, `break`, or a diverging raise without a `next` carrier. */
+static void emit_block_spliced_diverge_filler(Compiler *c, int bbody, TyKind want_ty, int ywo, Buf *b) {
+  const NodeTable *nt = c->nt;
+  int bn2 = 0; const int *bd2 = bbody >= 0 ? nt_arr(nt, bbody, "body", &bn2) : NULL;
+  int tail_ret = bn2 > 0 && nt_kind(nt, bd2[bn2 - 1]) == NK_ReturnNode;
+  int tail_brk = bn2 > 0 && nt_kind(nt, bd2[bn2 - 1]) == NK_BreakNode;
+  for (int tl = bn2 > 0 ? bd2[bn2 - 1] : -1, guard = 0; !tail_brk && tl >= 0 && guard < 64; guard++) {
+    NodeKind tk = nt_kind(nt, tl);
+    int inner = -1;
+    if (tk == NK_ParenthesesNode) inner = nt_ref(nt, tl, "body");
+    else if (tk == NK_BeginNode && nt_ref(nt, tl, "rescue_clause") < 0 && nt_ref(nt, tl, "ensure_clause") < 0 &&
+             nt_ref(nt, tl, "else_clause") < 0) inner = nt_ref(nt, tl, "statements");
+    else break;
+    if (inner >= 0 && nt_kind(nt, inner) == NK_StatementsNode) {
+      int in = 0; const int *iv = nt_arr(nt, inner, "body", &in);
+      inner = in > 0 ? iv[in - 1] : -1;
+    }
+    tl = inner;
+    if (tl >= 0 && nt_kind(nt, tl) == NK_BreakNode) tail_brk = 1;
+  }
+  if (!tail_ret && !tail_brk && !stmts_diverge(c, bbody)) return;
+  TyKind ft = want_ty;
+  if (ty_is_nil_void_or_unknown(ft) && tail_ret) {
+    int rn; const int *rv = nt_call_args(nt, bd2[bn2 - 1], &rn);
+    TyKind rt2 = rn > 0 ? repr_as_ty(c, rv[0]) : TY_INT;
+    ft = is_scalar_ret(rt2) ? rt2 : TY_INT;
+  }
+  if (ty_is_nil_void_or_unknown(ft)) ft = TY_INT;
+  if (ywo && oint_kind(ft)) buf_printf(b, " %s;", oint_nil(ft));
+  else if (ty_is_object(ft) && comp_ty_value_obj(c, ft))
+    buf_printf(b, " (sp_%s){0};", c->classes[ty_object_class(ft)].c_name);
+  else
+    buf_printf(b, " %s;", default_value_from_compiler(c, ft));
+}
+
 static void emit_block_invoke_spliced(Compiler *c, int site, Buf *b, int indent, int as_expr,
                                       TyKind want_ty, int want_h, int want_oint, const char *frame, int frame_first) {
-  /* want_ty: the consumer's slot type for the block's value (the YieldNode's
-     unified type). A poly slot must receive sp_RbVal even when THIS block's
-     tail is concrete (a yield-result union of an rbs-seeded Hash and a class
-     instance reached the boxed slot without a box, #3278). */
   int want_poly = as_expr && want_ty == TY_POLY;
-  /* the yield's value is wanted as an oint (an Integer / Float that can be nil) */
   int ywo = want_oint && as_expr && oint_kind(want_ty);
   const NodeTable *nt = c->nt;
   int blk = g_cg.yield.block_id;
   int bbody = nt_ref(nt, blk, "body");
   int yc; const int *yargs = nt_call_args(nt, site, &yc);
-  /* emit_block_binds may run the values first into temps the binds read */
   int argov_saved = g_argov.n;
-  /* The spliced body and the block's own parameter NAMES resolve at the
-     block's DEFINITION-site rename depth (g_block_nren): the entries the
-     enclosing method-inline pushed above that mark must not capture
-     same-named block locals (a numbered `_1` used by both the callee's own
-     block and the caller's, #3281). Block-side text emits with the callee's
-     entries PARKED (copied out, count truncated) so a nested inline inside
-     the body cannot clobber them; method-side (yield-arg) text restores
-     them. */
   BiRen bi = { .cs_nren = g_ren.n };
   bi.bi_nren = g_cg.yield.block_nren < bi.cs_nren ? g_cg.yield.block_nren : bi.cs_nren;
   bi.cnt = bi.cs_nren - bi.bi_nren;
-  #define BI_BLOCK_SIDE() bi_block_side(&bi)
-  #define BI_METHOD_SIDE() bi_method_side(&bi)
   if (as_expr) buf_puts(b, "({ ");
   if (frame && frame_first) {
-    /* the values that do something or read the registers run ahead, out of the block's frame */
     emit_args_before_match_regs(c, yargs, yc, g_pre);
     buf_puts(b, frame);
   }
-  /* Bind the call's literal block as a value; lexical yield stays unchanged. */
-  const char *bpn = used_block_param(c, blk);
-  if (bpn && bpn[0]) {
-    int cb = call_literal_block(c, site), t = -1;
-    if (cb >= 0) {
-      emit_args_before(c, yargs, yc, NULL, 0, g_pre);
-      int kw = nt_argv_kwh(nt, yargs, yc);
-      if (kw >= 0 && nt_hash_has_splat(nt, kw)) {
-        int kt = hold_operand_pre_repr(c, kw, repr_of(c, kw), ++g_tmp, 1);
-        view_hold(view_bind_temp(kw, kt));
-      }
-      t = hoist_block_proc(c, cb);
-    }
-    char ref[32] = "NULL"; if (t >= 0) snprintf(ref, sizeof ref, "_t%d", t);
-    BI_BLOCK_SIDE();
-    Scope *bsc = comp_scope_of(c, blk); LocalVar *blv = bsc ? scope_local(bsc, bpn) : NULL;
-    emit_param_cell_fresh(c, blk, bpn, b, as_expr ? 0 : indent);
-    if (emit_proc_cell_lvalue(c, blk, bpn, b)) buf_printf(b, "%s);\n", ref);
-    else if (blv && blv->is_cell) {
-      emit_local_ref(c, blk, bpn, b); buf_puts(b, " = ");
-      emit_boxed_text(c, TY_PROC, ref, b); buf_puts(b, ";\n");
-    }
-    else emit_iter_param_assign(c, blk, bpn, rename_local(bpn), TY_PROC, ref, b, indent);
-    BI_METHOD_SIDE();
-  }
+  emit_block_bind_block_param(c, site, blk, yargs, yc, as_expr, indent, &bi, b);
   emit_block_binds(c, blk, yargs, yc, b, indent, as_expr, &bi);
-  /* the binds ran the yielded values, in the yielding method's `$~` frame */
   if (frame && !frame_first) buf_puts(b, frame);
-  /* a parameter bound from a versioned loop's index reads as that index in
-     the body (hcv_alias_param), on the block's side below; a yield that
-     spreads binds its parameters from the gathered values, not argument k
-     to parameter k (`yield(*pre, i)`), so it has none */
+
   int hcv_amark = hcv_alias_mark(), hcv_idx[4], hcv_nidx = 0;
   int hcv_spread = yargs && call_args_need_spread(c->nt, yargs, yc);
   for (int k = 0; !hcv_spread && k < yc && hcv_nidx < 4; k++)
     if (hcv_yield_arg_is_index(c, yargs[k])) hcv_idx[hcv_nidx++] = k;
-  /* Keep the rename table active for the block body: the block's variable
-     references are in the same lexical scope as the surrounding inlined
-     method, so renames like x → _y3_x must stay visible. Nested inlines
-     inside the block body append at the current g_nren and self-restore.
-     Set g_block_id to the fallback (the block active before the enclosing
-     inline started) so that a nested `yield` inside the block chains to
-     the outermost caller's block rather than going dead. */
+
   CgEmitState sv_cg = cg_frame_enter();
   int sv_ytgt_cur = g_ytgt_cur;
   int svb = sv_cg.yield.block_id;
   g_cg.yield.block_id = g_cg.yield.fallback;
   g_cg.yield.fallback = -1;
   g_cg.loop.enum_item_empty_tmp = 0;
-  /* the body is block-definition-site code: emit it below the callee's
-     rename entries, and pair the fallback block with ITS depth so a nested
-     yield inside the body splices at the right level */
-  BI_BLOCK_SIDE();
+  bi_block_side(&bi);
   g_cg.yield.block_nren = g_cg.yield.fallback_nren;
   for (int q = 0; q < hcv_nidx; q++) hcv_alias_param(c, blk, hcv_idx[q]);
-  /* The block body about to be emitted is g_block_owner_param_name's own code */
   g_cg.yield.block_param_name = g_cg.yield.block_owner_param_name;
   g_cg.yield.block_owner_param_name = g_cg.yield.fallback_param_name;
-  /* the block body executes in its DEFINITION site's break scope */
   g_cg.loop.brk_ser_var = g_cg.yield.block_brk_var;
   g_cg.loop.brk_ensure_base = g_cg.yield.block_brk_ebase;
   g_cg.loop.brk_exc_base = g_cg.yield.block_brk_exc_base;
   g_cg.loop.brk_rescue_base = g_cg.yield.block_brk_rescue_base;
   g_cg.yield.block_brk_var = g_cg.yield.blk_brk_fallback;
   g_cg.yield.block_brk_ebase = g_cg.yield.blk_brk_efallback;
-  /* The block body lexically belongs to the REAL enclosing function: a
-     `return` inside it exits that method, not the inlined region. */
   g_cg.fn.method_pr_label = g_cg.fn.fn_pr_label; g_cg.fn.method_pr_var = g_cg.fn.fn_pr_var;
-  /* (and the slot's form: an inline answering its oint set g_ret_oint) */
   g_cg.fn.ret_type = g_cg.fn.fn_ret_type; g_cg.fn.ret_handle = g_cg.fn.fn_ret_handle; g_cg.fn.ret_oint = g_cg.fn.fn_ret_oint;
-  g_cg.fn.method_pr_exc_depth = 0;   /* the real function's funnel sits at depth 0 */
+  g_cg.fn.method_pr_exc_depth = 0;
   g_cg.fn.method_pr_rescue_depth = 0;
   g_cg.fn.method_pr_ensure_depth = 0;
-  /* ... unless the block was written in a method body that is itself
-     spliced: its `return` leaves that inline */
-  { const BlockRetHome *h = block_ret_home(blk);
-    if (h) set_return_home(*h);
-  }
+  const BlockRetHome *h = block_ret_home(blk);
+  if (h) set_return_home(*h);
   yield_hand_to_caller();
   yield_refill_fallback(svb);
-  /* A `next` in a yielded block leaves the BLOCK with its value */
-  int nx_own = vp_first_jump(nt, bbody, VJ_NEXT) >= 0;
-  char nxbuf[32]; int nx_tmp = 0;
-  int nx_carried = 0;   /* the splice ends in the `next` carrier, its value */
+
   int bn3 = 0; const int *bd3 = bbody >= 0 ? nt_arr(nt, bbody, "body", &bn3) : NULL;
-  TyKind nx_bt = TY_NIL; int nx_h = 0; int nx_tail_stmt = 0;
-  if (nx_own) {
-    g_cg.loop.exc_base = g_cg.fn.exc_frame_depth; g_cg.loop.rescue_base = g_cg.fn.rescue_save_depth;
-    g_cg.loop.ensure_base = g_cg.fn.ensure_depth;
-    g_cg.loop.c_depth++;
-    if (as_expr) {
-      nx_bt = bn3 > 0 ? repr_as_ty(c, bd3[bn3 - 1]) : TY_NIL;
-      /* A void tail (a call to a method that always raises) produces no
-         value, and method_call_ret types it nil for the call. Joined raw,
-         VOID and an Integer `next` made the carrier poly while the call was
-         typed Integer, and the boxed carrier did not fit the call's sp_int.
-         An untyped tail stays as it is: method_call_ret takes the `next`
-         type alone for it, and so does the join below. */
-      if (nx_bt == TY_VOID) nx_bt = TY_NIL;
-      /* the block's value is its tail OR a `next v`: a nil tail with an
-         Integer next is the nullable Integer, not nil */
-      { TyKind nxv = block_next_value_ntype(c, bbody);
-        if (!ty_is_unknown_or_void(nxv)) nx_bt = ty_unify(nx_bt, nxv); }
-      /* a yield read as the shared handle: the carrier
-         is the handle, which each `next` and the tail hand on */
-      if (want_h) { nx_bt = TY_STRING; nx_h = 1; }
-      if (bn3 > 0) {
-        NodeKind tty3_k = nt_kind(nt, bd3[bn3 - 1]);
-        nx_tail_stmt = (tty3_k == NK_IfNode || tty3_k == NK_CaseNode ||
-                                nt_is_while_or_until_kind(tty3_k) ||
-                                tty3_k == NK_BeginNode || tty3_k == NK_NextNode ||
-                                tty3_k == NK_ReturnNode);
-      }
-      nx_tmp = ++g_tmp;
-      snprintf(nxbuf, sizeof nxbuf, "_t%d", nx_tmp);
-      g_cg.loop.next_var = nxbuf;
-      /* (a number carrier read where the yield is boxed is boxed too) */
-      /* (and so is any carrier of a body that diverges: its tail types no
-         site, the boxed slot reads the splice as it is, and the carrier is
-         the splice's value) */
-      int string_result = ty_is_string(nx_bt);
-      /* (an Array or a Hash too, beside a tail that raises: `{ next [1] if c; P::A }` at a yield boxed for another
-         site's block) */
-      g_cg.loop.res_poly = nx_bt == TY_POLY || (want_poly && (string_result || ty_is_object(nx_bt) ||
-                                                       oint_kind(nx_bt) || stmts_diverge(c, bbody) ||
-                                                       ((ty_is_array(nx_bt) || ty_is_hash(nx_bt)) && bn3 > 0 &&
-                                                        const_read_raises(c, nt_paren_single(nt, bd3[bn3 - 1])))));
-      /* a `next nil` into an Integer or Float slot is the slot's nil, and
-         a `next` into the handle carrier adopts its value */
-      g_cg.loop.next_ty = (nx_bt == TY_INT || nx_bt == TY_FLOAT || nx_bt == TY_STRING || nx_h ||
-                      nx_bt == TY_BOOL || ty_is_array(nx_bt) || ty_is_hash(nx_bt)) ? nx_bt : TY_UNKNOWN;
-      if ((nx_bt == TY_SYMBOL || nx_bt == TY_NIL) && next_value_emitted_boxed(c, bbody)) g_cg.loop.next_ty = nx_bt;
-      g_cg.loop.next_handle = nx_h;
-      g_cg.loop.next_oint = ywo && oint_kind(nx_bt);
-      /* the carrier holds the value while an `ensure` the block leaves
-         through runs, before the yield's caller takes it: rooted then
-         (emit_bv_root), whatever it holds */
-      if (g_cg.loop.res_poly) {
-        buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); ", nx_tmp);
-        if (string_result) buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); ", nx_tmp);
-        else if (emit_bv_root(c, bbody, TY_POLY, nx_tmp, b)) buf_puts(b, " ");
-      }
-      else if (g_cg.loop.next_oint) buf_printf(b, "%s _t%d = %s; ", oint_ctype(nx_bt), nx_tmp, oint_nil(nx_bt));
-      else if (nx_bt == TY_INT || nx_bt == TY_BOOL || nx_bt == TY_SYMBOL)
-        buf_printf(b, "sp_int _t%d = 0; ", nx_tmp);
-      else if (proc_slot_is_ptr(nx_bt)) {
-        /* (a by-value object has no NULL: its slot starts zeroed) */
-        emit_repr_ctype(c, repr_rendered(c, nx_bt, nx_h), b);
-        buf_printf(b, " _t%d = %s; ", nx_tmp, comp_ty_value_obj(c, nx_bt) ? res_zero(c, nx_bt, 0) : "NULL");
-        if (ty_is_array(nx_bt) || ty_is_hash(nx_bt)) {
-          emit_gc_root_tmp(c, nx_bt, nx_tmp, b); buf_puts(b, " ");
-        }
-        else if (emit_bv_root_h(c, bbody, nx_bt, nx_h, nx_tmp, b)) buf_puts(b, " ");
-      }
-      /* a Float, a Range, a Rational ...: the carrier is the value's own C
-         type, not the sp_int it was declared as (a Float next truncated, a
-         Range one did not build) */
-      else if (nx_bt != TY_UNKNOWN && nx_bt != TY_VOID && nx_bt != TY_NIL && nx_bt != TY_POLY && is_scalar_ret(nx_bt) &&
-               (nx_bt == TY_FLOAT || nx_bt == TY_RANGE || nx_bt == TY_FLOAT_RANGE || nx_bt == TY_STR_RANGE ||
-                nx_bt == TY_RATIONAL || nx_bt == TY_COMPLEX || nx_bt == TY_TIME || nx_bt == TY_CLASS)) {
-        emit_ctype(c, nx_bt, b);
-        buf_printf(b, " _t%d = %s; ", nx_tmp, res_zero(c, nx_bt, 0));
-        if (emit_bv_root(c, bbody, nx_bt, nx_tmp, b)) buf_puts(b, " ");   /* a String Range's ends */
-      }
-      else {
-        /* type-opaque tail (e.g. the body IS the `next`): ride a plain
-           sp_int carrier starting at 0; the next-var stays active so a
-           valued `next` still delivers. */
-        buf_printf(b, "sp_int _t%d = 0; ", nx_tmp);
-      }
-      buf_puts(b, "do { ");
-    }
-    else {
-      g_cg.loop.next_var = NULL; g_cg.loop.res_poly = 0; g_cg.loop.next_ty = TY_UNKNOWN; g_cg.loop.next_handle = 0; g_cg.loop.next_oint = 0;
-      emit_indent(b, indent); buf_puts(b, "do {\n");
-    }
-  }
-  /* A `redo` in the block re-runs the block's body with the same arguments,
-     not the loop around the yield: the label goes on the splice, after the
-     parameters are bound. The loop's own label re-ran the callee's loop body
-     (a builtin's `buf << x` pushed the element again), and a yield outside
-     any loop had none at all (`continue` outside a loop). */
+  SpliceNext nx;
+  emit_block_next_enter(c, bbody, bd3, bn3, as_expr, want_poly, want_h, ywo, indent, &nx, b);
   int rd_lbl = (bbody >= 0 && vp_first_jump(nt, bbody, VJ_REDO) >= 0) ? redo_label_push(bbody) : 0;
-  /* ...and after the body's setup, its locals' reset and the parameter
-     rebindings (block_param_rebind_len), which a redo does not re-run. The
-     arms below that emit the statements one by one place it after the
-     rebindings; emit_stmts places it for the last arm. */
   int rd_head = rd_lbl ? block_param_rebind_len(nt, bbody) : 0;
-  if (nx_own && as_expr && g_cg.loop.next_var && !nx_tail_stmt && bn3 > 0) {
-    /* the block's locals are fresh on every call, as in the arms below
-       (block_of_body builds the map on first use: read off the compiler
-       before any block body had been emitted, it was not there yet, and a
-       block spliced into an expression kept the previous call's locals) */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    /* the tail's prelude stays inside the splice, after the parameter
-       bindings: hoisted to the enclosing statement, an array literal tail
-       (`{ |x| next [] if x == 2; [x] }`) was built from the parameter's
-       slot before the element was bound into it */
-    /* An untyped call tail (a method no class answers) is lowered to its
-       NoMethodError raise, or to a nil placeholder on a dynamic receiver. It
-       has no value to store: the slot the `next` values type already holds
-       nil. Assigned, the raise's sp_RbVal went into an sp_int slot for
-       `{ next 5 if c; obj.missing }`, and the C did not compile. */
-    int tl3 = bd3[bn3 - 1];
-    TyKind tlt3 = repr_as_ty(c, tl3);
-    /* (so does a parenthesized sequence of no type ending in one: `(a; obj.missing)`) */
-    int tl3v = tl3;
-    if (nt_kind(nt, tl3) == NK_ParenthesesNode && (vp_one(nt, tl3, VPS_NONE, &tl3v) != VP1_NODE ||
-                                                   !ty_is_unknown_or_void(repr_as_ty(c, tl3v))))
-      tl3v = tl3;
-    int void_tail = (ty_is_unknown_or_void(tlt3)) &&
-                    nt_kind(nt, tl3v) == NK_CallNode && nt_ref(nt, tl3v, "receiver") >= 0;
-    /* nor does a tail whose value, like every `next`'s, is nil: the carrier
-       is opaque, and an inlined method's own result slot (sp_RbVal when its
-       body holds a bare `return`) did not fit the sp_int carrier */
-    if (nx_bt == TY_NIL) void_tail = 1;
-    /* nor does a raise: it never returns, and stored, its void went into
-       the carrier (`{ next "n" if c; raise "b" }` did not build) */
-    if (nt_kind(nt, nt_paren_single(nt, tl3)) == NK_CallNode && stmts_diverge(c, bbody)) void_tail = 1;
-    /* nor does a read of a constant that raises (one defined nowhere, a private one read through its scope): its
-       Class placeholder went into the carrier (`{ next [1] if c; P::A }` did not build) */
-    if (const_read_raises(c, nt_paren_single(nt, tl3))) void_tail = 1;
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      if (void_tail) emit_expr(c, tl3, &tb);
-      else if (g_cg.loop.res_poly) emit_boxed(c, tl3, &tb);
-      else if (g_cg.loop.next_oint && oint_kind(nx_bt)) emit_oint_expr(c, tl3, nx_bt, &tb);   /* the next-var is the oint */
-      else if (nx_h) emit_strbuf_handle_of(c, tl3, &tb);
-      else emit_expr_slot(c, tl3, nx_bt, &tb);
-      cg_pre_leave(svp3);
-      if (void_tail) buf_puts(b, "(void)(");
-      else buf_printf(b, "%s = ", nxbuf);
-      buf_drain_to(&tb, b);
-      if (void_tail) buf_puts(b, ")");
-      }
-    buf_puts(b, "; ");
-  }
-  else if (nx_own && as_expr && g_cg.loop.next_var && bn3 > 0 &&
-           (nt_kind(nt, bd3[bn3 - 1]) == NK_IfNode || nt_kind(nt, bd3[bn3 - 1]) == NK_UnlessNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_CaseNode || nt_kind(nt, bd3[bn3 - 1]) == NK_BeginNode)) {
-    /* (a begin tail is the same: its body's and its rescues' values, `begin;
-       c ? (next v) : w; end`, were run and dropped) */
-    /* A conditional tail after a `next` guard (`next unless ok; k if c`):
-       emitted as a plain statement, its arms computed the value and dropped
-       it, so the block answered the carrier's nil and filter_map/select kept
-       nothing (#7283). Emit it as a tail whose arms store into the carrier,
-       as a `next` in one of them already does. */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    const char *sv_rv = g_cg.fn.res.var; int sv_rp = g_cg.fn.res.poly; TyKind sv_rty = g_cg.fn.res.ty;
-    int sv_rh = g_cg.fn.res.handle; int sv_ro = g_cg.fn.res.oint;
-    g_cg.fn.res.var = nxbuf; g_cg.fn.res.poly = g_cg.loop.res_poly;
-    g_cg.fn.res.ty = g_cg.loop.res_poly ? TY_POLY : nx_bt; g_cg.fn.res.handle = g_cg.loop.res_poly ? 0 : nx_h;
-    g_cg.fn.res.oint = g_cg.loop.next_oint && !g_cg.loop.res_poly && oint_kind(nx_bt);   /* the carrier is the oint: the arms store that form */
-    emit_stmt_tail(c, bd3[bn3 - 1], b, 0);
-    g_cg.fn.res.var = sv_rv; g_cg.fn.res.poly = sv_rp; g_cg.fn.res.ty = sv_rty; g_cg.fn.res.handle = sv_rh; g_cg.fn.res.oint = sv_ro;
-  }
-  else if (as_expr && !nx_own && want_h && bn3 > 0 && !stmts_diverge(c, bbody)) {
-    /* a yield read as the shared handle
-       answers its block's String as one */
-    /* (a block that ends in a raise has no String to answer: asked for its
-       handle, `raise "b"` was wrapped as one, a void in sp_strface_h_bytes, and the
-       C did not build. Its statements run in the arms below, and the slot
-       takes the nil the end of the splice gives a body that diverges.) */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    /* the tail's own setup stays inside the splice, after the parameter
-       bindings (as the arms below keep it) */
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_strbuf_handle_of(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !nx_own && bn3 > 0 &&
-           nt_type(nt, bd3[bn3 - 1]) &&
-           (nt_kind(nt, bd3[bn3 - 1]) == NK_IfNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_UnlessNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_CaseNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_CaseMatchNode ||
-            /* `wrap { risky rescue fallback }`: the statement form of a
-               rescue modifier is an if/else over setjmp, whose two arms
-               compute the value and drop it. Same void tail as the rest. */
-            nt_kind(nt, bd3[bn3 - 1]) == NK_RescueModifierNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_BeginNode ||
-            /* a loop's value is nil: into a boxed slot, the boxed nil its
-               expression form ends in (as statements the splice's value was
-               the loop's trailing counter decrement, an int, #9488) */
-            (want_poly && (nt_kind(nt, bd3[bn3 - 1]) == NK_WhileNode ||
-                           nt_kind(nt, bd3[bn3 - 1]) == NK_UntilNode)) ||
-            /* a String written to a variable, read as the String's text:
-               the statement form's value is the variable's shared handle */
-            (want_ty == TY_STRING && !want_h && block_tail_writes_string_var(c, bd3[bn3 - 1])) ||
-            /* a number written to a variable that can be nil: the statement
-               form's value is the variable's oint */
-            (!ywo && block_tail_writes_oint_var(c, bd3[bn3 - 1])) ||
-            block_tail_needs_value_form(c, bd3[bn3 - 1]))) {
-    /* A GNU statement-expression's value is its last statement only when that
-       statement is an EXPRESSION; a trailing if/case/begin STATEMENT yields
-       void, so a block whose value is such a construct (`wrap { if c then a
-       else b end }`) produced a void ({...}). Emit the tail value-compound as
-       an expression (a bare-expression tail already carries its value). */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    /* the tail's own prelude stays INSIDE the splice, after the parameter
-       bindings above it: hoisted to the enclosing statement, a forwarded
-       proc's yield read the block parameter before it was bound */
-    /* the expression itself is rendered aside first: an emitter writes its
-       prelude while it is part-way through the expression text, and with
-       the prelude buffer being `b` that text would have landed in the
-       middle of a call's argument list (a proc-forwarded yield's rooted
-       argument temp, #4662) */
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      /* into a boxed slot the tail goes boxed unless it already is one: a
-         String mutator on a String held as the shared handle (`buf << x`)
-         answered its bytes where the box was read (#8399), and an if or case
-         over Strings (`b.call` answering `c ? s : t`) handed the bytes to
-         an sp_RbVal slot. The box carries the handle, as `yield`'s does. */
-      if (want_poly && repr_of(c, bd3[bn3 - 1]).kind != RK_BOXED)
-        emit_boxed(c, bd3[bn3 - 1], &tb);
-      else if (ywo) emit_oint_expr(c, bd3[bn3 - 1], want_ty, &tb);
-      /* (a boxed tail into a slot of a settled scalar type, a begin over a call no class answers beside a block
-         that yields an Integer: unboxed to it, as the slot reads it) */
-      else if (!want_poly && repr_of(c, bd3[bn3 - 1]).kind == RK_BOXED && nt_kind(nt, bd3[bn3 - 1]) == NK_BeginNode &&
-               is_scalar_ret(want_ty) && !ty_is_nil_void_or_unknown(want_ty)) {
-        Buf eb; memset(&eb, 0, sizeof eb);
-        emit_expr(c, bd3[bn3 - 1], &eb);
-        emit_unbox_text(c, want_ty, eb.p ? eb.p : "sp_box_nil()", &tb);
-        free(eb.p);
-      }
-      /* (a tail of no type that raises, `p a.missing` beside a block that yields true: run for the raise, the
-         slot's placeholder after it, which the raise never reaches) */
-      else if (!want_poly && !ywo && block_tail_raises_untyped(c, nt_paren_single(c->nt, bd3[bn3 - 1]), want_ty)) {
-        Buf eb; memset(&eb, 0, sizeof eb);
-        emit_expr(c, bd3[bn3 - 1], &eb);
-        buf_printf(&tb, "((void)(%s), %s)", eb.p ? eb.p : "0", default_value_from_compiler(c, want_ty));
-        free(eb.p);
-      }
-      /* (an if whose arms only raise is rendered boxed too) */
-      else if (!want_poly && !ty_is_nil_void_or_unknown(want_ty) && untyped_cond_node(c, bd3[bn3 - 1]))
-        emit_unresolved_coerced(c, bd3[bn3 - 1], want_ty, &tb);
-      else emit_expr(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !nx_own && want_poly && bn3 > 0 &&
-           nt_kind(nt, bd3[bn3 - 1]) == NK_CallNode && block_tail_arg_raises(c, bd3[bn3 - 1])) {
-    /* a call whose `&` argument cannot become a block raises TypeError
-       before it runs (`t { xs.each(&[1]) }`): its value never comes, and
-       the boxed slot takes nil, where the statement form re-read the
-       iterator's receiver into it */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_expr(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_puts(b, "(void)(");
-      buf_drain_to(&tb, b);
-      buf_puts(b, "); sp_box_nil(); ");
-      }
-  }
-  else if (as_expr && !nx_own && want_poly && bn3 > 0 &&
-           (ty_is_object(repr_as_ty(c, bd3[bn3 - 1])) ||
-            /* A CALL whose value the statement form does not carry: `p x`
-               emits as fputs + putchar, so the statement expression's value is
-               putchar's int rather than the call's own. Emitting the tail as an
-               expression is what makes the splice's value the block's value
-               (#3781). */
-            (nt_kind(nt, bd3[bn3 - 1]) == NK_CallNode &&
-             repr_of(c, bd3[bn3 - 1]).kind == RK_BOXED) ||
-            /* a scalar tail into the poly slot the yield was typed for (a
-               block answering an Integer where another site's answers a
-               String): boxed, or the splice handed the raw sp_int to an
-               sp_RbVal (`groups[yield(x)] ||= []` under two block kinds) */
-            repr_as_ty(c, bd3[bn3 - 1]) == TY_INT || repr_as_ty(c, bd3[bn3 - 1]) == TY_FLOAT ||
-            repr_as_ty(c, bd3[bn3 - 1]) == TY_STRING || repr_is_strbuf(repr_of(c, bd3[bn3 - 1])) ||
-            repr_as_ty(c, bd3[bn3 - 1]) == TY_BOOL ||
-            repr_as_ty(c, bd3[bn3 - 1]) == TY_SYMBOL ||
-            /* an Array or a Hash tail likewise (`{ |x| [x, nil] }` beside a
-               site whose block answers an Integer) */
-            ty_is_array(repr_as_ty(c, bd3[bn3 - 1])) || ty_is_hash(repr_as_ty(c, bd3[bn3 - 1]))) &&
-           nt_type(nt, bd3[bn3 - 1]) &&
-           nt_kind(nt, bd3[bn3 - 1]) != NK_ReturnNode) {
-    /* concrete-typed bare tail into a poly slot: box it (#3278) */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    /* the tail's prelude stays inside the splice here too: a forwarded
-       proc's `f.call(__fwd)` read its parameter's slot ahead of the binding
-       when the read was hoisted to the enclosing statement */
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_boxed(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !nx_own && bn3 > 0 &&
-           block_tail_raises_untyped(c, nt_paren_single(c->nt, bd3[bn3 - 1]), want_ty)) {
-    /* An untyped call tail (a method no class answers) lowers to the gate's
-       NoMethodError raise, an sp_RbVal; spliced bare, it became the value of
-       a statement expression read into the yield's typed slot, and the C did
-       not compile when another site's block typed that slot (`try { 1 }` then
-       `try { obj.missing }`). The raise never returns, so coerce it to the
-       slot as emit_unresolved_coerced does for any typed store; the `next`
-       arm above drops the same tail for the same reason. A read of a
-       constant defined nowhere is the same raise, valued as a Class
-       (`try { 1 }` then `try { Nope }`). */
-    /* Under --int-overflow=promote the slot is poly where it was an
-       Integer, and a raise arm of no type answers a placeholder of its own
-       (`nil.at(0)`'s 0): evaluated for the raise, the slot gets its nil. */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      if (want_ty == TY_POLY) {
-        buf_puts(&tb, "((void)(");
-        emit_expr_for_effect(c, bd3[bn3 - 1], &tb);
-        buf_puts(&tb, "), sp_box_nil())");
-      }
-      else emit_unresolved_coerced(c, bd3[bn3 - 1], want_ty, &tb);
-      cg_pre_leave(svp3);
-      /* a slot holding its nil beside the value takes the raise's dummy as
-         its nil: the raise never returns */
-      if (ywo) buf_printf(b, "((void)(%s), %s)", tb.p ? tb.p : "0", oint_nil(want_ty));
-      else if (tb.p) buf_puts(b, tb.p);
-      free(tb.p); }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !nx_own && bn3 > 0 && ywo && !nx_tail_stmt && !nt_is_jump(nt, bd3[bn3 - 1])) {
-    /* a bare tail wanted as the yield's oint: its oint form is the value (a
-       jump has none: the splice below runs it and gives the slot its nil) */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_oint_expr(c, bd3[bn3 - 1], want_ty, &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !rd_lbl && !nx_own && bn3 > 0 && !nx_tail_stmt &&
-           (nt_kind(nt, bd3[bn3 - 1]) == NK_CallOrWriteNode || nt_kind(nt, bd3[bn3 - 1]) == NK_CallAndWriteNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_IndexOrWriteNode || nt_kind(nt, bd3[bn3 - 1]) == NK_IndexAndWriteNode ||
-            nt_kind(nt, bd3[bn3 - 1]) == NK_IndexOperatorWriteNode ||
-            /* (and `m[0] = 1` on an Array subclass's instance, whose statement form is the in-place set's) */
-            (c->has_arysub && nt_kind(nt, bd3[bn3 - 1]) == NK_CallNode && nt_str(nt, bd3[bn3 - 1], "name") &&
-             sp_streq(nt_str(nt, bd3[bn3 - 1], "name"), "[]=")))) {
-    /* a conditional attribute write (`o.a ||= v`) as the tail: its statement
-       form casts the write to void, the calls being its point there, which
-       left the statement expression without a value where the yield's was
-       read (`r = yield` over `try { o.v ||= 1 }`: the C build stopped). The
-       value form runs the write and answers the attribute. An element's
-       (`h[k] ||= v`, `&&=`, `+=`) is the same: its statement form is a
-       block of C statements (#9123's cache, `@store[k] ||= render`). */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) emit_stmt(c, bd3[k3], b, 0);
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_expr(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else if (as_expr && !nx_own && bn3 > 0 && !nx_tail_stmt &&
-           (stmt_form_drops_value(c, bd3[bn3 - 1]) ||
-            (nt_kind(nt, bd3[bn3 - 1]) == NK_CallNode &&
-             ((repr_of(c, bd3[bn3 - 1]).opt_producer && tail_iter_receiver(c, bd3[bn3 - 1]) < 0) ||
-              sn_guard_pending(c, bd3[bn3 - 1]) ||
-              (iter_fwd_proc_to_driver(c, bd3[bn3 - 1]) && !an_fwd_block_may_be_nil(c, bd3[bn3 - 1])) ||
-              cplan_nil(c, bd3[bn3 - 1]) == CN_ANSWER || cplan_nil(c, bd3[bn3 - 1]) == CN_PROGRAM ||
-              output_tail_drops_block(c, bd3[bn3 - 1]))) ||
-            (!ty_is_nil_void_or_unknown(repr_as_ty(c, bd3[bn3 - 1])) && upl_call_site(c, bd3[bn3 - 1])) ||
-            ivar_write_tail_marked(c, bd3[bn3 - 1]))) {
-    /* a tail call answering its oint, read as the statement expression's
-       value in the plain form: emitted as the value, not as a statement
-       (which discards an oint); an ivar write whose statement ends in its
-       assigned mark (`civ_C_x__set = 1;`, which the statement expression
-       would read as its value) the same; a `&.` call whose nil guard is pending is the
-       same, its statement form being the guard around a call whose value is
-       dropped, and so is a callable handed to the enumerable driver on a
-       boxed receiver (`t { a.map(&pr) }`, iter_fwd_proc_to_driver) when the
-       callable is never nil; and a call that records its site for a
-       warn(uplevel:) below it, whose statement form is a C block */
-    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
-    for (int k3 = 0; k3 < bn3 - 1; k3++) {
-      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-      emit_stmt(c, bd3[k3], b, 0);
-    }
-    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    { Buf tb; memset(&tb, 0, sizeof tb);
-      CgPre svp3 = cg_pre_enter(b, 0);
-      emit_expr(c, bd3[bn3 - 1], &tb);
-      cg_pre_leave(svp3);
-      buf_drain_to(&tb, b);
-      }
-    buf_puts(b, "; ");
-  }
-  else {
-    if (rd_lbl && block_of_body(c, bbody) >= 0) g_redo.pending = rd_lbl;
-    else if (rd_lbl && as_expr) buf_printf(b, "_redo_%d: ; ", rd_lbl);
-    else if (rd_lbl) { emit_indent(b, indent); buf_printf(b, "_redo_%d: ;\n", rd_lbl); }
-    emit_stmts(c, bbody, b, as_expr ? 0 : (nx_own ? indent + 1 : indent));
-    /* The block's value is its last statement, and this splice is read as the
-       value of a statement expression. A receiver-returning iterator there
-       emits as a loop with no value, so the slot it feeds gets void (or, for
-       an Array receiver, the loop counter). Put the receiver back. */
-    if (as_expr && bbody >= 0) {
-      int bn4 = 0; const int *bd4 = nt_arr(c->nt, bbody, "body", &bn4);
-      int rr4 = (bd4 && bn4 > 0) ? tail_iter_receiver(c, bd4[bn4 - 1]) : -1;
-      if (rr4 >= 0) { emit_tail_recv_value(c, bd4[bn4 - 1], rr4, b); buf_puts(b, "; "); }
-      /* a tail that jumps (`helper { break :x }`) leaves the statement
-         expression without a value: give it the slot's nil, never reached,
-         or the expression was void where the yield's value was read (#8215) */
-      if (rr4 < 0 && bd4 && bn4 > 0 && nt_is_jump(c->nt, bd4[bn4 - 1])) {
-        if (want_poly || ty_is_untyped(want_ty)) buf_puts(b, "sp_box_nil(); ");
-        else if (ywo) buf_printf(b, "%s; ", oint_nil(want_ty));
-        else if (want_ty != TY_VOID) buf_printf(b, "%s; ", default_value_from_compiler(c, want_ty));
-      }
-      else if (bd4 && bn4 > 0 && (want_poly || (!ty_is_nil_void_or_unknown(want_ty))) &&
-               block_tail_lacks_value(c, nt_paren_single(c->nt, bd4[bn4 - 1]), want_poly))
-        buf_printf(b, "%s; ", want_poly ? "sp_box_nil()" : default_value_from_compiler(c, want_ty));
-      /* a call of the method's block as the tail (`{ |v| b.call(v) }`, a
-         forwarder's arm) where this site's block answers nil: the call is
-         spliced as that block's statements, which have no value for the
-         boxed slot. Only where that block's own last statement has no typed
-         value (block_site_tail_untyped): a typed one is never given nil. */
-      else if (bd4 && bn4 > 0 && want_poly && is_block_call(c, bd4[bn4 - 1]) &&
-               ty_is_nil_void_or_unknown(repr_as_ty(c, bd4[bn4 - 1])) && block_site_tail_untyped(c))
-        buf_puts(b, "sp_box_nil(); ");
-    }
-  }
+  emit_block_spliced_body(c, bbody, bd3, bn3, as_expr, want_ty, want_poly, want_h, ywo, indent, rd_lbl, rd_head, &nx, b);
   if (rd_lbl) g_cg.fn.redo_depth--;
-  if (nx_own) {
-    if (as_expr) { nx_carried = g_cg.loop.next_var != NULL; buf_printf(b, "} while(0); %s; ", nx_carried ? nxbuf : "(void)0"); }
+  if (nx.own) {
+    if (as_expr) { nx.carried = g_cg.loop.next_var != NULL; buf_printf(b, "} while(0); %s; ", nx.carried ? nx.var : "(void)0"); }
     else { emit_indent(b, indent); buf_puts(b, "} while(0);\n"); }
   }
   cg_frame_leave(&sv_cg);
   g_ytgt_cur = sv_ytgt_cur;
-  BI_METHOD_SIDE();
+  bi_method_side(&bi);
   hcv_alias_drop(hcv_amark);
   if (as_expr) {
-    /* `{ return e }`: the block exits the enclosing function, so the
-       statement-expr's tail is unreachable -- but C still needs a value
-       expression there (a trailing `return;` makes the ({...}) void).
-       `{ raise "x" }` leaves the same hole: the block never produces a value,
-       and the slot it feeds is typed from the OTHER call sites' blocks, so
-       the splice landed a void where an sp_int was wanted and the C did not
-       build -- `@v = yield`, `t += yield i`, and a bare `yield` in a method
-       carrying a rescue all stopped a program that CRuby runs. */
-    int bn2 = 0; const int *bd2 = bbody >= 0 ? nt_arr(nt, bbody, "body", &bn2) : NULL;
-    int tail_ret = bn2 > 0 &&
-                   nt_kind(nt, bd2[bn2 - 1]) == NK_ReturnNode;
-    /* (a `break` leaves the call the yield is in, as a return leaves the method) */
-    int tail_brk = bn2 > 0 && nt_kind(nt, bd2[bn2 - 1]) == NK_BreakNode;
-    /* ...or the last statement of parentheses or a plain `begin` it ends in
-       (`{ begin break v end }`, `{ (break v) }`) */
-    for (int tl = bn2 > 0 ? bd2[bn2 - 1] : -1, guard = 0; !tail_brk && tl >= 0 && guard < 64; guard++) {
-      NodeKind tk = nt_kind(nt, tl);
-      int inner = -1;
-      if (tk == NK_ParenthesesNode) inner = nt_ref(nt, tl, "body");
-      else if (tk == NK_BeginNode && nt_ref(nt, tl, "rescue_clause") < 0 && nt_ref(nt, tl, "ensure_clause") < 0 &&
-               nt_ref(nt, tl, "else_clause") < 0) inner = nt_ref(nt, tl, "statements");
-      else break;
-      if (inner >= 0 && nt_kind(nt, inner) == NK_StatementsNode) {
-        int in = 0; const int *iv = nt_arr(nt, inner, "body", &in);
-        inner = in > 0 ? iv[in - 1] : -1;
-      }
-      tl = inner;
-      if (tl >= 0 && nt_kind(nt, tl) == NK_BreakNode) tail_brk = 1;
-    }
-    /* (not after a `next` carrier: the splice already ends in it, the value
-       of the block's `next`s, and a filler after it answered the slot's nil
-       for `{ next v if c; raise "x" }` where `next v` was taken) */
-    if (!nx_carried && (tail_ret || tail_brk || stmts_diverge(c, bbody))) {
-      /* The filler is read as the value of the statement expression, so the
-         type it has to have is the CONSUMER's -- want_ty -- not the type of
-         the value the unreachable return carries. Taking the return's own put
-         a String literal in a poly yield slot and stopped the build: the two
-         only agree when the block's value and the method's return happen to
-         be the same type, which is the case that had been tried. */
-      TyKind ft = want_ty;
-      /* Only a `return` carries a value whose type can stand in; a raise's
-         argument is its MESSAGE, and taking that put a String where an int
-         slot was wanted. */
-      if ((ty_is_nil_void_or_unknown(ft)) && tail_ret) {
-        int rn; const int *rv = nt_call_args(nt, bd2[bn2 - 1], &rn);
-        TyKind rt2 = rn > 0 ? repr_as_ty(c, rv[0]) : TY_INT;
-        ft = is_scalar_ret(rt2) ? rt2 : TY_INT;
-      }
-      if (ty_is_nil_void_or_unknown(ft)) ft = TY_INT;
-      /* a yield wanted as its oint (an Integer or a Float beside a nil) takes
-         the oint's nil: the bare 0 did not fit it (`m { 1 }` then
-         `m { raise "x" }`, the second read by `p`) */
-      if (ywo && oint_kind(ft)) buf_printf(b, " %s;", oint_nil(ft));
-      /* a by-value object is a bare struct: default_value's NULL is ill-typed */
-      else if (ty_is_object(ft) && comp_ty_value_obj(c, ft))
-        buf_printf(b, " (sp_%s){0};", c->classes[ty_object_class(ft)].c_name);
-      else
-        buf_printf(b, " %s;", default_value_from_compiler(c, ft));
-    }
+    if (!nx.carried) emit_block_spliced_diverge_filler(c, bbody, want_ty, ywo, b);
     buf_puts(b, "})");
   }
   view_unbind(argov_saved);
   ren_copy_free(&bi.k);
-  #undef BI_BLOCK_SIDE
-  #undef BI_METHOD_SIDE
 }
 
 /* Does binding block blk's parameters itself run in the block's `$~` frame: a `&` parameter, whose proc records
