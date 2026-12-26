@@ -3337,10 +3337,15 @@ int emit_attr_writer_splat_store(Compiler *c, int id, const HolderRef *h, int ow
   TyKind slot = h->r.as_ty;
   int tval = ++g_tmp, ta = ++g_tmp;
   emit_gc_root_tmp(c, ty_object(rc), receiver, b);
-  buf_printf(b, " sp_RbVal _t%d = ({ sp_PolyArray *_t%d = sp_poly_to_poly_array(", tval, ta);
-  emit_boxed(c, ex, b);
-  buf_printf(b, "); sp_arity_check(_t%d->len, 1, 1, NULL); _t%d->data[0]; }); SP_GC_ROOT_RBVAL(_t%d); ",
-             ta, ta, tval);
+  Buf exb = {0}, spre = {0}, *svp = cg_pre_capture(&spre);
+  emit_boxed(c, ex, &exb);
+  cg_pre_restore(svp);
+  buf_puts(b, " ");
+  buf_drain_to(&spre, b);
+  buf_printf(b, "sp_RbVal _t%d = ({ sp_PolyArray *_t%d = sp_poly_to_poly_array(%s); "
+                "sp_arity_check(_t%d->len, 1, 1, NULL); _t%d->data[0]; }); SP_GC_ROOT_RBVAL(_t%d); ",
+             tval, ta, exb.p ? exb.p : "sp_box_nil()", ta, ta, tval);
+  free(exb.p);
   emit_frozen_obj_guard(c, rc, self, b);
   char mark_buf[300];
   const char *mark = ivar_set_mark(c, owner, field, self, "->", mark_buf, sizeof mark_buf);
