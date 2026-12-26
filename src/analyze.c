@@ -2828,6 +2828,15 @@ static void compute_reachable_once(Compiler *c, int typed) {
         if (_e >= 0 && !c->scopes[_e].replaced && !cr_reach_settled(c, _e)) cr_live_reach(&lv, _e); } } while (0)
     if (has_kint) { MARK_CONV("to_int"); MARK_CONV("to_str"); MARK_CONV("to_i"); }
     if (has_dkey || has_kenc) MARK_CONV("to_str");
+    /* a native binding's String parameter, or one of its rest, takes a program object through its #to_str, which
+       the binding's C calls (sp_obj_to_str_fn): no call names it, and a library method that happened to name a
+       conversion (StringIO#printf's format) was all that reached it */
+    for (int k = 0; k < c->n_native_methods; k++) {
+      const NativeMethod *m = &c->native_methods[k];
+      int str = m->rest;
+      for (int a = 0; !str && a < m->nargs; a++) str = m->args[a] && sp_streq(m->args[a], "string");
+      if (str) { MARK_CONV("to_str"); break; }
+    }
     if (has_kcap) MARK_CONV("to_int");
     /* a program's own #to_int is the conversion every Integer slot of a
        builtin asks (a step's limit, bytesplice's length, with_index's offset),
