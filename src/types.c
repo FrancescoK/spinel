@@ -1087,11 +1087,14 @@ TyKind fold_sum_type(TyKind seed, TyKind elem, int promote) {
 }
 
 TyIterShape ty_iter_shape(const char *name) {
-  if (!name) return TY_ITER_NONE;
-  if (is_map_alias(name)) return TY_ITER_MAP;
-  if (is_select_alias(name)) return TY_ITER_SELECT;
-  if (sp_streq(name, "reject")) return TY_ITER_REJECT;
-  return TY_ITER_NONE;
+  switch (iter_op_of_name(name)) {
+    case ITER_OP_MAP:
+    case ITER_OP_COLLECT: return TY_ITER_MAP;
+    case ITER_OP_SELECT:
+    case ITER_OP_FILTER:  return TY_ITER_SELECT;
+    case ITER_OP_REJECT:  return TY_ITER_REJECT;
+    default:              return TY_ITER_NONE;
+  }
 }
 
 /* Read off the iterator rows (builtin_ops.c iter_rows). A Hash's pair is

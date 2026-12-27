@@ -3157,7 +3157,8 @@ void declare_local(Compiler *c, Buf *b, LocalVar *lv, int vol) {
    `.call` statement expression shares the caller's scope) declares its
    method-scope locals under per-frame unique names so a same-named caller
    local in an argument expression is not captured by the declaration. */
-void declare_local_named(Compiler *c, Buf *b, LocalVar *lv, const char *name, int vol) {
+static void declare_local_named_ex(Compiler *c, Buf *b, LocalVar *lv, const char *name, int vol,
+                                   int emit_root, int *out_rooted) {
   Repr lr = repr_of_slot(c, lv);
   TyKind t = lr.as_ty;
   int handle = lr.handle;
@@ -3209,8 +3210,16 @@ void declare_local_named(Compiler *c, Buf *b, LocalVar *lv, const char *name, in
   /* A String slot takes SP_GC_ROOT_STR (not SP_GC_ROOT) so sp_mark_string
      follows a mutable payload (marker 0xfd) back to its owning handle; value
      objects root each String field on its own indented line. */
-  emit_gc_root_lv_lines(c, t, handle, name, "    ", b);
+  if (emit_root) {
+    size_t r0 = b->len;
+    emit_gc_root_lv_lines(c, t, handle, name, "    ", b);
+    if (out_rooted && b->len > r0) *out_rooted = 1;
+  }
   free(cty.p);
+}
+
+void declare_local_named(Compiler *c, Buf *b, LocalVar *lv, const char *name, int vol) {
+  declare_local_named_ex(c, b, lv, name, vol, 1, NULL);
 }
 
 /* A `loop { }` call emits a setjmp (to rescue StopIteration and terminate), so
@@ -4638,14 +4647,23 @@ static int method_reads_match_regs(Compiler *c, Scope *s) {
          (g_cgp.records_re_home && subtree_reads_match_regs(c, s->body));
 }
 
+static void emit_scope_decls_full(Compiler *c, Scope *s, Buf *b, size_t *ends,
+                                  const unsigned char *root_mask, int *out_has_roots);
+
 void emit_scope_decls(Compiler *c, Scope *s, Buf *b) {
-  emit_scope_decls_ends(c, s, b, NULL);
+  emit_scope_decls_full(c, s, b, NULL, NULL, NULL);
 }
 
 /* emit_scope_decls, noting in ends[i] where local i's declaration text ends
    (a local that declares nothing ends where the one before it did). The top
    level's split (main_body_split) moves each declaration by these. */
 void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
+  emit_scope_decls_full(c, s, b, ends, NULL, NULL);
+}
+
+static void emit_scope_decls_full(Compiler *c, Scope *s, Buf *b, size_t *ends,
+                                  const unsigned char *root_mask, int *out_has_roots) {
+  int any_root = 0;
   int si = (int)(s - c->scopes);
   int has_begin = scope_has_begin(c, si);
   /* $~ and the $1.. globals derived from it are frame-local in Ruby: a match
@@ -4675,8 +4693,10 @@ void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
      so the proc box survives a GC fired by an allocation in the block body (or
      by the cell allocations just below). Without this the box's only reference
      is an untracked C parameter -- use-after-free on the next blk.call. */
-  if (s->blk_param && s->blk_param[0] && !s->yields)
+  if (s->blk_param && s->blk_param[0] && !s->yields) {
     buf_printf(b, "    SP_GC_ROOT(lv_%s);\n", s->blk_param);
+    any_root = 1;
+  }
   char **volnames = NULL; int nvol = 0, all_vol = 0;
   if (has_begin) begin_volatile_names(c, si, &volnames, &nvol, &all_vol);
   /* A cell made on entry allocates, and a parameter declared after it is
@@ -4707,6 +4727,7 @@ void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
        scope share storage. A param's incoming value is copied into the cell;
        a body local starts at 0. Int and proc cells supported. */
     if (lv->is_cell) {
+      any_root = 1;
       if (s == g_cdefer_scope && cdefer_local_ok(c, s, lv)) {
         emit_cell_decl_deferred(c, s, lv, b);
         if (i < last_ref_param) lazy_before = 1;
@@ -4718,13 +4739,14 @@ void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
       else emit_cell_decl(c, s, lv, b);
       continue;
     }
+    int want_root = !root_mask || root_mask[i];
     if (lv->is_param && has_begin && (all_vol || name_list_has(volnames, nvol, lv->name))) {
       /* a parameter the body reassigns inside a begin and reads after the
          rescue or a retry's longjmp: a volatile local copy of the incoming
          value (the signature names it lv_<name>__in) (#6552) */
       LocalVar cp = *lv; cp.is_param = 0;
       Buf d; memset(&d, 0, sizeof d);
-      declare_local(c, &d, &cp, 1);
+      declare_local_named_ex(c, &d, &cp, cp.name, 1, want_root, &any_root);
       /* declare_local initialises to the type's nil: take the argument */
       char *eq = d.p ? strstr(d.p, " = ") : NULL;
       if (eq) {
@@ -4740,15 +4762,19 @@ void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
          struct's first word (the tag). */
       Repr lr = repr_of_slot(c, lv);
       TyKind st = lr.as_ty;
-      if (!comp_ty_value_obj(c, st))
+      if (want_root && !comp_ty_value_obj(c, st)) {
+        size_t r0 = b->len;
         emit_gc_root_lv_lines(c, st, lr.handle, lv->name, "    ", b);
+        if (b->len > r0) any_root = 1;
+      }
     }
     else {
       int vol = has_begin && (all_vol || name_list_has(volnames, nvol, lv->name));
-      declare_local(c, b, lv, vol);
+      declare_local_named_ex(c, b, lv, lv->name, vol, want_root, &any_root);
     }
   }
   if (ends && s->nlocals > 0) ends[s->nlocals - 1] = b->len;
+  if (out_has_roots) *out_has_roots = any_root;
   free(late.p);
   free(volnames);
 }
@@ -10608,22 +10634,23 @@ static void gc_wb_insert_seg(Compiler *c, Buf *b, size_t fn_off) {
    File.open(path).probe or Time.at(1).probe. Like a boxed receiver or
    a String read, that self may be the only reference during the body.
    Ordinary user objects keep their existing caller-owned lifetime. */
-static void emit_method_self_root(Compiler *c, const Scope *s, ScopeSelfKind sk, Buf *b) {
+static int emit_method_self_root(Compiler *c, const Scope *s, ScopeSelfKind sk, Buf *b) {
   int handle = sk == SA_SELF_STRBUF;
   TyKind t = handle || sk == SA_SELF_STR_BYTES ? TY_STRING
            : sk == SA_SELF_BOXED ? TY_POLY : builtin_self_pointer_type(sk);
   /* (a reopened Enumerator's self is a collected struct its caller may hold no other way) */
   if (sk == SA_SELF_PTR && s->class_id >= 0 && s->class_id == comp_core_class(c, CORE_ENUMERATOR)) t = TY_ENUMERATOR;
-  if (t == TY_VOID) return;
+  if (t == TY_VOID) return 0;
   if (!handle) {
-    if (s->class_id < 0 || s->is_cmethod || s->def_node < 0) return;
+    if (s->class_id < 0 || s->is_cmethod || s->def_node < 0) return 0;
     /* (a define_method's body is its block's: the scope's own) */
     int body = t == TY_ENUMERATOR ? s->body : nt_ref(c->nt, s->def_node, "body");
-    if (body < 0 || !subtree_may_allocate(c, body)) return;
+    if (body < 0 || !subtree_may_allocate(c, body)) return 0;
   }
   buf_puts(b, "    ");
   emit_gc_root_var_h(c, t, handle, "self", b);
   buf_puts(b, "\n");
+  return 1;
 }
 /* A method whose container return seed gave way to the box its body answers
    (Scope.ret_rbs_cont) is emitted as two functions: the body under
@@ -10966,16 +10993,45 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir
   }
   int si = (int)(s - c->scopes);
   ScopeAbi abi = repr_scope_abi(c, si);
+  int pr_frame = scope_creates_returning_proc(c, si);
+  /* Lower to LIR and compute exact CFG-live local roots BEFORE emitting the
+     prologue so emit_scope_decls_full receives an explicit root mask rather
+     than editing already-written C text (A5). */
+  const char *lir_reason = pr_frame ? "pr-frame" : NULL;
+  LirFunc *lfn = NULL;
+  unsigned char *lir_root_mask = NULL;
+  if (g_opt_lir || g_dump_lir || g_lir_trace) {
+    lfn = lir_reason ? NULL : lir_lower_method(c, s, &lir_reason);
+    if (lfn) {
+      lir_compute_gc_roots(lfn);
+      if (g_dump_lir && lir_dump) lir_dump_func(c, lfn, lir_dump);
+      if (g_opt_lir && lfn->local_needs_root && s->nlocals > 0) {
+        int prologue_may_gc = g_cgp.uses_finalizers ||
+                              (g_cgp.uses_traps && sig_polls() && poll_scope_on_cycle(c, si));
+        for (int li = 0; !prologue_may_gc && li < s->nlocals; li++) {
+          if (s->locals[li].is_cell || s->locals[li].rbs_box) prologue_may_gc = 1;
+        }
+        lir_root_mask = sp_xcalloc((size_t)s->nlocals, 1);
+        for (int li = 0; li < s->nlocals; li++) {
+          int needed = (li < lfn->nlocals) ? lfn->local_needs_root[li] : 1;
+          lir_root_mask[li] = (unsigned char)((needed || s->locals[li].is_cell ||
+                                               (prologue_may_gc && s->locals[li].is_param)) ? 1 : 0);
+        }
+      }
+    }
+  }
   size_t gc_save_off = b->len;
   buf_puts(b, "    SP_GC_SAVE();\n");
   size_t gc_save_len = b->len - gc_save_off;
-  emit_method_self_root(c, s, abi.self_kind, b);
+  int self_rooted = emit_method_self_root(c, s, abi.self_kind, b);
   /* a define_method block's locals of its definer are cells it reads through the environment loaded here */
   NameSet env_names = {0};
   char env_st[32];
+  int env_rooted = 0;
   if (s->env_host) {
     emit_env_load(c, s, b, &env_names, env_st, sizeof env_st);
     g_cg.fn.cap_struct = env_st; g_cg.fn.cap_names = &env_names;
+    env_rooted = 1;
   }
   /* a def's closure cells are made where its closures take them */
   Scope *sv_cdscope = g_cdefer_scope, *sv_cdowner = g_cdefer_owner;
@@ -10983,9 +11039,9 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir
   g_cdefer_v = NULL; g_cdefer_n = g_cdefer_cap = 0;
   g_cdefer_scope = cdefer_method_ok(c, s) ? s : NULL;
   g_cdefer_owner = g_cdefer_scope;
-  size_t decls_off = b->len;
-  emit_scope_decls(c, s, b);
-  size_t decls_end = b->len;
+  int decls_rooted = 0;
+  emit_scope_decls_full(c, s, b, NULL, lir_root_mask, &decls_rooted);
+  free(lir_root_mask);
   g_cdefer_scope = NULL;
   /* a method's entry is a safe point for pending finalizers (sp_gc.h) */
   if (g_cgp.uses_finalizers) buf_puts(b, "    SP_FIN_POLL();\n");
@@ -11034,7 +11090,7 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir
      needs the frame all the same -- the proc of a block given to a poly
      receiver's #each, whose `return` otherwise came out as a C return from
      the proc function (#flat_find in ruby-vips). */
-  int pr_frame = scope_creates_returning_proc(c, si);
+  /* (pr_frame computed ahead of emit_scope_decls_full above) */
   /* a frame a warn(uplevel:) counts is recorded until the method returns
      (mark_warn_uplevel) */
   if (s->upl_id) buf_printf(b, "    int SP_CLEANUP(sp_upl_leave) _upl_m = sp_upl_enter(%d); (void)_upl_m;\n", s->upl_id);
@@ -11079,50 +11135,9 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee, Buf *lir
   }
   int lir_done = 0;
   if (g_opt_lir || g_dump_lir || g_lir_trace) {
-    const char *lir_reason = pr_frame ? "pr-frame" : NULL;
-    LirFunc *lfn = lir_reason ? NULL : lir_lower_method(c, s, &lir_reason);
     if (lfn) {
-      lir_compute_gc_roots(lfn);
-      if (g_dump_lir && lir_dump) lir_dump_func(c, lfn, lir_dump);
       if (g_opt_lir) {
-        if (lfn->local_needs_root && b->p && decls_end <= b->len) {
-          /* If the prologue itself can trigger GC before LIR bb0 (cell allocation,
-             RBS box decl, finalizer poll, or cycle-entry signal trap poll), keep
-             all parameter roots intact across the prologue. */
-          int prologue_may_gc = g_cgp.uses_finalizers ||
-                                (g_cgp.uses_traps && sig_polls() && poll_scope_on_cycle(c, (int)(s - c->scopes)));
-          for (int li = 0; !prologue_may_gc && li < s->nlocals; li++) {
-            if (s->locals[li].is_cell || s->locals[li].rbs_box) prologue_may_gc = 1;
-          }
-          static const char *const RK[] = {
-            "SP_GC_ROOT(", "SP_GC_ROOT_RBVAL(", "SP_GC_ROOT_STR(", "SP_GC_ROOT_SRANGE(", NULL
-          };
-          for (int li = 0; li < lfn->nlocals && li < s->nlocals; li++) {
-            if (lfn->local_needs_root[li] || s->locals[li].is_cell ||
-                (prologue_may_gc && s->locals[li].is_param))
-              continue;
-            const char *rn = lfn->local_c_names ? lfn->local_c_names[li] : NULL;
-            if (!rn || !rn[0]) continue;
-            for (int rki = 0; RK[rki]; rki++) {
-              char pat[288];
-              int pn = snprintf(pat, sizeof pat, "    %s%s);\n", RK[rki], rn);
-              if (pn <= 0 || (size_t)pn >= sizeof pat) continue;
-              for (size_t pos = decls_off; pos + (size_t)pn <= decls_end; pos++) {
-                if (memcmp(b->p + pos, pat, (size_t)pn) == 0) {
-                  memmove(b->p + pos, b->p + pos + pn, b->len - (pos + (size_t)pn) + 1);
-                  b->len -= (size_t)pn;
-                  decls_end -= (size_t)pn;
-                  break;
-                }
-              }
-            }
-          }
-          int any_pr = 0;
-          for (size_t pos = gc_save_off; pos + 10 <= b->len; pos++) {
-            if (memcmp(b->p + pos, "SP_GC_ROOT", 10) == 0) { any_pr = 1; break; }
-          }
-          lfn->has_prologue_roots = (unsigned char)any_pr;
-        }
+        lfn->has_prologue_roots = (unsigned char)(self_rooted || env_rooted || decls_rooted);
         lir_emit_c(c, lfn, b);
         lir_done = 1;
       }

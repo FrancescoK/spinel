@@ -38,6 +38,17 @@ int poll_pred_quiet(Compiler *c, int pred);
 int poll_chunk_loop(Compiler *c, int id);
 int poll_chunk_body(Compiler *c, int body);
 int poll_pure_iter(Compiler *c, int id);
+/* Is `while v < bound` (or <=, >, >=) a counted Integer loop that terminates
+   on its own (no user calls, steps `v` once per pass)? */
+int poll_while_counted(Compiler *c, int pred, int body);
+int poll_chunk_writes_ivar(Compiler *c, int n, const char *nm);
+/* Step size of a chunk-eligible counted loop whose Integer bound is unchanged
+   by the body (0 if ineligible or if the body contains `next`). */
+long long poll_chunk_counted_step(Compiler *c, int pred, int body);
+/* Shared Layer 1 counted-while chunk eligibility for `while i < bound ... i += 1`
+   when signal polling is active without threads/finalizers. Outputs the counter
+   and bound AST nodes on success. */
+int poll_while_counted_chunk_plan(Compiler *c, int while_id, int *iv_node_out, int *bound_node_out);
 
 /* Can method si, or call n with its operands, never run a collection: no
    allocation and no safe point on the way? */

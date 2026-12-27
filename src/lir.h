@@ -63,7 +63,8 @@ enum {
 typedef struct {
   unsigned char may_gc;
   unsigned char may_raise;
-  unsigned char protect_mask; /* bitmask of LIR_PROT_* caller-protected operands */
+  unsigned char protect_mask;  /* bitmask of LIR_PROT_* caller-protected operands */
+  unsigned char mutates_array; /* 1 (default-conservative): may resize/mutate an Array */
 } LirEffects;
 
 typedef struct {
@@ -82,8 +83,6 @@ typedef struct {
   unsigned char is_opt;     /* slot stores sp_oint/sp_ofloat (or ivar nil-bit) */
   unsigned char is_cell;    /* HK_LOCAL: captured heap cell (*_cell_<name>), never aliased */
   unsigned char skip_wb;    /* HK_IVAR on stack-allocated value object (&self): no wb/frozen */
-  unsigned char const_immortal; /* HK_CONST: statically rooted, never reassigned */
-  unsigned char ivar_immortal;  /* HK_IVAR: init-only ivar on SA_SELF_PTR, rooted by caller's self */
   int cid;                  /* HK_IVAR: owning class index (-1 otherwise) */
   int idx;                  /* local / ivar / gvar ordinal */
   int ivar_nilbit_idx;      /* HK_IVAR opt: index in self->iv__nilb[], or -1 */
@@ -399,6 +398,7 @@ typedef struct {
   ScopeAbi abi;           /* settled Layer 1 method ABI (self, return Repr, void) */
   unsigned char has_prologue_roots; /* 1 if method prologue already roots self/params/locals */
   unsigned char is_toplevel; /* 1 for top-level _sp_main_body (RET_VOID jumps to exit label) */
+  unsigned char promote_mode; /* 1 when --int-overflow=promote is active */
   int n_ensure_slots;     /* count of ensure-state C frame slots (_luwN/_licN/_lrspN) */
   int nlocals;            /* frozen local count for core passes */
   char **local_c_names;   /* [nlocals] frozen C local names (`lv_<renamed>`) */
@@ -432,6 +432,14 @@ typedef struct {
   int *end_ii;              /* [nvals] exclusive last-use index for intra-block values */
   int n_logical_roots;      /* distinct non-aliased values with needs_root == 1 */
   int n_physical_roots;     /* distinct physical homes emitting SP_GC_ROOT* */
+  /* Verified read-only loop array-cache & fused-read plan (computed and
+     verified in lir.c; lir_emit.c prints directly without re-analyzing). */
+  int nhc;
+  int hc_slot[4];
+  TyKind hc_ty[4];
+  unsigned char *dead_hc_load; /* [nvals] 1 if LIR_LOAD_SLOT is subsumed by _hca/_hcd/_hcn */
+  unsigned char *spec_add;     /* [nvals] 1 if LIR_BINOP(ADD, x, small_k) is fused into cached get */
+  const LirInst **fused_uw;    /* [nvals] adjacent LIR_OPT_UNWRAP fused into cached opt get */
 } LirFramePlan;
 
 /* Compiler-free core IR construction, verification, rooting & frame planning (src/lir.c) */

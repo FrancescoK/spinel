@@ -4775,30 +4775,6 @@ int cplan_poly_attr_dispatch(Compiler *c, int id, const char *name, CplanPolyAtt
    builtin/FFI/Errno paths, no raising segments) and resolves to a leaf slot. */
 int cplan_const_path_plain_slot(Compiler *c, int id);
 
-/* Layer 1 oracle: 1 iff scope `mi` is proved never to allocate or trigger GC
-   on any non-raising execution path (whole-program fixpoint, conservative). */
-int cplan_scope_no_gc(Compiler *c, int mi);
-
-/* Layer 1 oracle: 1 iff constant `cv` is initialized once at top level and
-   never reassigned, so its `cst_*` global permanently roots its value. */
-int cplan_const_is_immortal(Compiler *c, const LocalVar *cv);
-
-/* Layer 1 oracle: 1 iff ivar `iv_idx` on class `cid` is only ever written
-   inside `initialize` (never overwritten in any other method, attr_writer,
-   instance_variable_set, or dynamic send) and `in_scope` is not `initialize`,
-   so on SA_SELF_PTR, `self` permanently roots `self->iv_*`. */
-int cplan_ivar_is_immortal(Compiler *c, const Scope *in_scope, int cid, int iv_idx);
-
-/* Layer 1 oracle: 1 iff `while i < bound ... i += 1` can be lowered as a
-   1024-iteration chunked outer/inner loop with the signal poll outside the
-   inner hot loop (no mutations to `i` or `bound` inside the body before step). */
-typedef struct {
-  int iv_node;
-  int bound_node;
-} CplanWhileChunk;
-
-int cplan_while_counted_chunk(Compiler *c, int while_id, CplanWhileChunk *out);
-
 static inline int cplan_scope_is_init(const Scope *s) {
   return !s || !s->name || sp_streq(s->name, "initialize");
 }

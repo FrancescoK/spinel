@@ -10,6 +10,7 @@
 #include "call_plan.h"
 #include "holder.h"
 #include "repr.h"
+#include "value_pos.h"
 
 static PollPlanEnv g_poll_env;
 static unsigned g_poll_gen;
@@ -558,6 +559,191 @@ int poll_chunk_body(Compiler *c, int body) {
   if (g_promote_mode || !poll_sig_polls() || g_poll_env.uses_threads || g_poll_env.uses_finalizers) return 0;
   (void)poll_pure_method(c, 0);
   return body < 0 || (!poll_has_loop(c->nt, body) && poll_pure_node(c, body, 0, 1));
+}
+
+static int poll_subtree_writes_local(const NodeTable *nt, int n, const char *name) {
+  if (n < 0 || !name) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (comp_is_local_write(k) || k == NK_LocalVariableOperatorWriteNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (nm && sp_streq(nm, name)) return 1;
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (poll_subtree_writes_local(nt, ch, name)) return 1;
+  return 0;
+}
+
+static int poll_is_call_write(NodeKind k) {
+  return k == NK_CallTargetNode || k == NK_CallOperatorWriteNode ||
+         k == NK_CallOrWriteNode || k == NK_CallAndWriteNode;
+}
+
+static int poll_is_index_write(NodeKind k) {
+  return k == NK_IndexOperatorWriteNode || k == NK_IndexOrWriteNode ||
+         k == NK_IndexAndWriteNode;
+}
+
+static int poll_is_call_or_index_write(NodeKind k) {
+  return poll_is_call_write(k) || poll_is_index_write(k);
+}
+
+static int poll_is_reflective_call(const char *cn) {
+  return !cn || is_send_family(cn) ||
+         sp_streq(cn, "instance_variable_set") || sp_streq(cn, "remove_instance_variable") ||
+         sp_streq(cn, "eval") || sp_streq(cn, "instance_eval") || sp_streq(cn, "instance_exec") ||
+         sp_streq(cn, "define_method") || sp_streq(cn, "define_singleton_method") ||
+         sp_streq(cn, "binding");
+}
+
+static int poll_subtree_bad(Compiler *c, int n, const char *v, int step, int *steps, int calls_ok) {
+  const NodeTable *nt = c->nt;
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_YieldNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_UntilNode) return 1;
+  if (!calls_ok && (poll_is_call_write(k) ||
+                    (poll_is_index_write(k) &&
+                     (poll_is_method_name(c, "[]") || poll_is_method_name(c, "[]=")))))
+    return 1;
+  if (k == NK_WhileNode) {
+    if (!poll_while_counted(c, nt_ref(nt, n, "predicate"), nt_ref(nt, n, "statements"))) return 1;
+    return poll_subtree_bad(c, nt_ref(nt, n, "statements"), v, step, steps, calls_ok);
+  }
+  if (comp_is_local_write(k) || k == NK_LocalVariableOperatorWriteNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (nm && sp_streq(nm, v)) { if (n != step) return 1; (*steps)++; }
+  }
+  if (k == NK_CallNode) {
+    const char *nm = nt_str(nt, n, "name");
+    if (!nm || nt_ref(nt, n, "block") >= 0 || (!calls_ok && poll_is_method_name(c, nm))) return 1;
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (poll_subtree_bad(c, ch, v, step, steps, calls_ok)) return 1;
+  return 0;
+}
+
+static int poll_while_counted_step(Compiler *c, int pred, int body, int *stepn, int calls_ok) {
+  const NodeTable *nt = c->nt;
+  if (pred < 0 || body < 0 || nt_kind(nt, pred) != NK_CallNode) return 0;
+  const char *op = nt_str(nt, pred, "name");
+  int up = op && (sp_streq(op, "<") || sp_streq(op, "<=")), down = op && (sp_streq(op, ">") || sp_streq(op, ">="));
+  int recv = nt_ref(nt, pred, "receiver");
+  if ((!up && !down) || recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || comp_ntype_settled(c, recv) != TY_INT) return 0;
+  const char *v = nt_str(nt, recv, "name");
+  int bn = 0; const int *bv = nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
+  int step = -1;
+  for (int i = 0; i < bn && step < 0; i++) {
+    int w = bv[i];
+    NodeKind wk = nt_kind(nt, w);
+    const char *wn = nt_str(nt, w, "name");
+    if (!wn || !sp_streq(wn, v)) continue;
+    int val = nt_ref(nt, w, "value");
+    if (wk == NK_LocalVariableOperatorWriteNode) {
+      const char *bo = nt_str(nt, w, "binary_operator");
+      if (bo && val >= 0 && nt_kind(nt, val) == NK_IntegerNode && nt_int(nt, val, "value", 0) > 0 &&
+          ((up && sp_streq(bo, "+")) || (down && sp_streq(bo, "-")))) step = w;
+    }
+    else if (wk == NK_LocalVariableWriteNode && val >= 0 && nt_kind(nt, val) == NK_CallNode) {
+      const char *cn = nt_str(nt, val, "name");
+      int r = nt_ref(nt, val, "receiver");
+      if (r < 0 || nt_kind(nt, r) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, r, "name"), v)) continue;
+      int a = nt_ref(nt, val, "arguments"), ac = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
+      if (up && cn && ac == 0 && is_succ_alias(cn)) step = w;
+      if (cn && ac == 1 && nt_kind(nt, av[0]) == NK_IntegerNode && nt_int(nt, av[0], "value", 0) > 0 &&
+          ((up && sp_streq(cn, "+")) || (down && sp_streq(cn, "-")))) step = w;
+    }
+  }
+  if (step < 0) return 0;
+  int steps = 0;
+  if (poll_subtree_bad(c, body, v, step, &steps, calls_ok) || steps != 1) return 0;
+  int a = nt_ref(nt, pred, "arguments"); int ac = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
+  int dummy = 0;
+  *stepn = step;
+  return ac == 1 && !poll_subtree_bad(c, av[0], v, -1, &dummy, calls_ok);
+}
+
+int poll_while_counted(Compiler *c, int pred, int body) {
+  int stepn;
+  return poll_while_counted_step(c, pred, body, &stepn, 0);
+}
+
+int poll_chunk_writes_ivar(Compiler *c, int n, const char *nm) {
+  const NodeTable *nt = c->nt;
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if ((k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableOperatorWriteNode ||
+       k == NK_InstanceVariableAndWriteNode || k == NK_InstanceVariableOrWriteNode ||
+       k == NK_InstanceVariableTargetNode) &&
+      sp_streq(nt_str(nt, n, "name"), nm)) return 1;
+  if (poll_is_call_or_index_write(k)) return 1;
+  if (k == NK_CallNode) {
+    const char *cn = nt_str(nt, n, "name");
+    if (!cn || name_is_plain_setter(cn) || poll_is_method_name(c, cn) ||
+        poll_is_reflective_call(cn) || cplan_user(c, n).dispatch != CP_NONE)
+      return 1;
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (poll_chunk_writes_ivar(c, ch, nm)) return 1;
+  return 0;
+}
+
+long long poll_chunk_counted_step(Compiler *c, int pred, int body) {
+  const NodeTable *nt = c->nt;
+  int w;
+  if (vp_first_jump(nt, body, VJ_NEXT) >= 0 || !poll_while_counted_step(c, pred, body, &w, 1)) return 0;
+  int ac; const int *av = nt_call_args(nt, pred, &ac);
+  int bd = ac == 1 ? av[0] : -1;
+  if (bd < 0 || comp_ntype_settled(c, bd) != TY_INT) return 0;
+  NodeKind bk = nt_kind(nt, bd);
+  if (bk == NK_IntegerNode) { if (nt_str(nt, bd, "bigval")) return 0; }
+  else if (bk == NK_LocalVariableReadNode) { if (poll_subtree_writes_local(nt, body, nt_str(nt, bd, "name"))) return 0; }
+  else if (bk == NK_InstanceVariableReadNode) { if (poll_chunk_writes_ivar(c, body, nt_str(nt, bd, "name"))) return 0; }
+  else return 0;
+  int val = nt_ref(nt, w, "value");
+  if (nt_kind(nt, w) == NK_LocalVariableOperatorWriteNode) return nt_int(nt, val, "value", 0);
+  if (is_succ_alias(nt_str(nt, val, "name"))) return 1;
+  int vc; const int *vv = nt_call_args(nt, val, &vc);
+  return vc == 1 ? nt_int(nt, vv[0], "value", 0) : 0;
+}
+
+int poll_while_counted_chunk_plan(Compiler *c, int while_id, int *iv_node_out, int *bound_node_out) {
+  if (!c || while_id < 0 || !iv_node_out || !bound_node_out) return 0;
+  if (g_promote_mode || g_poll_env.uses_threads || g_poll_env.uses_finalizers || !poll_sig_polls()) return 0;
+  const NodeTable *nt = c->nt;
+  if (nt_kind(nt, while_id) != NK_WhileNode || nt_loop_post(nt, while_id)) return 0;
+  int pred_n = nt_ref(nt, while_id, "predicate");
+  int body_n = nt_ref(nt, while_id, "statements");
+  if (pred_n < 0 || body_n < 0 || nt_kind(nt, body_n) != NK_StatementsNode) return 0;
+  if (poll_has_loop(nt, body_n) || vp_first_jump(nt, body_n, VJ_LOOP) >= 0) return 0;
+  if (nt_kind(nt, pred_n) != NK_CallNode || nt_ref(nt, pred_n, "block") >= 0 || nt_safe_nav(nt, pred_n))
+    return 0;
+  const char *pnm = nt_str(nt, pred_n, "name");
+  if (!pnm || !sp_streq(pnm, "<") || cplan_user(c, pred_n).dispatch != CP_NONE) return 0;
+  int int_cid = comp_core_class(c, CORE_INTEGER);
+  if (int_cid >= 0 && (cplan_implied_target(c, pred_n, -1, int_cid, "<", 0, NULL) >= 0 ||
+                       cplan_implied_target(c, pred_n, -1, int_cid, "+", 0, NULL) >= 0))
+    return 0;
+  /* Require the strict counted-while contract (no user calls in body, step == 1). */
+  if (!poll_while_counted(c, pred_n, body_n) || poll_chunk_counted_step(c, pred_n, body_n) != 1)
+    return 0;
+  int pre_recv = nt_ref(nt, pred_n, "receiver");
+  int pac = 0; const int *pav = nt_call_args(nt, pred_n, &pac);
+  if (pre_recv < 0 || pac != 1) return 0;
+  NodeKind bk = nt_kind(nt, pav[0]);
+  if (bk != NK_LocalVariableReadNode && bk != NK_InstanceVariableReadNode) return 0;
+  HolderRef ih, bh;
+  if (!holder_of_node(c, pre_recv, &ih) || ih.kind != HK_LOCAL || !ih.lv || ih.lv->is_cell) return 0;
+  if (ih.r.kind != RK_SCALAR || ih.r.as_ty != TY_INT || ih.r.big) return 0;
+  if (!holder_of_node(c, pav[0], &bh)) return 0;
+  if (bh.kind == HK_LOCAL && (!bh.lv || bh.lv->is_cell)) return 0;
+  if (bh.kind == HK_IVAR && bh.cls_slot) return 0;
+  if (bh.r.kind != RK_SCALAR || bh.r.as_ty != TY_INT || bh.r.big) return 0;
+  if (bh.kind == HK_LOCAL && sp_streq(nt_str(nt, pre_recv, "name"), nt_str(nt, pav[0], "name"))) return 0;
+  *iv_node_out = pre_recv;
+  *bound_node_out = pav[0];
+  return 1;
 }
 
 /* ---- methods that cannot collect ----

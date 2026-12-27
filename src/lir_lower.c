@@ -4,6 +4,7 @@
    BuiltinOp.prim/eff_flags) with zero second builtin table, zero C-template
    string scraping, and fatal lir_verify() on invalid graphs. */
 #include "lir_lower_internal.h"
+#include "poll_plan.h"
 
 int lir_add_block(LirBuild *b) {
   int bb = lir_new_block(b->fn);
@@ -545,8 +546,6 @@ int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
       }
       mark_p = ci->ivars[h.idx] ? ivar_set_mark(b->c, h.cid, ci->ivars[h.idx], "self", sd, mk, sizeof mk) : NULL;
       desc.ivar_mark = (char *)mark_p;
-      if (!desc.skip_wb && cplan_ivar_is_immortal(b->c, b->scope, h.cid, h.idx))
-        desc.ivar_immortal = 1;
     }
   }
   else if (h.kind == HK_GVAR) {
@@ -591,8 +590,6 @@ int lir_snapshot_slot(LirBuild *b, int id, Repr *slot_repr) {
       snprintf(gdef, sizeof gdef, "sp_init_in_progress_%s", nm);
       desc.const_init_guard = gdef;
     }
-    if (!b->fn->is_toplevel && !desc.const_init_guard && cplan_const_is_immortal(b->c, h.lv))
-      desc.const_immortal = 1;
   }
   else {
     return -1;
@@ -704,7 +701,7 @@ int lir_snapshot_callee(LirBuild *b, int mi, int self_cls_id) {
   cd.abi = cabi;
   cd.self_ty = cal->class_id >= 0 ? ty_object(cal->class_id) : TY_UNKNOWN;
   cd.self_cls_id = cabi.takes_self_cls ? self_cls_id : -1;
-  cd.no_gc = (unsigned char)cplan_scope_no_gc(b->c, mi);
+  cd.no_gc = (unsigned char)scope_cannot_collect(b->c, mi);
   cd.nparams = cal->nparams + (cabi.has_blk_param ? 1 : 0);
   Repr *prs = cd.nparams > 0 ? sp_xcalloc((size_t)cd.nparams, sizeof(Repr)) : NULL;
   for (int k = 0; k < cal->nparams; k++) {
@@ -2849,8 +2846,9 @@ static int lower_while_until_expr(LirBuild *b, int id, int is_until, int want_va
   int pred_n = nt_ref(b->nt, id, "predicate");
   int body_n = nt_ref(b->nt, id, "statements");
 
-  CplanWhileChunk wc;
-  if (!want_val && cplan_while_counted_chunk(b->c, id, &wc)) {
+  int wc_iv_node = -1, wc_bound_node = -1;
+  if (!want_val && !poll_in_pure(b->c, body_n) && !loop_pass_grows(b->c, body_n) &&
+      poll_while_counted_chunk_plan(b->c, id, &wc_iv_node, &wc_bound_node)) {
     int pre_chk_bb  = lir_add_block(b);
     int pre_cand_bb = lir_add_block(b);
     int pre_fit_bb  = lir_add_block(b);
@@ -2868,8 +2866,8 @@ static int lower_while_until_expr(LirBuild *b, int id, int is_until, int want_va
 
     /* Short-loop fast path (matches SP_CHUNK_FITS): when bound - i <= 1024,
        enter the inner loop directly without an eager atomic signal poll. */
-    int piv = lower_slot_read(b, wc.iv_node);
-    int plim = lower_slot_read(b, wc.bound_node);
+    int piv = lower_slot_read(b, wc_iv_node);
+    int plim = lower_slot_read(b, wc_bound_node);
     if (b->failed) return -1;
     int pmore = lir_new_val_ty(b, TY_BOOL);
     LirInst *pcmp0 = lir_emit(b->fn, b->cur_bb, LIR_BINOP, pmore, pred_n);
@@ -2917,8 +2915,8 @@ static int lower_while_until_expr(LirBuild *b, int id, int is_until, int want_va
 
     b->cur_bb = outer_bb;
     lir_emit_loop_poll_ex(b, body_n, 0, 1);
-    int iv0 = lower_slot_read(b, wc.iv_node);
-    int lim0 = lower_slot_read(b, wc.bound_node);
+    int iv0 = lower_slot_read(b, wc_iv_node);
+    int lim0 = lower_slot_read(b, wc_bound_node);
     if (b->failed) { b->loop_depth--; return -1; }
     int more = lir_new_val_ty(b, TY_BOOL);
     LirInst *cmp0 = lir_emit(b->fn, b->cur_bb, LIR_BINOP, more, pred_n);
@@ -2954,7 +2952,7 @@ static int lower_while_until_expr(LirBuild *b, int id, int is_until, int want_va
     { int ea[2] = { lim0, cfalse }; lir_set_jmp(b, inner_bb, ea, 2, id); }
 
     b->cur_bb = inner_bb;
-    int cur_i = lower_slot_read(b, wc.iv_node);
+    int cur_i = lower_slot_read(b, wc_iv_node);
     if (b->failed) { b->loop_depth--; return -1; }
     int icond = lir_new_val_ty(b, TY_BOOL);
     LirInst *icmp = lir_emit(b->fn, b->cur_bb, LIR_BINOP, icond, pred_n);
@@ -3825,6 +3823,7 @@ LirFunc *lir_lower_method(Compiler *c, Scope *s, const char **reason_out) {
   }
 
   LirFunc *fn = lir_func_new(s, abi, s->nlocals);
+  fn->promote_mode = (unsigned char)(g_promote_mode ? 1 : 0);
   fn->has_prologue_roots = (abi.takes_self &&
                             abi.self_kind != SA_SELF_INT && abi.self_kind != SA_SELF_FLOAT &&
                             abi.self_kind != SA_SELF_SYM && abi.self_kind != SA_SELF_BOOL &&
@@ -3974,6 +3973,7 @@ LirFunc *lir_lower_toplevel(Compiler *c, Scope *s, int body_id, const char **rea
 
   LirFunc *fn = lir_func_new(s, abi, s->nlocals);
   fn->is_toplevel = 1;
+  fn->promote_mode = (unsigned char)(g_promote_mode ? 1 : 0);
   fn->has_prologue_roots = 1;
   for (int i = 0; i < s->nlocals; i++) {
     char lbuf[256];

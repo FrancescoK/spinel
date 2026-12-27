@@ -47,7 +47,6 @@ int lir_add_slot(LirFunc *fn, const LirSlotDesc *desc) {
     if (s->kind != desc->kind) continue;
     if (s->kind == HK_CONST) {
       if (s->c_name && desc->c_name && strcmp(s->c_name, desc->c_name) == 0 &&
-          s->const_immortal == desc->const_immortal &&
           ((!s->debug_name && !desc->debug_name) ||
            (s->debug_name && desc->debug_name && strcmp(s->debug_name, desc->debug_name) == 0)) &&
           ((!s->const_init_guard && !desc->const_init_guard) ||
@@ -460,8 +459,40 @@ static int lir_rt_type_ok(const LirVal *v, LirRtType t) {
 
 /* ---- Unified Per-Instruction Effect & Protected-Operand Contract ---- */
 
+/* Default-conservative allowlist: returns 1 ONLY for BopPrim primitives proved
+   never to resize or mutate any Array. Unlisted primitives (including pop,
+   shift, reverse!, clear, rotate!, fill, concat, slice!, set, push, fiber
+   resume, and any future prim) return 0 => mutates_array = 1. */
+static int lir_bop_prim_read_only_arrays(const BuiltinOp *row) {
+  if (!row) return 0;
+  switch (row->prim) {
+    case BP_NEG: case BP_BNOT: case BP_NOT: case BP_NIL_Q:
+    case BP_IS_A: case BP_CLASS:
+    case BP_ADD: case BP_SUB: case BP_MUL: case BP_DIV: case BP_MOD:
+    case BP_BAND: case BP_BOR: case BP_BXOR: case BP_SHL: case BP_SHR:
+    case BP_EQ: case BP_NE: case BP_LT: case BP_LE: case BP_GT: case BP_GE:
+    case BP_INT_TO_FLOAT: case BP_FLOAT_TO_INT: case BP_INT_BIT: case BP_POW:
+    case BP_STR_LEN: case BP_STR_GETBYTE: case BP_STR_SUM:
+    case BP_STR_INCLUDE: case BP_STR_START_WITH: case BP_STR_END_WITH:
+    case BP_STR_TO_I: case BP_STR_INDEX:
+    case BP_ARR_LEN: case BP_ARR_EMPTY: case BP_ARR_FIRST: case BP_ARR_LAST:
+    case BP_ARR_GET: case BP_ARR_EQ: case BP_ARR_NE:
+    case BP_ARR_MIN: case BP_ARR_MAX: case BP_ARR_INCLUDE:
+    case BP_HASH_LEN: case BP_HASH_EMPTY: case BP_HASH_HAS_KEY:
+    case BP_RANGE_COVER_POLY: case BP_RANGE_INCLUDE:
+      return 1;
+    case BP_ZERO_TEMPLATE:
+      /* Never assume an Array-receiver template is read-only. */
+      return (row->eff_flags & BOP_EFF_NO_GC) &&
+             row->recv != BOP_ANY_ARRAY && !ty_is_array(row->recv);
+    default:
+      return 0;
+  }
+}
+
 LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
-  LirEffects ef = { 0, 0, 0 };
+  /* Default mutates_array = 1 (conservative); only proven read-only ops clear it. */
+  LirEffects ef = { 0, 0, 0, 1 };
   switch (in->op) {
     case LIR_CONST_INT:
     case LIR_CONST_FLOAT:
@@ -475,14 +506,17 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     case LIR_IS_NIL:
     case LIR_TRUTHY:
     case LIR_IS_A_CORE:
+      ef.mutates_array = 0;
       return ef;
     case LIR_CONST_STR:
       ef.may_gc = in->u.str.frozen ? 0 : 1;
+      ef.mutates_array = ef.may_gc;
       return ef;
     case LIR_LOAD_SLOT:
       if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots &&
           fn->slots[in->u.slot_id].const_init_guard != NULL)
         ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_STORE_SLOT: {
       if (in->u.slot_id >= 0 && in->u.slot_id < fn->nslots) {
@@ -492,6 +526,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
           ef.may_raise = 1;
         }
       }
+      ef.mutates_array = ef.may_gc;
       return ef;
     }
     case LIR_BINOP: {
@@ -511,19 +546,23 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
             (in->b >= 0 && in->b < fn->nvals && !fn->vals[in->b].non_null))
           ef.may_raise = 1;
       }
+      ef.mutates_array = 0;
       return ef;
     }
     case LIR_UNOP:
       if (in->u.unop == LUN_NEG && in->a >= 0 && in->a < fn->nvals &&
           fn->vals[in->a].repr.as_ty == TY_INT)
         ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_OPT_UNWRAP:
       ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_ARRAY_GET:
       if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
         ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_BOX: {
       if (in->a < 0 || in->a >= fn->nvals) { ef.may_gc = 1; return ef; }
@@ -531,6 +570,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       if (sr.kind != RK_SCALAR && sr.kind != RK_OPT && sr.kind != RK_BOXED && sr.kind != RK_PTR &&
           !(sr.kind == RK_STRUCT && sr.as_ty == TY_CLASS))
         ef.may_gc = 1;
+      ef.mutates_array = ef.may_gc;
       return ef;
     }
     case LIR_UNBOX: {
@@ -544,6 +584,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
         ef.may_gc = 0;
         ef.may_raise = 0;
         ef.protect_mask = 0;
+        ef.mutates_array = 0;
       }
       else if (ut == TY_INT) {
         /* sp_poly_arg_int_obj roots v internally before #to_int; sp_unbox_oint /
@@ -611,6 +652,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_gc = poly ? 1 : 0;
       ef.may_raise = (poly || (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)) ? 1 : 0;
       ef.protect_mask = poly ? (LIR_PROT_A | LIR_PROT_B) : 0;
+      ef.mutates_array = ef.may_gc;
       return ef;
     }
     case LIR_CALL_OP: {
@@ -621,6 +663,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
         ef.may_gc = poly ? 1 : 0;
         ef.may_raise = poly ? 1 : 0;
         ef.protect_mask = poly ? (LIR_PROT_A | LIR_PROT_B) : 0;
+        ef.mutates_array = ef.may_gc;
         return ef;
       }
       int wraps_fresh = (row->prim == BP_ZERO_TEMPLATE && row->result == TY_STRING &&
@@ -639,11 +682,13 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       if (row->eff_flags & BOP_EFF_PROTECT_RECV) ef.protect_mask |= LIR_PROT_A;
       if (row->eff_flags & BOP_EFF_PROTECT_ARG0) ef.protect_mask |= LIR_PROT_B;
       if (row->prim == BP_STR_GSUB2 && in->c_op >= 0) ef.protect_mask |= LIR_PROT_C;
+      ef.mutates_array = (!ef.may_gc && lir_bop_prim_read_only_arrays(row)) ? 0 : 1;
       return ef;
     }
     case LIR_CALL_MATH:
       ef.may_gc = 0;
       ef.may_raise = in->u.math.may_raise ? 1 : 0;
+      ef.mutates_array = 0;
       return ef;
     case LIR_RT_CALL: {
       const LirRtOpSpec *sp = lir_rt_op_spec(in->u.rt_op);
@@ -651,9 +696,11 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.may_gc = sp->may_gc;
       ef.may_raise = sp->may_raise;
       ef.protect_mask = sp->protect_mask;
+      ef.mutates_array = (sp->mutates_arr || sp->may_gc) ? 1 : 0;
       return ef;
     }
     case LIR_CLASS_OF:
+      ef.mutates_array = 0;
       return ef;
     case LIR_POLY_SLICE2:
       ef.may_gc = 1;
@@ -666,6 +713,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       ef.protect_mask = LIR_PROT_A;
       return ef;
     case LIR_RANGE_NEW:
+      ef.mutates_array = 0;
       return ef;
     case LIR_CALL_DIRECT: {
       const LirCalleeDesc *cd = (in->u.call.callee_id >= 0 && in->u.call.callee_id < fn->ncallees)
@@ -688,23 +736,28 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
       return ef;
     case LIR_CLASS_PRESENT_CHK:
       ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_OBJ_CLS_ID:
       if (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.kind == RK_PTR &&
           !fn->vals[in->a].non_null && in->u.nil_msg != NULL)
         ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_OBJ_CAST:
+      ef.mutates_array = 0;
       return ef;
     case LIR_PTR_EQ:
       if (in->a >= 0 && in->a < fn->nvals && fn->vals[in->a].repr.kind == RK_BOXED) {
         ef.may_gc = 1;
         ef.protect_mask = LIR_PROT_A | LIR_PROT_B;
       }
+      ef.mutates_array = ef.may_gc;
       return ef;
     case LIR_OBJ_FIELD_GET:
       if (in->a >= 0 && in->a < fn->nvals && !fn->vals[in->a].non_null)
         ef.may_raise = 1;
+      ef.mutates_array = 0;
       return ef;
     case LIR_OBJ_FIELD_SET: {
       int fz = (in->u.field.field_id >= 0 && in->u.field.field_id < fn->nfields &&
@@ -717,6 +770,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     case LIR_LOOP_POLL:
       ef.may_gc = in->u.poll_flags != 0;
       ef.may_raise = in->u.poll_flags != 0;
+      ef.mutates_array = ef.may_gc;
       return ef;
     case LIR_EXC_POP:
     case LIR_EXC_LAND:
@@ -724,6 +778,7 @@ LirEffects lir_inst_effects(const LirFunc *fn, const LirInst *in) {
     case LIR_EXC_RESCUE_EXIT:
     case LIR_ENSURE_ENTER:
     case LIR_ENSURE_EXIT:
+      ef.mutates_array = 0;
       return ef;
     case LIR_EXC_RESCUE_ENTER:
     case LIR_EXC_SAVE:
@@ -1121,7 +1176,7 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, i
   if (slot_id < 0 || slot_id >= fn->nslots) return "slot descriptor out of range";
   const LirSlotDesc *sl = &fn->slots[slot_id];
   if (sl->idx < 0) return "negative slot index";
-  if (sl->const_set_flag && (sl->kind != HK_CONST || sl->const_immortal))
+  if (sl->const_set_flag && sl->kind != HK_CONST)
     return "const_set_flag invalid for slot";
   if (sl->is_cell && sl->kind != HK_LOCAL)
     return "is_cell invalid on non-local slot";
@@ -1142,7 +1197,7 @@ static const char *lir_verify_slot(const LirFunc *fn, int slot_id, Repr val_r, i
     case HK_GVAR:
       break;
     case HK_CONST:
-      if (is_write && (!fn->is_toplevel || !sl->c_name || sl->const_immortal))
+      if (is_write && (!fn->is_toplevel || !sl->c_name))
         return "cannot store to const slot";
       break;
     default:
@@ -3162,9 +3217,8 @@ void lir_compute_gc_roots(LirFunc *fn) {
   lir_compute_local_slot_roots(fn);
   for (int i = 0; i < fn->nvals; i++) fn->vals[i].needs_root = 0;
 
-  /* Static values (LIR_CONST_NIL, frozen LIR_CONST_STR, immortal HK_CONST
-     loads, init-only HK_IVAR loads on SA_SELF_PTR, and OBJ_CASTs of already
-     externally rooted pointers like `self`) never need stack GC roots. */
+  /* Static values (LIR_CONST_NIL, frozen LIR_CONST_STR, scalar boxes, and
+     OBJ_CASTs of externally rooted pointers like `self`) never need stack GC roots. */
   unsigned char *is_static_const = sp_xcalloc((size_t)fn->nvals, 1);
   int *def_bb = sp_xmalloc(sizeof(int) * (size_t)fn->nvals);
   int *def_ii = sp_xmalloc(sizeof(int) * (size_t)fn->nvals);
@@ -3181,11 +3235,7 @@ void lir_compute_gc_roots(LirFunc *fn) {
              fn->vals[in->a].repr.kind != RK_BOXED && !fn->vals[in->a].repr.big &&
              (fn->vals[in->a].repr.as_ty == TY_INT || fn->vals[in->a].repr.as_ty == TY_FLOAT ||
               fn->vals[in->a].repr.as_ty == TY_BOOL || fn->vals[in->a].repr.as_ty == TY_SYMBOL ||
-              fn->vals[in->a].repr.as_ty == TY_NIL)) ||
-            (in->op == LIR_LOAD_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots &&
-             ((fn->slots[in->u.slot_id].kind == HK_CONST && fn->slots[in->u.slot_id].const_immortal) ||
-              (fn->slots[in->u.slot_id].kind == HK_IVAR && fn->slots[in->u.slot_id].ivar_immortal &&
-               fn->abi.self_kind == SA_SELF_PTR))))
+              fn->vals[in->a].repr.as_ty == TY_NIL)))
           is_static_const[in->dst] = 1;
       }
     }
@@ -3379,7 +3429,19 @@ void lir_frame_plan_free(LirFramePlan *plan) {
   free(plan->def_bb);
   free(plan->def_ii);
   free(plan->end_ii);
+  free(plan->dead_hc_load);
+  free(plan->spec_add);
+  free(plan->fused_uw);
   memset(plan, 0, sizeof *plan);
+}
+
+static int lir_plan_find_hc_idx(const LirFramePlan *plan, int val_id) {
+  if (!plan || plan->nhc <= 0 || val_id < 0 || val_id >= plan->nvals) return -1;
+  const LirInst *def = plan->def_inst[val_id];
+  if (!def || def->op != LIR_LOAD_SLOT) return -1;
+  for (int k = 0; k < plan->nhc; k++)
+    if (plan->hc_slot[k] == def->u.slot_id) return k;
+  return -1;
 }
 
 /* Compute safe pure C expression inlining AND physical home assignments with
@@ -3668,6 +3730,125 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
   free(last_mat);
   free(depth);
   free(multi);
+  /* Plan read-only loop array-header caches, dead-load elision, fused checked
+     unwraps, and speculative small-offset index adds as explicit IR plan fields
+     using unified LirEffects.mutates_array (verified by lir_verify_frame_plan). */
+  int has_try = 0, has_loop = 0, arrays_ro = 1;
+  for (int bi = 0; bi < fn->nblocks; bi++) {
+    const LirBlock *bb = &fn->blocks[bi];
+    if (bb->term.kind == LIR_TERM_TRY) { has_try = 1; arrays_ro = 0; }
+    for (int ii = 0; ii < bb->ninsts; ii++) {
+      const LirInst *in = &bb->insts[ii];
+      if (in->op == LIR_LOOP_POLL) { has_loop = 1; continue; }
+      if (arrays_ro) {
+        LirEffects ef = lir_inst_effects(fn, in);
+        if (ef.may_gc || ef.mutates_array) arrays_ro = 0;
+      }
+    }
+  }
+  if (arrays_ro && has_loop && !has_try) {
+    unsigned char *slot_wr = fn->nslots > 0 ? sp_xcalloc((size_t)fn->nslots, 1) : NULL;
+    for (int bi = 0; bi < fn->nblocks; bi++) {
+      for (int ii = 0; ii < fn->blocks[bi].ninsts; ii++) {
+        const LirInst *in = &fn->blocks[bi].insts[ii];
+        if (in->op == LIR_STORE_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots)
+          slot_wr[in->u.slot_id] = 1;
+      }
+    }
+    for (int bi = 0; bi < fn->nblocks && plan->nhc < 4; bi++) {
+      for (int ii = 0; ii < fn->blocks[bi].ninsts && plan->nhc < 4; ii++) {
+        const LirInst *in = &fn->blocks[bi].insts[ii];
+        if (in->op != LIR_ARRAY_GET || in->a < 0 || in->a >= nv) continue;
+        TyKind at = fn->vals[in->a].repr.as_ty;
+        if (at != TY_INT_ARRAY && at != TY_FLOAT_ARRAY) continue;
+        const LirInst *def = plan->def_inst[in->a];
+        if (!def || def->op != LIR_LOAD_SLOT || def->u.slot_id < 0 || def->u.slot_id >= fn->nslots)
+          continue;
+        int sid = def->u.slot_id;
+        if (slot_wr && slot_wr[sid]) continue;
+        const LirSlotDesc *sl = &fn->slots[sid];
+        if ((sl->kind != HK_IVAR && sl->kind != HK_LOCAL && sl->kind != HK_CONST) ||
+            sl->const_init_guard || sl->is_cell)
+          continue;
+        if (sl->kind == HK_CONST) {
+          if (fn->is_toplevel) continue;
+          int aliased_wr = 0;
+          for (int w = 0; slot_wr && w < fn->nslots; w++) {
+            if (slot_wr[w] && fn->slots[w].kind == HK_CONST &&
+                fn->slots[w].c_name && sl->c_name &&
+                strcmp(fn->slots[w].c_name, sl->c_name) == 0) {
+              aliased_wr = 1;
+              break;
+            }
+          }
+          if (aliased_wr) continue;
+        }
+        int dup = 0;
+        for (int k = 0; k < plan->nhc; k++) if (plan->hc_slot[k] == sid) { dup = 1; break; }
+        if (!dup) {
+          plan->hc_slot[plan->nhc] = sid;
+          plan->hc_ty[plan->nhc] = at;
+          plan->nhc++;
+        }
+      }
+    }
+    free(slot_wr);
+    if (plan->nhc > 0) {
+      int *hc_uc = sp_xcalloc((size_t)nv, sizeof(int));
+      for (int bi = 0; bi < fn->nblocks; bi++) {
+        const LirBlock *bb = &fn->blocks[bi];
+        for (int ii = 0; ii < bb->ninsts; ii++) {
+          const LirInst *in = &bb->insts[ii];
+          if (in->op == LIR_ARRAY_GET && in->a >= 0 && in->a < nv &&
+              (fn->vals[in->a].repr.as_ty == TY_INT_ARRAY || fn->vals[in->a].repr.as_ty == TY_FLOAT_ARRAY) &&
+              lir_plan_find_hc_idx(plan, in->a) >= 0)
+            hc_uc[in->a]++;
+        }
+      }
+      plan->dead_hc_load = sp_xcalloc((size_t)nv, 1);
+      for (int v = 0; v < nv; v++) {
+        const LirInst *def = plan->def_inst[v];
+        if (def && def->op == LIR_LOAD_SLOT && lir_plan_find_hc_idx(plan, v) >= 0 &&
+            hc_uc[v] == use_cnt[v] && !fn->vals[v].needs_root &&
+            fn->vals[v].alias_kind == LIR_ALIAS_NONE)
+          plan->dead_hc_load[v] = 1;
+      }
+      plan->fused_uw = sp_xcalloc((size_t)nv, sizeof(const LirInst *));
+      if (!fn->promote_mode) plan->spec_add = sp_xcalloc((size_t)nv, 1);
+      for (int bi = 0; bi < fn->nblocks; bi++) {
+        const LirBlock *bb = &fn->blocks[bi];
+        for (int ii = 0; ii < bb->ninsts; ii++) {
+          const LirInst *in = &bb->insts[ii];
+          if (in->op != LIR_ARRAY_GET || in->a < 0 || in->a >= nv) continue;
+          TyKind at = fn->vals[in->a].repr.as_ty;
+          if ((at != TY_INT_ARRAY && at != TY_FLOAT_ARRAY) || lir_plan_find_hc_idx(plan, in->a) < 0) continue;
+          if (plan->spec_add && ii > 0) {
+            int idx_v = in->b;
+            const LirInst *prev = &bb->insts[ii - 1];
+            if (idx_v >= 0 && use_cnt[idx_v] == 1 &&
+                prev->dst == idx_v && prev->op == LIR_BINOP && prev->u.binop == LBIN_ADD &&
+                prev->a >= 0 && prev->b >= 0 &&
+                fn->vals[prev->a].repr.as_ty == TY_INT && fn->vals[prev->a].repr.kind == RK_SCALAR) {
+              const LirInst *kdef = plan->def_inst[prev->b];
+              if (kdef && kdef->op == LIR_CONST_INT && kdef->u.i >= -1024 && kdef->u.i <= 1024)
+                plan->spec_add[idx_v] = 1;
+            }
+          }
+          if (in->u.get.opt && in->dst >= 0 && use_cnt[in->dst] == 1 &&
+              !plan->inlined[in->dst] && !fn->vals[in->dst].needs_root &&
+              ii + 1 < bb->ninsts) {
+            const LirInst *next = &bb->insts[ii + 1];
+            if (next->op == LIR_OPT_UNWRAP && next->a == in->dst &&
+                next->dst >= 0 && !plan->inlined[next->dst] &&
+                fn->vals[next->dst].alias_kind == LIR_ALIAS_NONE)
+              plan->fused_uw[in->dst] = next;
+          }
+        }
+      }
+      free(hc_uc);
+    }
+  }
+
   free(use_bb);
   free(use_cnt);
 }
@@ -3813,6 +3994,130 @@ const char *lir_verify_frame_plan(const LirFunc *fn, const LirFramePlan *plan) {
   }
   free(active_end);
   free(home_cnt);
+  /* Verify read-only loop array-cache & fused-read plan invariants (A4). */
+  if (!err && (plan->nhc < 0 || plan->nhc > 4))
+    err = "frame plan nhc out of range";
+  if (!err && plan->nhc > 0) {
+    unsigned char *slot_wr = fn->nslots > 0 ? sp_xcalloc((size_t)fn->nslots, 1) : NULL;
+    for (int bi = 0; bi < fn->nblocks && !err; bi++) {
+      const LirBlock *bb = &fn->blocks[bi];
+      if (bb->term.kind == LIR_TERM_TRY) { err = "array cache disallowed with LIR_TERM_TRY"; break; }
+      for (int ii = 0; ii < bb->ninsts && !err; ii++) {
+        const LirInst *in = &bb->insts[ii];
+        if (in->op == LIR_STORE_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots)
+          slot_wr[in->u.slot_id] = 1;
+        if (in->op == LIR_LOOP_POLL) continue;
+        LirEffects ef = lir_inst_effects(fn, in);
+        if (ef.may_gc || ef.mutates_array)
+          err = "array cache active across collecting or array-mutating instruction";
+      }
+    }
+    for (int k = 0; k < plan->nhc && !err; k++) {
+      int sid = plan->hc_slot[k];
+      if (sid < 0 || sid >= fn->nslots) { err = "array cache slot out of range"; break; }
+      const LirSlotDesc *sl = &fn->slots[sid];
+      if ((plan->hc_ty[k] != TY_INT_ARRAY && plan->hc_ty[k] != TY_FLOAT_ARRAY) ||
+          sl->ty != plan->hc_ty[k]) {
+        err = "array cache slot type mismatch"; break;
+      }
+      if ((sl->kind != HK_IVAR && sl->kind != HK_LOCAL && sl->kind != HK_CONST) ||
+          sl->const_init_guard || sl->is_cell || (sl->kind == HK_CONST && fn->is_toplevel)) {
+        err = "array cache slot kind ineligible"; break;
+      }
+      if (slot_wr && slot_wr[sid]) { err = "array cache slot is written in function"; break; }
+      if (sl->kind == HK_CONST && slot_wr) {
+        for (int w = 0; w < fn->nslots; w++) {
+          if (slot_wr[w] && fn->slots[w].kind == HK_CONST &&
+              fn->slots[w].c_name && sl->c_name && strcmp(fn->slots[w].c_name, sl->c_name) == 0) {
+            err = "array cache const slot has aliased write"; break;
+          }
+        }
+      }
+      for (int j = 0; j < k && !err; j++)
+        if (plan->hc_slot[j] == sid) { err = "duplicate array cache slot"; break; }
+    }
+    free(slot_wr);
+  }
+  if (!err && (plan->dead_hc_load || plan->spec_add || plan->fused_uw)) {
+    int *uc = sp_xcalloc((size_t)nv, sizeof(int));
+    int *hc_uc = sp_xcalloc((size_t)nv, sizeof(int));
+#define LIR_VFP_CNT(v) do { int _vv = (v); if (_vv >= 0 && _vv < nv) uc[_vv]++; } while (0)
+    for (int bi = 0; bi < fn->nblocks; bi++) {
+      const LirBlock *bb = &fn->blocks[bi];
+      for (int ii = 0; ii < bb->ninsts; ii++) {
+        const LirInst *in = &bb->insts[ii];
+        LIR_VFP_CNT(in->a); LIR_VFP_CNT(in->b); LIR_VFP_CNT(in->c_op);
+        for (int k = 0; k < in->nargs; k++) LIR_VFP_CNT(in->args[k]);
+        if (in->op == LIR_ARRAY_GET && in->a >= 0 && in->a < nv &&
+            lir_plan_find_hc_idx(plan, in->a) >= 0)
+          hc_uc[in->a]++;
+      }
+      const LirTerm *t = &bb->term;
+      if (t->kind == LIR_TERM_JMP) {
+        for (int k = 0; k < t->edge.nargs; k++) LIR_VFP_CNT(t->edge.args[k]);
+      }
+      else if (t->kind == LIR_TERM_BRANCH) {
+        LIR_VFP_CNT(t->cond);
+        for (int k = 0; k < t->edge.nargs; k++) LIR_VFP_CNT(t->edge.args[k]);
+        for (int k = 0; k < t->else_edge.nargs; k++) LIR_VFP_CNT(t->else_edge.args[k]);
+      }
+      else if (t->kind == LIR_TERM_SWITCH) {
+        LIR_VFP_CNT(t->cond);
+        for (int k = 0; k < t->edge.nargs; k++) LIR_VFP_CNT(t->edge.args[k]);
+        for (int c = 0; c < t->ncases; c++)
+          for (int k = 0; k < t->cases[c].edge.nargs; k++) LIR_VFP_CNT(t->cases[c].edge.args[k]);
+      }
+      else if (t->kind == LIR_TERM_RET || t->kind == LIR_TERM_RAISE ||
+               t->kind == LIR_TERM_RAISE_NOMETHOD || t->kind == LIR_TERM_RERAISE ||
+               t->kind == LIR_TERM_ABORT) {
+        LIR_VFP_CNT(t->ret_val);
+        if (t->kind == LIR_TERM_RAISE_NOMETHOD)
+          for (int k = 0; k < t->nargs; k++) LIR_VFP_CNT(t->args[k]);
+      }
+    }
+#undef LIR_VFP_CNT
+    for (int v = 0; v < nv && !err; v++) {
+      if (plan->dead_hc_load && plan->dead_hc_load[v]) {
+        const LirInst *def = plan->def_inst[v];
+        if (!def || def->op != LIR_LOAD_SLOT || lir_plan_find_hc_idx(plan, v) < 0 ||
+            fn->vals[v].needs_root || fn->vals[v].alias_kind != LIR_ALIAS_NONE ||
+            hc_uc[v] != uc[v])
+          err = "invalid dead_hc_load entry";
+      }
+      if (!err && plan->spec_add && plan->spec_add[v]) {
+        const LirInst *def = plan->def_inst[v];
+        int dbb = plan->def_bb[v], dii = plan->def_ii[v];
+        const LirInst *kdef = (def && def->b >= 0 && def->b < nv) ? plan->def_inst[def->b] : NULL;
+        const LirInst *nxt = (dbb >= 0 && dbb < fn->nblocks && dii >= 0 &&
+                              dii + 1 < fn->blocks[dbb].ninsts)
+          ? &fn->blocks[dbb].insts[dii + 1] : NULL;
+        if (fn->promote_mode || plan->nhc <= 0 || !def || def->op != LIR_BINOP ||
+            def->u.binop != LBIN_ADD || def->a < 0 || def->a >= nv || def->b < 0 || def->b >= nv ||
+            fn->vals[def->a].repr.as_ty != TY_INT || fn->vals[def->a].repr.kind != RK_SCALAR ||
+            !kdef || kdef->op != LIR_CONST_INT || kdef->u.i < -1024 || kdef->u.i > 1024 ||
+            uc[v] != 1 || !nxt || nxt->op != LIR_ARRAY_GET || nxt->b != v ||
+            lir_plan_find_hc_idx(plan, nxt->a) < 0)
+          err = "invalid spec_add entry";
+      }
+      if (!err && plan->fused_uw && plan->fused_uw[v]) {
+        const LirInst *def = plan->def_inst[v];
+        const LirInst *uw = plan->fused_uw[v];
+        int dbb = plan->def_bb[v], dii = plan->def_ii[v];
+        const LirInst *nxt = (dbb >= 0 && dbb < fn->nblocks && dii >= 0 &&
+                              dii + 1 < fn->blocks[dbb].ninsts)
+          ? &fn->blocks[dbb].insts[dii + 1] : NULL;
+        if (plan->nhc <= 0 || !def || def->op != LIR_ARRAY_GET || !def->u.get.opt ||
+            lir_plan_find_hc_idx(plan, def->a) < 0 ||
+            uw->op != LIR_OPT_UNWRAP || uw->a != v || plan->inlined[v] ||
+            fn->vals[v].needs_root || uw->dst < 0 || uw->dst >= nv ||
+            plan->inlined[uw->dst] || fn->vals[uw->dst].alias_kind != LIR_ALIAS_NONE ||
+            uc[v] != 1 || uw != nxt)
+          err = "invalid fused_uw entry";
+      }
+    }
+    free(hc_uc);
+    free(uc);
+  }
   return err;
 }
 
@@ -5041,12 +5346,6 @@ static int lir_self_test_part2(void) {
       fails++;
     }
     ft->is_toplevel = 1;
-    ft->slots[csid].const_immortal = 1;
-    if (!lir_verify(ft)) {
-      fprintf(stderr, "lir-verify-self-test: FAIL (#28c accepted const store to immortal slot)\n");
-      fails++;
-    }
-    ft->slots[csid].const_immortal = 0;
     ft->abi.ret_void = 0;
     ft->abi.ret = t_int;
     if (!lir_verify(ft)) {
@@ -6258,6 +6557,82 @@ static int lir_self_test_part4(void) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#40d is_private accepted on LIR_TERM_RET)\n");
       fails++;
     }
+    lir_func_free(f);
+  }
+
+  /* #41: A4 verified array-cache & default-conservative LirEffects.mutates_array
+     (pop / shift / reverse! / slot writes must reject array-header caching even
+     if hypothetically marked BOP_EFF_NO_GC). */
+  {
+    Repr t_int = { .ty = TY_INT, .as_ty = TY_INT, .kind = RK_SCALAR };
+    Repr t_arr = { .ty = TY_INT_ARRAY, .as_ty = TY_INT_ARRAY, .kind = RK_PTR, .may_nil = 1 };
+    ScopeAbi abi = {0};
+    abi.ret = t_int;
+    LirFunc *f = lir_func_new(NULL, abi, 1);
+    lir_set_local_cname(f, 0, "lv_a");
+    LirSlotDesc sd; memset(&sd, 0, sizeof sd);
+    sd.kind = HK_LOCAL; sd.cid = -1; sd.idx = 0;
+    sd.ty = TY_INT_ARRAY; sd.repr = t_arr; sd.c_name = "lv_a";
+    int sid = lir_add_slot(f, &sd);
+    int b0 = lir_new_block(f);
+    int b1 = lir_new_block(f);
+    int va = lir_new_val(f, t_arr);
+    int vi = lir_new_val(f, t_int);
+    int ve = lir_new_val(f, t_int);
+    lir_emit(f, b0, LIR_LOOP_POLL, -1, 0)->u.poll_flags = LIR_POLL_SIGNALS;
+    lir_emit(f, b0, LIR_LOAD_SLOT, va, 0)->u.slot_id = sid;
+    lir_emit(f, b0, LIR_CONST_INT, vi, 0)->u.i = 0;
+    LirInst *ag = lir_emit(f, b0, LIR_ARRAY_GET, ve, 0);
+    ag->a = va; ag->b = vi;
+    f->blocks[b0].term.kind = LIR_TERM_JMP;
+    f->blocks[b0].term.edge.target = b1;
+    f->blocks[b1].term.kind = LIR_TERM_RET;
+    f->blocks[b1].term.ret_val = ve;
+    if (lir_verify(f) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#41a valid read-only array loop rejected: %s)\n", lir_verify(f));
+      fails++;
+    }
+    lir_compute_gc_roots(f);
+    LirFramePlan pl;
+    lir_plan_frame(f, &pl);
+    if (pl.nhc != 1 || pl.hc_slot[0] != sid || lir_verify_frame_plan(f, &pl) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#41b array cache plan failed: nhc=%d err=%s)\n",
+              pl.nhc, lir_verify_frame_plan(f, &pl));
+      fails++;
+    }
+    /* Negative 1: BP_ARR_POP / BP_ARR_SHIFT / BP_ARR_REVERSE_BANG even with BOP_EFF_NO_GC
+       must report mutates_array = 1 and reject forged pl.nhc = 1. */
+    BopPrim mut_prims[3] = { BP_ARR_POP, BP_ARR_SHIFT, BP_ARR_REVERSE_BANG };
+    for (int mp = 0; mp < 3; mp++) {
+      BuiltinOp r_mut = { TY_INT_ARRAY, "pop", 0, 0, BF_ANY, TY_INT, BOPE_NONE, NULL, 0, 0, 0,
+                          .prim = mut_prims[mp], .eff_flags = BOP_EFF_NO_GC };
+      LirInst mut_in; memset(&mut_in, 0, sizeof mut_in);
+      mut_in.op = LIR_CALL_OP; mut_in.dst = ve; mut_in.a = va; mut_in.b = -1; mut_in.c_op = -1;
+      mut_in.u.bop.row = &r_mut;
+      if (!lir_inst_effects(f, &mut_in).mutates_array) {
+        fprintf(stderr, "lir-verify-self-test: FAIL (#41c mutating array prim %d had mutates_array=0)\n", (int)mut_prims[mp]);
+        fails++;
+      }
+    }
+    /* Negative 2: inserting BP_ARR_POP (marked NO_GC) invalidates forged nhc=1. */
+    BuiltinOp r_pop = { TY_INT_ARRAY, "pop", 0, 0, BF_ANY, TY_INT, BOPE_NONE, NULL, 0, 0, 0,
+                        .prim = BP_ARR_POP, .eff_flags = BOP_EFF_NO_GC };
+    int vp = lir_new_val(f, t_int);
+    LirInst *ipop = lir_emit(f, b1, LIR_CALL_OP, vp, 0);
+    ipop->a = va; ipop->u.bop.row = &r_pop;
+    LirFramePlan pl2;
+    lir_plan_frame(f, &pl2);
+    if (pl2.nhc != 0) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#41d planner enabled array cache with BP_ARR_POP)\n");
+      fails++;
+    }
+    pl2.nhc = 1; pl2.hc_slot[0] = sid; pl2.hc_ty[0] = TY_INT_ARRAY;
+    if (!lir_verify_frame_plan(f, &pl2)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#41e verifier accepted forged array cache with BP_ARR_POP)\n");
+      fails++;
+    }
+    lir_frame_plan_free(&pl2);
+    lir_frame_plan_free(&pl);
     lir_func_free(f);
   }
   return fails;

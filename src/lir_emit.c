@@ -1660,167 +1660,25 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
     exit(1);
   }
 
-  LirEmitCtx ec = { c, fn, fn->nvals, plan.def_inst, plan.inlined, plan.home, NULL, NULL, NULL, 0, {0}, {0} };
-  unsigned char *spec_add = NULL;
-  unsigned char *dead_hc_load = NULL;
-  const LirInst **fused_uw = NULL;
+  LirEmitCtx ec = { c, fn, fn->nvals, plan.def_inst, plan.inlined, plan.home,
+                    plan.spec_add, plan.dead_hc_load, plan.fused_uw, plan.nhc, {0}, {0} };
+  for (int k = 0; k < plan.nhc; k++) {
+    ec.hc_slot[k] = plan.hc_slot[k];
+    ec.hc_ty[k] = plan.hc_ty[k];
+  }
+  const unsigned char *spec_add = plan.spec_add;
+  const unsigned char *dead_hc_load = plan.dead_hc_load;
+  const LirInst *const *fused_uw = plan.fused_uw;
 
-  int has_try = 0, has_chunked_poll = 0, has_loop = 0, arrays_ro = 1, emitted_toplevel_exit = 0;
+  int has_try = 0, has_chunked_poll = 0, emitted_toplevel_exit = 0;
   for (int bi = 0; bi < fn->nblocks; bi++) {
     const LirBlock *bb = &fn->blocks[bi];
-    if (bb->term.kind == LIR_TERM_TRY) { has_try = 1; arrays_ro = 0; }
+    if (bb->term.kind == LIR_TERM_TRY) has_try = 1;
     for (int ii = 0; ii < bb->ninsts; ii++) {
       const LirInst *in = &bb->insts[ii];
-      if (in->op == LIR_LOOP_POLL) {
-        has_loop = 1;
-        if ((in->u.poll_flags & LIR_POLL_SIGNALS) && !(in->u.poll_flags & LIR_POLL_SIGNALS_EAGER))
-          has_chunked_poll = 1;
-        continue;
-      }
-      if (arrays_ro && lir_inst_effects(fn, in).may_gc) arrays_ro = 0;
-      if (arrays_ro && (in->op == LIR_ARRAY_SET || in->op == LIR_ARRAY_PUSH ||
-                        in->op == LIR_ARRAY_FILL ||
-                        in->op == LIR_OBJ_FIELD_SET ||
-                        in->op == LIR_CALL_DIRECT || in->op == LIR_PROC_CALL || in->op == LIR_OBJ_NEW ||
-                        in->op == LIR_POLY_SLICE2 ||
-                        (in->op == LIR_RT_CALL &&
-                         (!lir_rt_op_spec(in->u.rt_op) || lir_rt_op_spec(in->u.rt_op)->mutates_arr)) ||
-                        (in->op == LIR_CALL_OP && in->u.bop.row &&
-                         (in->u.bop.row->prim == BP_ARR_CLEAR ||
-                          in->u.bop.row->prim == BP_ARR_ROTATE_BANG ||
-                          in->u.bop.row->prim == BP_ARR_FILL ||
-                          in->u.bop.row->prim == BP_ARR_CONCAT ||
-                          in->u.bop.row->prim == BP_ARR_SLICE_BANG2 ||
-                          in->u.bop.row->prim == BP_FIBER_RESUME))))
-        arrays_ro = 0;
-    }
-  }
-  if (arrays_ro && has_loop && !has_try) {
-    unsigned char *slot_wr = fn->nslots > 0 ? sp_xcalloc((size_t)fn->nslots, 1) : NULL;
-    for (int bi = 0; bi < fn->nblocks; bi++) {
-      for (int ii = 0; ii < fn->blocks[bi].ninsts; ii++) {
-        const LirInst *in = &fn->blocks[bi].insts[ii];
-        if (in->op == LIR_STORE_SLOT && in->u.slot_id >= 0 && in->u.slot_id < fn->nslots)
-          slot_wr[in->u.slot_id] = 1;
-      }
-    }
-    for (int bi = 0; bi < fn->nblocks && ec.nhc < 4; bi++) {
-      for (int ii = 0; ii < fn->blocks[bi].ninsts && ec.nhc < 4; ii++) {
-        const LirInst *in = &fn->blocks[bi].insts[ii];
-        if (in->op != LIR_ARRAY_GET || in->a < 0 || in->a >= fn->nvals) continue;
-        TyKind at = fn->vals[in->a].repr.as_ty;
-        if (at != TY_INT_ARRAY && at != TY_FLOAT_ARRAY) continue;
-        const LirInst *def = plan.def_inst[in->a];
-        if (!def || def->op != LIR_LOAD_SLOT || def->u.slot_id < 0 || def->u.slot_id >= fn->nslots)
-          continue;
-        int sid = def->u.slot_id;
-        if (slot_wr && slot_wr[sid]) continue;
-        const LirSlotDesc *sl = &fn->slots[sid];
-        if ((sl->kind != HK_IVAR && sl->kind != HK_LOCAL && sl->kind != HK_CONST) ||
-            sl->const_init_guard || sl->is_cell)
-          continue;
-        if (sl->kind == HK_CONST) {
-          if (fn->is_toplevel) continue;
-          int aliased_wr = 0;
-          for (int w = 0; slot_wr && w < fn->nslots; w++) {
-            if (slot_wr[w] && fn->slots[w].kind == HK_CONST &&
-                fn->slots[w].c_name && sl->c_name &&
-                strcmp(fn->slots[w].c_name, sl->c_name) == 0) {
-              aliased_wr = 1;
-              break;
-            }
-          }
-          if (aliased_wr) continue;
-        }
-        int dup = 0;
-        for (int k = 0; k < ec.nhc; k++) if (ec.hc_slot[k] == sid) { dup = 1; break; }
-        if (!dup) {
-          ec.hc_slot[ec.nhc] = sid;
-          ec.hc_ty[ec.nhc] = at;
-          ec.nhc++;
-        }
-      }
-    }
-    free(slot_wr);
-    if (ec.nhc > 0 && fn->nvals > 0) {
-      int *uc = sp_xcalloc((size_t)fn->nvals, sizeof(int));
-      int *hc_uc = sp_xcalloc((size_t)fn->nvals, sizeof(int));
-      for (int bi = 0; bi < fn->nblocks; bi++) {
-        const LirBlock *bb = &fn->blocks[bi];
-        for (int ii = 0; ii < bb->ninsts; ii++) {
-          const LirInst *in = &bb->insts[ii];
-          if (in->a >= 0) {
-            uc[in->a]++;
-            if (in->op == LIR_ARRAY_GET &&
-                (fn->vals[in->a].repr.as_ty == TY_INT_ARRAY || fn->vals[in->a].repr.as_ty == TY_FLOAT_ARRAY) &&
-                lir_find_hc_idx(&ec, in->a) >= 0)
-              hc_uc[in->a]++;
-          }
-          if (in->b >= 0) uc[in->b]++;
-          if (in->c_op >= 0) uc[in->c_op]++;
-          for (int k = 0; k < in->nargs; k++) if (in->args[k] >= 0) uc[in->args[k]]++;
-        }
-        const LirTerm *t = &bb->term;
-        if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_SWITCH) if (t->cond >= 0) uc[t->cond]++;
-        if (t->kind == LIR_TERM_RET || t->kind == LIR_TERM_RAISE ||
-            t->kind == LIR_TERM_RAISE_NOMETHOD || t->kind == LIR_TERM_RERAISE || t->kind == LIR_TERM_ABORT)
-          if (t->ret_val >= 0) uc[t->ret_val]++;
-        if (t->kind == LIR_TERM_RAISE_NOMETHOD)
-          for (int k = 0; k < t->nargs; k++) if (t->args[k] >= 0) uc[t->args[k]]++;
-        if (t->kind == LIR_TERM_JMP || t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY || t->kind == LIR_TERM_SWITCH)
-          for (int k = 0; k < t->edge.nargs; k++) if (t->edge.args[k] >= 0) uc[t->edge.args[k]]++;
-        if (t->kind == LIR_TERM_BRANCH || t->kind == LIR_TERM_TRY)
-          for (int k = 0; k < t->else_edge.nargs; k++) if (t->else_edge.args[k] >= 0) uc[t->else_edge.args[k]]++;
-        if (t->kind == LIR_TERM_SWITCH)
-          for (int ci = 0; ci < t->ncases; ci++)
-            for (int k = 0; k < t->cases[ci].edge.nargs; k++)
-              if (t->cases[ci].edge.args[k] >= 0) uc[t->cases[ci].edge.args[k]]++;
-      }
-      dead_hc_load = sp_xcalloc((size_t)fn->nvals, 1);
-      for (int v = 0; v < fn->nvals; v++) {
-        const LirInst *def = plan.def_inst[v];
-        if (def && def->op == LIR_LOAD_SLOT && lir_find_hc_idx(&ec, v) >= 0 &&
-            hc_uc[v] == uc[v] && !fn->vals[v].needs_root &&
-            fn->vals[v].alias_kind == LIR_ALIAS_NONE)
-          dead_hc_load[v] = 1;
-      }
-      fused_uw = sp_xcalloc((size_t)fn->nvals, sizeof(const LirInst *));
-      if (!g_promote_mode) spec_add = sp_xcalloc((size_t)fn->nvals, 1);
-      for (int bi = 0; bi < fn->nblocks; bi++) {
-        const LirBlock *bb = &fn->blocks[bi];
-        for (int ii = 0; ii < bb->ninsts; ii++) {
-          const LirInst *in = &bb->insts[ii];
-          if (in->op != LIR_ARRAY_GET || in->a < 0 || in->a >= fn->nvals) continue;
-          TyKind at = fn->vals[in->a].repr.as_ty;
-          if ((at != TY_INT_ARRAY && at != TY_FLOAT_ARRAY) || lir_find_hc_idx(&ec, in->a) < 0) continue;
-          if (spec_add && ii > 0) {
-            int idx_v = in->b;
-            const LirInst *prev = &bb->insts[ii - 1];
-            if (idx_v >= 0 && uc[idx_v] == 1 &&
-                prev->dst == idx_v && prev->op == LIR_BINOP && prev->u.binop == LBIN_ADD &&
-                prev->a >= 0 && prev->b >= 0 &&
-                fn->vals[prev->a].repr.as_ty == TY_INT && fn->vals[prev->a].repr.kind == RK_SCALAR) {
-              const LirInst *kdef = plan.def_inst[prev->b];
-              if (kdef && kdef->op == LIR_CONST_INT && kdef->u.i >= -1024 && kdef->u.i <= 1024)
-                spec_add[idx_v] = 1;
-            }
-          }
-          if (in->u.get.opt && in->dst >= 0 && uc[in->dst] == 1 &&
-              !plan.inlined[in->dst] && !fn->vals[in->dst].needs_root &&
-              ii + 1 < bb->ninsts) {
-            const LirInst *next = &bb->insts[ii + 1];
-            if (next->op == LIR_OPT_UNWRAP && next->a == in->dst &&
-                next->dst >= 0 && !plan.inlined[next->dst] &&
-                fn->vals[next->dst].alias_kind == LIR_ALIAS_NONE)
-              fused_uw[in->dst] = next;
-          }
-        }
-      }
-      free(hc_uc);
-      free(uc);
-      ec.spec_add = spec_add;
-      ec.dead_hc_load = dead_hc_load;
-      ec.fused_uw = fused_uw;
+      if (in->op == LIR_LOOP_POLL &&
+          (in->u.poll_flags & LIR_POLL_SIGNALS) && !(in->u.poll_flags & LIR_POLL_SIGNALS_EAGER))
+        has_chunked_poll = 1;
     }
   }
 
@@ -2088,9 +1946,6 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
   }
   if (emitted_toplevel_exit) buf_puts(b, "_bb_lir_exit: ;\n");
 
-  free(fused_uw);
-  free(dead_hc_load);
-  free(spec_add);
   lir_frame_plan_free(&plan);
 }
 

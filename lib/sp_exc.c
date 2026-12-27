@@ -2465,6 +2465,7 @@ static void sp_raise_from_fault(const char *cls, const char *msg) {
   sp_unwind_kind = SP_UNWIND_NONE;
   sp_handler_stacks_unwind();
   sp_poly_recur_unwind();
+  sp_lir_nogc_clear();
 #if defined(__NetBSD__)
   /* NetBSD keeps "on the signal stack" as a flag that only a context
      switch clears, and longjmp is none: the next overflow found the flag

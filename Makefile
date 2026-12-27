@@ -57,7 +57,7 @@ RBS_SRC      = $(wildcard $(RBS_DIR)/src/*.c) $(wildcard $(RBS_DIR)/src/util/*.c
 RBS_OBJ      = $(patsubst $(RBS_DIR)/src/%.c,build/rbs/%.o,$(RBS_SRC))
 RBS_LIB      = build/librbs.a
 
-.PHONY: gap-check arch-kpi-check arch-kpi-report entry-names-check ty-setter-check imemo-shadow-test imemo-shadow-corpus int-min-test all hooks share-strings-test line-map-check unit-stability-test incremental-test incremental-bench gate-tool-test regexp wasm-rt wasm-test emscripten-rt emscripten-test rbs_extract rbs-test rbs-seed-test inline-rbs-test rbs-seed-extractor cident plan-check-test method-table-check timing-test shadow-check signal-default-test source-marker-test magic-comment-test repr-check-test run-scale-test gate-costs arm-check-test traits-check-test poly-cold-test bop-arity-check-test bop-features-check-test bop-callbacks-test bop-share-check-test share-spec-check bop-callbacks-check arity-spec-check runtime-gvar-check builtin-method-tables-check builtin-method-tables-regen value-edges-check value-edges-regen implied-calls-check implied-calls-regen implied-calls-test lower-rows-check node-kinds-check node-kinds-regen package-facts-check package-facts-regen boot-tables-check boot-tables-regen value-pos-test value-origin-test re-lit-test reject-test cli-opts-test link-names-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test thread-puts-test ext-test ext-cruby-test alloc-report-test no-bigint-test no-alloc-report-test rubyspec rubyspec-gate spin-check \ repr-diff c-costs alloc-diff \
+.PHONY: gap-check arch-kpi-check arch-kpi-report entry-names-check ty-setter-check imemo-shadow-test imemo-shadow-corpus int-min-test all hooks share-strings-test line-map-check unit-stability-test incremental-test incremental-bench gate-tool-test regexp wasm-rt wasm-test emscripten-rt emscripten-test rbs_extract rbs-test rbs-seed-test inline-rbs-test rbs-seed-extractor cident plan-check-test method-table-check timing-test shadow-check signal-default-test source-marker-test magic-comment-test repr-check-test run-scale-test gate-costs arm-check-test traits-check-test lir-test poly-cold-test bop-arity-check-test bop-features-check-test bop-callbacks-test bop-share-check-test share-spec-check bop-callbacks-check arity-spec-check runtime-gvar-check builtin-method-tables-check builtin-method-tables-regen value-edges-check value-edges-regen implied-calls-check implied-calls-regen implied-calls-test lower-rows-check node-kinds-check node-kinds-regen package-facts-check package-facts-regen boot-tables-check boot-tables-regen value-pos-test value-origin-test re-lit-test reject-test cli-opts-test link-names-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test thread-puts-test ext-test ext-cruby-test alloc-report-test no-bigint-test no-alloc-report-test rubyspec rubyspec-gate spin-check \ repr-diff c-costs alloc-diff \
         test test-run clean-test-results regen-rbs-expected \
         regen-expected regen-expected-err bench optcarrot gate gate-full check gate-legs gate-test gate-bench gc-phases-test gc-stress-test threaded-render-test gc-locality-test test-corpus test-corpus-summary \
         gate-optcarrot rubyboy gate-rubyboy scale-test clean install uninstall deps tools
@@ -3645,6 +3645,50 @@ poly-cold-test:
 traits-check-test: $(SPINEL)
 	@$(SPINEL) --check-traits -c test/box_random_argf.rb -o /dev/null && \
 	 $(SPINEL) --check-traits --int-overflow=promote -c test/box_random_argf.rb -o /dev/null
+
+# LIR self-tests, golden suite, and fixed corpus sample under --lir --check-lir-effects
+# (plain and SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1).
+LIR_SAMPLE := \
+  test/redo_block_keeps_writes.rb \
+  test/protected_call_self_below_owner_paths.rb \
+  test/kernel_conv_protocol.rb \
+  test/nil_receiver_called_names.rb \
+  test/array_alias_shl_mixed.rb \
+  test/array_alias_shl_self_chain.rb \
+  test/array_aset_boxed_index_widens.rb \
+  test/array_assoc_rassoc.rb \
+  test/array_at_out_of_bounds.rb \
+  test/argv_push_built_string_rooted.rb \
+  test/alias_in_rescued_begin.rb \
+  test/and_or_empty_literal.rb \
+  benchmark/bm_fib.rb \
+  benchmark/bm_ackermann.rb \
+  benchmark/bm_point_in_polygon.rb \
+  benchmark/bm_binary_trees.rb
+lir-test: $(SPINEL) $(SP_RT_LIB)
+	@set -e; \
+	 $(SPINEL) --check-lir-verify -e '1'; \
+	 tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/spinel-lir-test.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
+	 set +e; \
+	 ok=1; n=0; \
+	 if ! $(SPINEL) --lir --check-lir-effects test/lir_prototype.rb -o "$$tmp/proto" >/dev/null 2>&1; then \
+	   echo "lir-test: FAIL compile test/lir_prototype.rb"; ok=0; \
+	 elif ! "$$tmp/proto" >"$$tmp/out" || ! diff -u test/lir_prototype.rb.expected "$$tmp/out" >/dev/null; then \
+	   echo "lir-test: FAIL test/lir_prototype.rb"; ok=0; \
+	 fi; \
+	 for f in $(LIR_SAMPLE); do \
+	   n=$$((n + 1)); exe="$$tmp/t_$$n"; \
+	   if ! $(SPINEL) --lir --check-lir-effects "$$f" -o "$$exe" >/dev/null 2>&1; then \
+	     echo "lir-test: FAIL compile $$f"; ok=0; continue; \
+	   fi; \
+	   if ! "$$exe" >"$$tmp/out" || ! diff -u "$$f.expected" "$$tmp/out" >/dev/null; then \
+	     echo "lir-test: FAIL plain $$f"; ok=0; continue; \
+	   fi; \
+	   if ! SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1 "$$exe" >"$$tmp/out" || ! diff -u "$$f.expected" "$$tmp/out" >/dev/null; then \
+	     echo "lir-test: FAIL gc-stress $$f"; ok=0; continue; \
+	   fi; \
+	 done; \
+	 if [ $$ok -eq 1 ]; then echo "lir-test: pass (lir_prototype + $$n corpus programs + self-tests)"; else exit 1; fi
 
 # The front end's scaling, measured as work rather than time: the counting
 # compiler analyzes one generated program at K units and at 4K, and the ratio

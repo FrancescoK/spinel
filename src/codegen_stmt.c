@@ -12194,82 +12194,6 @@ static void emit_ivar_lhs_otext(Compiler *c, int cid, int iv, const char *ivn, c
   char ipfx[320]; snprintf(ipfx, sizeof ipfx, "%.*s", (int)(ll - ivl), lhs);
   emit_ivar_text_nilbit(c, cid, iv, ipfx, otext, b);
 }
-static int poll_while_counted(Compiler *c, int pred, int body);
-/* Does `while v < bound` (or <=, >, >=) end on its own:
-   its body steps the Integer local v toward the bound by a literal, once, at
-   its top level, writes v nowhere else, and makes no call that could run
-   the program's code (so the bound's variables and ivars stay as they are)?
-   Such a loop ends on its own, and polls for a delivered signal only where
-   no loop of its function encloses it (#9222). A loop it holds must be one
-   too. */
-/* calls_ok: a chunked loop's question (chunk_counted_step), whose calls
-   reach only short methods poll_chunk_loop took, which write no local of
-   the loop's, and which checks its bound itself */
-static int poll_subtree_bad(Compiler *c, int n, const char *v, int step, int *steps, int calls_ok) {
-  const NodeTable *nt = c->nt;
-  if (n < 0) return 0;
-  NodeKind k = nt_kind(nt, n);
-  if (k == NK_YieldNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_UntilNode) return 1;
-  if (k == NK_WhileNode) {
-    if (!poll_while_counted(c, nt_ref(nt, n, "predicate"), nt_ref(nt, n, "statements"))) return 1;
-    return poll_subtree_bad(c, nt_ref(nt, n, "statements"), v, step, steps, calls_ok);
-  }
-  if (comp_is_local_write(k) || k == NK_LocalVariableOperatorWriteNode) {
-    const char *nm = nt_str(nt, n, "name");
-    if (nm && sp_streq(nm, v)) { if (n != step) return 1; (*steps)++; }
-  }
-  if (k == NK_CallNode) {
-    const char *nm = nt_str(nt, n, "name");
-    if (!nm || nt_ref(nt, n, "block") >= 0 || (!calls_ok && poll_is_method_name(c, nm))) return 1;
-  }
-  { int _ch; for (NtChildIter _ci = nt_children(nt, n); nt_child_next(nt, &_ci, &_ch); ) if (poll_subtree_bad(c, _ch, v, step, steps, calls_ok)) return 1; }
-  return 0;
-}
-static int poll_while_counted_step(Compiler *c, int pred, int body, int *stepn, int calls_ok);
-static int poll_while_counted(Compiler *c, int pred, int body) {
-  int stepn;
-  return poll_while_counted_step(c, pred, body, &stepn, 0);
-}
-/* ...and the statement that steps it, in *stepn */
-static int poll_while_counted_step(Compiler *c, int pred, int body, int *stepn, int calls_ok) {
-  const NodeTable *nt = c->nt;
-  if (pred < 0 || body < 0 || nt_kind(nt, pred) != NK_CallNode) return 0;
-  const char *op = nt_str(nt, pred, "name");
-  int up = op && (sp_streq(op, "<") || sp_streq(op, "<=")), down = op && (sp_streq(op, ">") || sp_streq(op, ">="));
-  int recv = nt_ref(nt, pred, "receiver");
-  if ((!up && !down) || recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || comp_ntype_settled(c, recv) != TY_INT) return 0;
-  const char *v = nt_str(nt, recv, "name");
-  int bn = 0; const int *bv = nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
-  int step = -1;
-  for (int i = 0; i < bn && step < 0; i++) {
-    int w = bv[i];
-    NodeKind wk = nt_kind(nt, w);
-    const char *wn = nt_str(nt, w, "name");
-    if (!wn || !sp_streq(wn, v)) continue;
-    int val = nt_ref(nt, w, "value");
-    if (wk == NK_LocalVariableOperatorWriteNode) {
-      const char *bo = nt_str(nt, w, "binary_operator");
-      if (bo && val >= 0 && nt_kind(nt, val) == NK_IntegerNode && nt_int(nt, val, "value", 0) > 0 &&
-          ((up && sp_streq(bo, "+")) || (down && sp_streq(bo, "-")))) step = w;
-    }
-    else if (wk == NK_LocalVariableWriteNode && val >= 0 && nt_kind(nt, val) == NK_CallNode) {
-      const char *cn = nt_str(nt, val, "name");
-      int r = nt_ref(nt, val, "receiver");
-      if (r < 0 || nt_kind(nt, r) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, r, "name"), v)) continue;
-      if (up && cn && is_succ_alias(cn)) step = w;
-      int a = nt_ref(nt, val, "arguments"), ac = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
-      if (cn && ac == 1 && nt_kind(nt, av[0]) == NK_IntegerNode && nt_int(nt, av[0], "value", 0) > 0 &&
-          ((up && sp_streq(cn, "+")) || (down && sp_streq(cn, "-")))) step = w;
-    }
-  }
-  if (step < 0) return 0;
-  int steps = 0;
-  if (poll_subtree_bad(c, body, v, step, &steps, calls_ok) || steps != 1) return 0;
-  int a = nt_ref(nt, pred, "arguments"); int ac = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
-  int dummy = 0;
-  *stepn = step;
-  return ac == 1 && !poll_subtree_bad(c, av[0], v, -1, &dummy, calls_ok);
-}
 
 
 /* The test of a loop hc_bounded_index proved, against the cached length: the
@@ -12426,7 +12350,7 @@ typedef struct HcVer {
 } HcVer;
 static HcVer *g_hcv = NULL;
 static int g_hcv_seq = 0;
-static int chunk_writes_ivar(Compiler *c, int n, const char *nm);
+/* poll_chunk_writes_ivar is declared in poll_plan.h */
 
 /* Does a block within `n` bind the local `nm` -- a block of `n` itself, or,
    for a yield `n` holds, the block a splice expands it into (g_block_id)?
@@ -12459,7 +12383,7 @@ int hcv_node_stable(Compiler *c, int body, int blk, int n) {
       if (sp_streq(block_param_name(c, blk, j), nm)) return 0;
     return 1;
   }
-  return k == NK_InstanceVariableReadNode && !chunk_writes_ivar(c, body, nm);
+  return k == NK_InstanceVariableReadNode && !poll_chunk_writes_ivar(c, body, nm);
 }
 
 /* Can the loop being emitted at `node`, proved over `bi` in [0, trip), read
@@ -12923,47 +12847,6 @@ static void hc_close(HcRegion *r, const char *loop, Buf *b, int indent) {
 }
 
 static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_until);
-/* Does a chunked loop's body write instance variable nm: by name, or through
-   a writer or a method, any of which may have self for its receiver? */
-static int chunk_writes_ivar(Compiler *c, int n, const char *nm) {
-  const NodeTable *nt = c->nt;
-  if (n < 0) return 0;
-  NodeKind k = nt_kind(nt, n);
-  /* (`@n &&= v` changes an Integer; `@n ||= v` and a multiple
-     assignment's target may as well) */
-  if ((k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableOperatorWriteNode ||
-       k == NK_InstanceVariableAndWriteNode || k == NK_InstanceVariableOrWriteNode ||
-       k == NK_InstanceVariableTargetNode) &&
-      sp_streq(nt_str(nt, n, "name"), nm)) return 1;
-  if (k == NK_CallNode) {
-    const char *cn = nt_str(nt, n, "name");
-    if (!cn || name_is_plain_setter(cn) || poll_is_method_name(c, cn)) return 1;
-  }
-  { int _ch; for (NtChildIter _ci = nt_children(nt, n); nt_child_next(nt, &_ci, &_ch); ) if (chunk_writes_ivar(c, _ch, nm)) return 1; }
-  return 0;
-}
-/* A counted loop's (poll_while_counted) step, when its bound is an Integer
-   the body leaves as it is: a literal, or a local or an instance variable
-   it writes nowhere. 0 otherwise, and for a body with a `next`, which may
-   pass the step by: the run would not end, nor poll. */
-static long long chunk_counted_step(Compiler *c, int pred, int body) {
-  const NodeTable *nt = c->nt;
-  int w;
-  if (vp_first_jump(nt, body, VJ_NEXT) >= 0 || !poll_while_counted_step(c, pred, body, &w, 1)) return 0;
-  int ac; const int *av = nt_call_args(nt, pred, &ac);
-  int bd = ac == 1 ? av[0] : -1;
-  if (bd < 0 || comp_ntype_settled(c, bd) != TY_INT) return 0;
-  NodeKind bk = nt_kind(nt, bd);
-  if (bk == NK_IntegerNode) { if (nt_str(nt, bd, "bigval")) return 0; }
-  else if (bk == NK_LocalVariableReadNode) { if (subtree_changes_local(c, body, nt_str(nt, bd, "name"))) return 0; }
-  else if (bk == NK_InstanceVariableReadNode) { if (chunk_writes_ivar(c, body, nt_str(nt, bd, "name"))) return 0; }
-  else return 0;
-  int val = nt_ref(nt, w, "value");
-  if (nt_kind(nt, w) == NK_LocalVariableOperatorWriteNode) return nt_int(nt, val, "value", 0);
-  if (is_succ_alias(nt_str(nt, val, "name"))) return 1;
-  int vc; const int *vv = nt_call_args(nt, val, &vc);
-  return vc == 1 ? nt_int(nt, vv[0], "value", 0) : 0;
-}
 /* A run of a chunked loop, in _pr<k>: SP_CHUNK_RUN of the counted variable
    `cv`, stepping by `step` toward the bound `cb` (op is the test, `<`, `<=`,
    `>` or `>=`), for up to SP_SIG_CHUNK passes, which the run's test
@@ -12997,7 +12880,7 @@ static int emit_while_chunked(Compiler *c, int id, Buf *b, int indent, int is_un
   const NodeTable *nt = c->nt;
   int pred = nt_ref(nt, id, "predicate"), body = nt_ref(nt, id, "statements");
   if (vp_first_jump(c->nt, body, VJ_BREAK) >= 0) return 0;   /* it would leave the inner loop only */
-  long long step = is_until ? 0 : chunk_counted_step(c, pred, body);
+  long long step = is_until ? 0 : poll_chunk_counted_step(c, pred, body);
   if (step > (1 << 20)) step = 0;   /* the run's span stays an Integer of any width */
   if (!step && !poll_pred_quiet(c, pred)) return 0;
   Buf ccond = {0}, cv = {0};
@@ -13257,7 +13140,7 @@ static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_unti
     long long cstep = 0;
     Buf cv = {0}, cb = {0};
     if (chunkable && !proved) {
-      cstep = chunk_counted_step(c, pred, body);
+      cstep = poll_chunk_counted_step(c, pred, body);
       if (cstep > (1 << 20)) cstep = 0;   /* the run's span stays an Integer of any width */
       if (cstep) {
         Buf cpre2; memset(&cpre2, 0, sizeof cpre2);
