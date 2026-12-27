@@ -1561,10 +1561,11 @@ static const char *lir_verify_call_op(const LirInst *in, const LirVal *dv,
       return NULL;
     }
     case BP_POLY_TILDE:
+    case BP_POLY_ABS:
       if (!dv || in->b != -1 || av->repr.kind != RK_BOXED || dv->repr.kind != RK_BOXED)
-        return "bad poly tilde call_op";
+        return "bad poly tilde/abs call_op";
       if ((row->eff_flags & BOP_EFF_NO_GC) || !(row->eff_flags & BOP_EFF_PROTECT_RECV))
-        return "poly tilde call_op requires gc+protect_recv effects";
+        return "poly tilde/abs call_op requires gc+protect_recv effects";
       return NULL;
     case BP_HASH_KEYS: {
       if (!dv || in->b != -1 || av->repr.kind != RK_PTR || !lir_is_supported_hash_ty(av->repr.as_ty) ||
@@ -2566,6 +2567,10 @@ const char *lir_verify(const LirFunc *fn) {
           err = "call argument does not dominate use";
     }
     if (err) break;
+    if (t->is_private && t->kind != LIR_TERM_RAISE_NOMETHOD) {
+      err = "is_private only valid on raise_nomethod";
+      break;
+    }
     switch (t->kind) {
       case LIR_TERM_NONE:
         err = "missing block terminator";
@@ -6203,6 +6208,54 @@ static int lir_self_test_part4(void) {
     ih->a = vi;
     if (!lir_verify(f)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#39e BUILTIN_HASH_AREF1 accepted int arg)\n");
+      fails++;
+    }
+    lir_func_free(f);
+  }
+
+  /* #40: v6.21 LIR_TERM_RAISE_NOMETHOD(is_private) and BP_POLY_ABS */
+  {
+    Repr t_int  = { .ty = TY_INT,  .as_ty = TY_INT,  .kind = RK_SCALAR };
+    Repr t_poly = { .ty = TY_POLY, .as_ty = TY_POLY, .kind = RK_BOXED, .may_nil = 1 };
+    ScopeAbi abi = {0};
+    abi.ret = t_poly;
+    LirFunc *f = lir_func_new(NULL, abi, 0);
+    int b0 = lir_new_block(f);
+    int vp = lir_new_val(f, t_poly);
+    int va = lir_new_val(f, t_poly);
+    int vi = lir_new_val(f, t_int);
+    lir_emit(f, b0, LIR_CONST_NIL, vp, 0);
+    lir_emit(f, b0, LIR_CONST_INT, vi, 0)->u.i = 1;
+    BuiltinOp r_pabs = { TY_POLY, "abs", 0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_ABS, .eff_flags = BOP_EFF_PROTECT_RECV };
+    LirInst *ia = lir_emit(f, b0, LIR_CALL_OP, va, 0);
+    ia->u.bop.row = &r_pabs; ia->a = vp;
+    f->blocks[b0].term.kind = LIR_TERM_RAISE_NOMETHOD;
+    f->blocks[b0].term.ret_val = va;
+    f->blocks[b0].term.exc_cls = "read_byte";
+    f->blocks[b0].term.is_private = 1;
+    if (lir_verify(f) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#40a valid v6.21 priv nomethod + BP_POLY_ABS rejected: %s)\n", lir_verify(f));
+      fails++;
+    }
+    /* Negative 1: BP_POLY_ABS with NO_GC */
+    r_pabs.eff_flags = BOP_EFF_NO_GC;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#40b BP_POLY_ABS accepted NO_GC)\n");
+      fails++;
+    }
+    r_pabs.eff_flags = BOP_EFF_PROTECT_RECV;
+    /* Negative 2: BP_POLY_ABS with non-boxed dst */
+    ia->dst = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#40c BP_POLY_ABS accepted int dst)\n");
+      fails++;
+    }
+    ia->dst = va;
+    /* Negative 3: is_private on LIR_TERM_RET */
+    f->blocks[b0].term.kind = LIR_TERM_RET;
+    f->blocks[b0].term.exc_cls = NULL;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#40d is_private accepted on LIR_TERM_RET)\n");
       fails++;
     }
     lir_func_free(f);

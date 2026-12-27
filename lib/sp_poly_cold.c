@@ -5266,6 +5266,18 @@ SP_COLD const char *sp_nomethod_msg_args(const char *m, sp_RbVal v, sp_int n, sp
   return sp_nomethod_msg(m, v);
 }
 
+SP_COLD const char *sp_priv_nomethod_msg_args(const char *m, sp_RbVal v, sp_int n, sp_RbVal *args) {
+  sp_exc_stage_recv(v);
+  SP_GC_SAVE();
+  SP_GC_ROOT_RBVAL(v);
+  for (sp_int i = 0; i < n; i++) _sp_gc_root_push((void **)((uintptr_t)&args[i] | (uintptr_t)1));
+  sp_PolyArray *a = sp_PolyArray_new();
+  SP_GC_ROOT(a);
+  for (sp_int i = 0; i < n; i++) sp_PolyArray_push(a, args[i]);
+  sp_exc_stage_key(sp_box_poly_array(a));
+  return sp_sprintf("private method '%s' called for %s", m, sp_nomethod_recv_desc(v));
+}
+
 /* Computed sends and symbol folds can miss a name containing NUL.
    Keep the symbol ID for #name and the counted spelling for #message. */
 SP_COLD const char *sp_reduce_missing_op_msg(sp_sym id, sp_RbVal recv, sp_RbVal arg) {

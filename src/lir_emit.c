@@ -310,7 +310,8 @@ typedef enum {
   LBP_B_ZERO,        /* , 0 */
   LBP_B_SIXTEEN,     /* , 16 */
   LBP_B_BOX_NIL,     /* , sp_box_nil() */
-  LBP_B_BOX_NIL_ZERO /* , sp_box_nil(), 0 */
+  LBP_B_BOX_NIL_ZERO,/* , sp_box_nil(), 0 */
+  LBP_B_NIL_MSG      /* , "<written_sel>" */
 } LirBopArgMode;
 
 typedef struct {
@@ -324,7 +325,7 @@ typedef struct {
 } LirBopSimpleSpec;
 
 static int emit_lir_simple_bop(const BuiltinOp *row, const char *rd,
-                               const char *ra, const char *rb, Buf *b) {
+                               const char *ra, const char *rb, const char *nm, Buf *b) {
   static const LirBopSimpleSpec tbl[] = {
     { BP_STR_PLUS,        "", "sp_str_plus_h",         "",  LBP_A_RAW,  LBP_B_RAW,          0 },
     { BP_STR_LEN,         "(sp_int)", "sp_str_length", "",  LBP_A_CSTR, LBP_B_NONE,         0 },
@@ -353,7 +354,8 @@ static int emit_lir_simple_bop(const BuiltinOp *row, const char *rd,
     { BP_GE,              "", "sp_poly_ge",            "",  LBP_A_RAW,  LBP_B_RAW,          1 },
     { BP_POLY_TO_I,       "", "sp_poly_to_i_meth",     "",  LBP_A_RAW,  LBP_B_NONE,         1 },
     { BP_POLY_TO_F,       "", "sp_poly_to_f_meth",     "",  LBP_A_RAW,  LBP_B_NONE,         1 },
-    { BP_POLY_TILDE,      "", "sp_poly_tilde",         "",  LBP_A_RAW,  LBP_B_BOX_NIL,      1 }
+    { BP_POLY_TILDE,      "", "sp_poly_tilde",         "",  LBP_A_RAW,  LBP_B_BOX_NIL,      1 },
+    { BP_POLY_ABS,        "", "sp_poly_abs_sel",       "",  LBP_A_RAW,  LBP_B_NIL_MSG,      1 }
   };
   for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
     if (tbl[i].prim != row->prim) continue;
@@ -368,6 +370,7 @@ static int emit_lir_simple_bop(const BuiltinOp *row, const char *rd,
     else if (tbl[i].bmode == LBP_B_SIXTEEN) buf_puts(b, ", 16");
     else if (tbl[i].bmode == LBP_B_BOX_NIL) buf_puts(b, ", sp_box_nil()");
     else if (tbl[i].bmode == LBP_B_BOX_NIL_ZERO) buf_puts(b, ", sp_box_nil(), 0");
+    else if (tbl[i].bmode == LBP_B_NIL_MSG) buf_printf(b, ", \"%s\"", nm ? nm : row->name);
     buf_printf(b, ")%s;\n", tbl[i].suffix);
     return 1;
   }
@@ -425,7 +428,7 @@ static void emit_lir_call_op(const LirEmitCtx *ec, const LirInst *in,
     buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"%s\");\n  ", ra, nm);
   else if (av->repr.as_ty == TY_SYMBOL && !av->non_null)
     buf_printf(b, "if (SP_UNLIKELY(%s == (sp_sym)-1)) sp_nil_recv(\"%s\");\n  ", ra, nm);
-  if (emit_lir_simple_bop(row, rd, ra, rb, b)) return;
+  if (emit_lir_simple_bop(row, rd, ra, rb, nm, b)) return;
   switch (row->prim) {
     case BP_ARR_LEN:
     case BP_HASH_LEN:
@@ -2020,7 +2023,22 @@ void lir_emit_c(Compiler *c, const LirFunc *fn, Buf *b) {
       case LIR_TERM_RAISE_NOMETHOD: {
         g_cgp.tu_poly_values = 1;
         char *rv = lir_expr_str(&ec, bb->term.ret_val);
-        if (bb->term.nargs > 0) {
+        if (bb->term.is_private) {
+          if (bb->term.nargs > 0) {
+            buf_printf(b, "  sp_raise_nomethod(sp_priv_nomethod_msg_args(\"%s\", %s, %d, (sp_RbVal[]){",
+                       bb->term.exc_cls, rv, bb->term.nargs);
+            for (int k = 0; k < bb->term.nargs; k++) {
+              if (k) buf_puts(b, ", ");
+              emit_lir_expr(&ec, bb->term.args[k], b);
+            }
+            buf_puts(b, "}));\n");
+          }
+          else {
+            buf_printf(b, "  sp_raise_nomethod(sp_priv_nomethod_msg_args(\"%s\", %s, 0, NULL));\n",
+                       bb->term.exc_cls, rv);
+          }
+        }
+        else if (bb->term.nargs > 0) {
           buf_printf(b, "  sp_raise_nomethod(sp_nomethod_msg_args(\"%s\", %s, %d, (sp_RbVal[]){",
                      bb->term.exc_cls, rv, bb->term.nargs);
           for (int k = 0; k < bb->term.nargs; k++) {
@@ -2382,7 +2400,9 @@ void lir_dump_func(const Compiler *c, const LirFunc *fn, Buf *b) {
         else buf_puts(b, "raise");
         break;
       case LIR_TERM_RAISE_NOMETHOD:
-        buf_printf(b, "raise_nomethod(%s) v%d", bb->term.exc_cls ? bb->term.exc_cls : "?", bb->term.ret_val);
+        buf_printf(b, "%s(%s) v%d",
+                   bb->term.is_private ? "raise_private_nomethod" : "raise_nomethod",
+                   bb->term.exc_cls ? bb->term.exc_cls : "?", bb->term.ret_val);
         if (bb->term.nargs > 0) {
           buf_puts(b, "(");
           for (int k = 0; k < bb->term.nargs; k++) buf_printf(b, "%sv%d", k ? ", " : "", bb->term.args[k]);

@@ -3572,6 +3572,7 @@ static SP_INLINE const char *sp_poly_match_subject(sp_RbVal v) {
 }
 /* ...its miss with the call's arguments staged on the NoMethodError (#args): any value but a String or a Symbol */
 SP_COLD const char *sp_nomethod_msg_args(const char *m, sp_RbVal v, sp_int n, sp_RbVal *args);
+SP_COLD const char *sp_priv_nomethod_msg_args(const char *m, sp_RbVal v, sp_int n, sp_RbVal *args);
 static SP_INLINE const char *sp_poly_match_miss_args(sp_RbVal v, sp_int n, sp_RbVal *args) {
   sp_raise_nomethod(sp_nomethod_msg_args("match", v, n, args));
   return NULL;
@@ -5966,7 +5967,34 @@ sp_PolyArray *sp_poly_rect(sp_RbVal v, const char *m);
 /* abs of a negative int goes through SP_POLY_INT_OP(sub, 0, x): plain -x is
    UB for INT_MIN; promote mode boxes it as a bigint, wrap mode keeps the
    documented wrapping C arithmetic. fabs covers -0.0 -> 0.0 too. */
-static SP_O0_INLINE sp_RbVal sp_poly_abs(sp_RbVal v) { if (v.tag == SP_TAG_INT) { if (v.v.i >= 0) return v; return SP_POLY_INT_OP(sub, (sp_int)0, v.v.i); } if (v.tag == SP_TAG_FLT) return sp_box_float(fabs(v.v.f)); if (v.tag == SP_TAG_BIGINT) { sp_Bigint *b = (sp_Bigint *)v.v.p; return sp_bigint_sign(b) < 0 ? sp_box_bigint(sp_bigint_sub(sp_bigint_new_int(0), b)) : v; } if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_COMPLEX) return sp_complex_abs_v(*(sp_Complex *)v.v.p); if (sp_poly_is_rational(v)) return sp_box_rational(sp_rational_abs(sp_poly_as_rational(v))); if (sp_poly_is_brat(v) && v.v.p) { sp_BigRational *_br = (sp_BigRational *)v.v.p; return sp_bigint_sign(_br->num) < 0 ? sp_box_brat(sp_bigint_sub(sp_bigint_new_int(0), _br->num), _br->den) : v; } sp_raise_poly_nomethod0("abs", v); }
+static SP_O0_INLINE sp_RbVal sp_poly_abs_sel(sp_RbVal v, const char *m) {
+  if (v.tag == SP_TAG_INT) { if (v.v.i >= 0) return v; return SP_POLY_INT_OP(sub, (sp_int)0, v.v.i); }
+  if (v.tag == SP_TAG_FLT) return sp_box_float(fabs(v.v.f));
+  if (v.tag == SP_TAG_BIGINT) {
+    sp_Bigint *b = (sp_Bigint *)v.v.p;
+    if (sp_bigint_sign(b) >= 0) return v;
+    SP_GC_SAVE();
+    SP_GC_ROOT(b);
+    sp_Bigint *z = sp_bigint_new_int(0);
+    SP_GC_ROOT(z);
+    return sp_box_bigint(sp_bigint_sub(z, b));
+  }
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_COMPLEX) return sp_complex_abs_v(*(sp_Complex *)v.v.p);
+  if (sp_poly_is_rational(v)) return sp_box_rational(sp_rational_abs(sp_poly_as_rational(v)));
+  if (sp_poly_is_brat(v) && v.v.p) {
+    sp_BigRational *_br = (sp_BigRational *)v.v.p;
+    if (sp_bigint_sign(_br->num) >= 0) return v;
+    SP_GC_SAVE();
+    SP_GC_ROOT(_br);
+    sp_Bigint *z = sp_bigint_new_int(0);
+    SP_GC_ROOT(z);
+    sp_Bigint *neg = sp_bigint_sub(z, _br->num);
+    SP_GC_ROOT(neg);
+    return sp_box_brat(neg, _br->den);
+  }
+  sp_raise_poly_nomethod0(m, v);
+}
+static SP_O0_INLINE sp_RbVal sp_poly_abs(sp_RbVal v) { return sp_poly_abs_sel(v, "abs"); }
 /* Rational#rationalize(eps) with a boxed eps: exact unless a Float or a
    Complex (whose abs is a Float), as sp_rational_rationalize tells apart. */
 static inline sp_Rational sp_rational_rationalize_v(sp_Rational r, sp_RbVal eps) {

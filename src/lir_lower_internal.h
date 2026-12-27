@@ -72,6 +72,7 @@ void lir_set_branch(LirBuild *b, int cond, int then_bb, int else_bb, int node);
 void lir_set_raise_cls(LirBuild *b, int msg_v, const char *exc_cls, int node);
 void lir_set_raise(LirBuild *b, int msg_v, int node);
 void lir_set_raise_nomethod(LirBuild *b, int recv_v, const char *sel, int node);
+void lir_set_unreachable(LirBuild *b, int node);
 Repr lir_val_repr(Repr r);
 Repr lir_opt_repr(const Compiler *c, TyKind t);
 Repr lir_bop_result_repr(const Compiler *c, int id, TyKind ty, int opt, int may_nil);

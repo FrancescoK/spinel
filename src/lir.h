@@ -380,6 +380,7 @@ typedef struct {
   int nargs;
   const char *exc_cls;    /* LIR_TERM_RAISE class name (NULL => RuntimeError) or RAISE_NOMETHOD selector */
   const char *raise_site; /* optional SP_RS(...) raise-site token for LIR_TERM_RAISE (owned by fn->owned_strs) */
+  unsigned char is_private; /* LIR_TERM_RAISE_NOMETHOD: 1 => private method NoMethodError */
   int node;               /* source AST node for #line */
 } LirTerm;
 

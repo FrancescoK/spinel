@@ -569,3 +569,21 @@ v620_guard_gc2_cruby_match=true
 [:v620_gscm, true, 1, 20]
 [:v620_gmcls, true, 2, 20]
 [:v620_gco, [1.5, "Float"], 20, [5]]
+v621_all_lir=true
+v621_gc2_cruby_match=true
+[:v621_priv, :a0, :b0, [:a2, "p", "q"], [:b2, 1, 2], [:nme, :ping0, "V621PrivC", [], true], [:nme, :ping2, "V621PrivC", ["hello_1", "world_2"], true], [:nme, :ping0, true, true], [:nme, :ping0, "V621Other", true], [:nme, :only_priv, "V621PrivC", ["arg_x"], true], [:nme, :only_priv, "V621Other", true]]
+[:v621_ci, [:hit_a, [:w1]], [:hit_rng_or_b, [:w1]], [:hit_rng_or_b, [:w1, :w2]], [:miss, [:w1, :w2]]]
+[:v621_co, [:hit_k1, [:o1]], [:miss, [:o1, :o2]], [:hit_rng_or_k2, [:o1, :o2]], [:hit_rng_or_k2, [:o1]], [:hit_rng_or_k2, [:o1, :o2]]]
+[:v621_cs, [:hit_s1, [:s1]], [:hit_s2, [:s1, :s2]], [:miss, [:s1, :s2]]]
+[:v621_rng, [1..4, 10], [1...4, 6], [3, 3], [2..4, 9]]
+[:v621_rkey, 3, "bcd", "bc", [20, 30], :hit]
+[:v621_abs, [7, 7], [0, 0], [5, 5], [2.5, 2.5], [3.25, 3.25], [1208925819614629174706176, 1208925819614629174706176], [(1208925819614629174706176/3), (1208925819614629174706176/3)], 9, [:abs_nme, :abs], [:abs_nil_nme, :abs], [:mag_nme, :magnitude, true], [:mag_nil_nme, :magnitude, true]]
+v621_guards_ok=true
+v621_guard_gc2_cruby_match=true
+[:v621_gself, :base_secret, :sub_secret]
+[:v621_gprot, :pa, :pb]
+[:v621_gsplat, :hit, :miss]
+[:v621_gabs, 30, 4]
+[:v621_gnumsub, 7, 4]
+[:v621_gmag, 3, 2.5]
+[:v621_giep, :pub, :priv]

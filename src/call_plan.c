@@ -8590,8 +8590,11 @@ int cplan_direct_new(Compiler *c, int id, CtorPlan *out) {
   int own = 0;
   int ci = cplan_new_class(c, id, &own);
   if (ci < 0 || ci >= c->nclasses || own != 0) return -1;
+  int recv = nt_ref(c->nt, id, "receiver");
   if (nt_str(c->nt, id, "vis_enforce") || dedit_site_pending(c, id) ||
       !cplan_cmethod_visible(c, id, ci, "new") ||
+      cplan_new_vis_cell(c, id, ci, 0) != NULL ||
+      (recv >= 0 && cplan_builtin_new_closed(c, id, recv)) ||
       cplan_own_allocate(c, id, ci) || cplan_rt_site(c, ci))
     return -1;
   CtorPlan cp = cplan_ctor(c, id, ci, 1);
@@ -42212,7 +42215,7 @@ int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out, CplanPolyInde
     *out = CPI_SYM;
     return 1;
   }
-  if (argc == 1 && ar0.kind == RK_BOXED) {
+  if (argc == 1 && (ar0.kind == RK_BOXED || (ar0.as_ty == TY_RANGE && ar0.kind == RK_STRUCT))) {
     if (repr_of(c, id).kind != RK_BOXED || cplan_name_altered_any(c, "to_int")) {
       if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
       return 0;
@@ -42419,6 +42422,8 @@ int cplan_array_new(Compiler *c, int id, ArrayNewPlan *out) {
   int aci = comp_core_class(c, CORE_ARRAY);
   if (aci >= 0 && (cplan_undefined(c, aci, CT_CMETHOD, "new") ||
                    !cplan_cmethod_visible(c, id, aci, "new") ||
+                   cplan_new_vis_cell(c, id, aci, 0) != NULL ||
+                   cplan_builtin_new_closed(c, id, recv) ||
                    cplan_own_allocate(c, id, aci) ||
                    cplan_undefined(c, aci, 0, "initialize") ||
                    call_target(c, id, aci, "initialize", CT_METHODS | CT_REACH, NULL) >= 0))
@@ -43569,7 +43574,8 @@ static int cplan_poly_switch_binop_guards(Compiler *c, int id, int recv,
 }
 
 static int cplan_poly_switch_collect_arms(Compiler *c, int id, int recv,
-                                          const char *name, CplanPolySwitch *out) {
+                                          const char *name, int allow_priv_raise,
+                                          CplanPolySwitch *out) {
   if (elab_history_unplaced(c, -1, 0, name, 1) || elab_history_unplaced(c, -1, 1, name, 1))
     return 0;
   char wbase_buf[256];
@@ -43608,6 +43614,8 @@ static int cplan_poly_switch_collect_arms(Compiler *c, int id, int recv,
     if (class_is_builtin_reopen(c, k) || cls->is_singleton_of) { ok = 0; break; }
     if (!cls->instantiated || cls->unreferenced || cls->no_instance) continue;
     if (recv >= 0 && cls_fact_excludes(c, recv, k)) continue;
+    int vis = cplan_method_vis(c, id, k, name, 0, NULL);
+    int is_priv = (allow_priv_raise && vis == SP_VIS_PRIVATE);
     if (has_attr || kmi < 0 || kmi >= c->nscopes || ml.unsure || ml.kind != ML_METHOD ||
         ml.def_class < 0 || ml.def_class >= c->nclasses ||
         c->scopes[kmi].class_id != ml.def_class ||
@@ -43616,10 +43624,9 @@ static int cplan_poly_switch_collect_arms(Compiler *c, int id, int recv,
         !comp_class_is_plain_heap_obj(c, k) || cplan_rt_family(c, k) ||
         !comp_class_is_plain_heap_obj(c, ml.def_class) || class_is_builtin_reopen(c, ml.def_class) ||
         cplan_guarded_call_visibility(c, id, k, name) ||
-        cplan_method_vis(c, id, k, name, 0, NULL) != SP_VIS_PUBLIC ||
-        c->scopes[kmi].entry != ENTRY_NONE ||
-        c->scopes[kmi].mixin_guarded || c->scopes[kmi].mixin_conditional ||
-        !scope_has_callable_symbol(c, kmi)) {
+        (!is_priv && (vis != SP_VIS_PUBLIC || c->scopes[kmi].entry != ENTRY_NONE ||
+                      !scope_has_callable_symbol(c, kmi))) ||
+        c->scopes[kmi].mixin_guarded || c->scopes[kmi].mixin_conditional) {
       ok = 0;
       break;
     }
@@ -43627,7 +43634,9 @@ static int cplan_poly_switch_collect_arms(Compiler *c, int id, int recv,
       cap = cap ? cap * 2 : 8;
       out->arms = sp_xrealloc(out->arms, sizeof(CplanInstSwitchArm) * (size_t)cap);
     }
-    out->arms[out->n++] = (CplanInstSwitchArm){ .cls = k, .mi = kmi, .def_cls = ml.def_class };
+    out->arms[out->n++] = (CplanInstSwitchArm){
+      .cls = k, .mi = is_priv ? -1 : kmi, .def_cls = ml.def_class, .is_private = (unsigned char)is_priv
+    };
   }
   if (wbase && wbase != wbase_buf) free(wbase);
   return ok && out->n > 0;
@@ -43679,7 +43688,7 @@ int cplan_poly_user_switch(Compiler *c, int id, const char *name, int argc,
   if (!c || id < 0 || !name || (want_def != CPS_DEF_RAISE && want_def != CPS_DEF_BINOP))
     return 0;
   if (program_has_blank_slate(c) || sp_feature_required("ostruct") ||
-      an_prog_meta_by_value() || elab_runs_unseen(c) ||
+      an_prog_meta_by_value() ||
       c->n_cext_stubs > 0 || c->n_cext_extensions > 0)
     return 0;
   if (an_native_defines_method(c, name) || cplan_builtin_reopened_defines(c, name) ||
@@ -43706,15 +43715,18 @@ int cplan_poly_user_switch(Compiler *c, int id, const char *name, int argc,
 
   const BuiltinOp *prow = NULL;
   int is_ord = 0;
+  int allow_priv_raise = (want_def == CPS_DEF_RAISE && cplan_call_enforces_vis(c, id));
   if (want_def == CPS_DEF_RAISE) {
     if (!is_call || !cplan_poly_switch_builtin_clean(name)) return 0;
     CallPlan cp = cplan_user(c, id);
     if ((cp.dispatch != CP_SWITCH && cp.dispatch != CP_PER_ARM) || cp.via != UC_POLY ||
         cp.delegate || cp.delegate_undef || cp.method_call || cp.answers_receiver ||
-        cp.vis_cell || cp.closed != 0 || cp.by_name)
+        cp.vis_cell || (cp.closed != 0 && !(allow_priv_raise && cp.closed == SP_VIS_PRIVATE)) || cp.by_name)
       return 0;
     PolyPlan pp = cplan_poly_arms(c, id);
-    if (pp.flags & (PPF_KEY_PRIM | PPF_KEY_EXC | PPF_KEY_CLSV | PPF_SURFACE))
+    /* PPF_KEY_CLSV is safe: LIR_OBJ_CLS_ID requires tag == SP_TAG_OBJ, and
+       cplan_poly_cmeth / cplan_poly_cls_values / CT_CMETHOD are all empty. */
+    if (pp.flags & (PPF_KEY_PRIM | PPF_KEY_EXC | PPF_SURFACE))
       return 0;
   }
   else {
@@ -43722,7 +43734,7 @@ int cplan_poly_user_switch(Compiler *c, int id, const char *name, int argc,
       return 0;
   }
 
-  if (!cplan_poly_switch_collect_arms(c, id, recv, name, out) ||
+  if (!cplan_poly_switch_collect_arms(c, id, recv, name, allow_priv_raise, out) ||
       (want_def == CPS_DEF_BINOP && is_ord && !cplan_poly_switch_ord_cmp_ok(c, id, recv, out))) {
     free(out->arms); out->arms = NULL; out->n = 0;
     return 0;
@@ -45092,5 +45104,38 @@ int cplan_poly_call_nomethod(Compiler *c, int id, const char *name) {
   if (cplan_nil_lookup(c, id, name).mi >= 0) return 0;
   if (cplan_poly_arms(c, id).n > 0 || cplan_poly_cmeth(c, id).n > 0 || cplan_poly_cls_values(c, id).n > 0)
     return 0;
+  return 1;
+}
+
+int cplan_poly_abs_plain(Compiler *c, int id, const char *name) {
+  if (!c || id < 0 || !name) return 0;
+  if (program_has_blank_slate(c) || an_program_builds_methods(c) ||
+      an_prog_meta_by_value() || sp_feature_required("ostruct") ||
+      c->n_cext_stubs > 0 || c->n_cext_extensions > 0)
+    return 0;
+  int is_mag = !sp_streq(name, "abs");
+  if (cplan_name_altered_any(c, name) || elab_method_vis_varies(c, name) ||
+      (is_mag && (cplan_name_altered_any(c, "abs") || elab_method_vis_varies(c, "abs"))) ||
+      cplan_name_altered_any(c, "method_missing"))
+    return 0;
+  if (cplan_boxed_own_arm(c, name, 0) || cplan_boxed_cmethod(c, id, name) ||
+      (is_mag && (cplan_boxed_own_arm(c, "abs", 0) || cplan_boxed_cmethod(c, id, "abs"))))
+    return 0;
+  int nci = comp_core_class(c, CORE_NUMERIC);
+  for (int ci = 0; ci < c->nclasses; ci++) {
+    if (cplan_has_method_missing(c, id, ci, 0) || cplan_has_method_missing(c, id, ci, CT_CMETHOD))
+      return 0;
+    if (class_is_builtin_reopen(c, ci)) {
+      if (cplan_method_vis(c, id, ci, name, 0, NULL) != SP_VIS_PUBLIC ||
+          (is_mag && cplan_method_vis(c, id, ci, "abs", 0, NULL) != SP_VIS_PUBLIC))
+        return 0;
+      continue;
+    }
+    if (nci >= 0 && is_descendant(c, ci, nci)) return 0;
+    for (int j = ci; j >= 0; j = c->classes[j].parent) {
+      int sup = class_def_super(c->nt, c->classes[j].def_node);
+      if (sup >= 0 && const_recv_core_class(c, sup) == CORE_NUMERIC) return 0;
+    }
+  }
   return 1;
 }

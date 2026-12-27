@@ -403,7 +403,13 @@ static int lower_poly_index_inst(LirBuild *b, int id, int rv, const int *av,
     return lower_rt_call(b, LIR_RT_POLY_GET_SYM, lir_new_val(b->fn, poly_r), rv, iv, -1, id);
   }
   if (pk == CPI_POLY_KEY) {
-    if (ir.kind != RK_BOXED) return lir_fail(b, "poly-idx");
+    if (ir.as_ty == TY_RANGE && ir.kind == RK_STRUCT) {
+      iv = lower_coerce(b, iv, poly_r, av[0]);
+      if (b->failed) return -1;
+    }
+    else if (ir.kind != RK_BOXED) {
+      return lir_fail(b, "poly-idx");
+    }
     return lower_rt_call(b, LIR_RT_POLY_IDX_POLY, lir_new_val(b->fn, poly_r), rv, iv, -1, id);
   }
   if (ir.as_ty != TY_INT || (ir.kind != RK_SCALAR && ir.kind != RK_OPT))
@@ -1068,8 +1074,6 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     recv_ty = b->fn->vals[rv].repr.as_ty;
     if (!ty_is_array(recv_ty)) return lir_fail(b, "iter-synth-recv");
   }
-  if (ip.kind == IP_RANGE_EACH && want_val)
-    return lir_fail(b, "iter-range-val");
 
   int is_range = (ip.kind >= IP_RANGE_EACH && ip.kind <= IP_RANGE_REDUCE);
   int is_array = (ip.kind >= IP_ARRAY_EACH && ip.kind <= IP_ARRAY_REDUCE);
@@ -1595,6 +1599,13 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
       cb->u.i = is_any ? 0 : 1;
     }
     else if (is_array) norm_val = arr_v;
+    else if (ip.kind == IP_RANGE_EACH) {
+      norm_val = lir_new_val_ty(b, TY_RANGE);
+      LirInst *rn = lir_emit(b->fn, b->cur_bb, LIR_RANGE_NEW, norm_val, id);
+      rn->a = lo_v;
+      rn->b = hi_v;
+      rn->u.i = ip.range_excl ? 1 : 0;
+    }
     else norm_val = lo_v;
   }
   lir_jmp_merge(b, exit_bb, norm_val, want_val, res_r, id);
@@ -2020,6 +2031,7 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
 
 static int lir_poly_switch_arms_ok(LirBuild *b, const CplanPolySwitch *sw, int ac, int need_bool_ret) {
   for (int i = 0; i < sw->n; i++) {
+    if (sw->arms[i].is_private) continue;
     int mi = sw->arms[i].mi;
     Scope *cal = &b->c->scopes[mi];
     ScopeAbi cabi = repr_scope_abi(b->c, mi);
@@ -2117,13 +2129,31 @@ static int lower_poly_switch_emit(LirBuild *b, int id, const CplanPolySwitch *sw
     if (b->failed) { free(uniq_mi); free(uniq_bb); return -1; }
   }
 
-  /* User-class arm blocks: unbox receiver, coerce evaluated args, CALL_DIRECT. */
+  /* User-class arm blocks: unbox receiver, coerce evaluated args, CALL_DIRECT,
+     or raise private NoMethodError for private-visibility arms (`mi == -1`). */
+  int any_reaches_merge = (sw->def_kind != CPS_DEF_RAISE);
   int *arm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
   for (int u = 0; u < n_uniq; u++) {
     int mi = uniq_mi[u];
+    b->cur_bb = uniq_bb[u];
+    if (mi < 0) {
+      int *nm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+      for (int k = 0; k < ac; k++) {
+        nm_args[k] = lower_coerce(b, raw_args[k], poly_r, id);
+        if (b->failed) { free(nm_args); free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
+      }
+      LirTerm *rt = &b->fn->blocks[b->cur_bb].term;
+      rt->kind = LIR_TERM_RAISE_NOMETHOD;
+      rt->ret_val = rv;
+      rt->exc_cls = call_nm;
+      rt->is_private = 1;
+      rt->node = id;
+      if (ac > 0) lir_term_set_args(rt, nm_args, ac);
+      free(nm_args);
+      continue;
+    }
     Scope *cal = &b->c->scopes[mi];
     ScopeAbi cabi = repr_scope_abi(b->c, mi);
-    b->cur_bb = uniq_bb[u];
     int arm_rv = lower_coerce(b, rv, repr_storage(b->c, ty_object(cal->class_id)), id);
     if (b->failed) { free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
     for (int k = 0; k < ac; k++) {
@@ -2147,11 +2177,13 @@ static int lower_poly_switch_emit(LirBuild *b, int id, const CplanPolySwitch *sw
     if (merge_want && cabi.ret_void) d = lower_const_nil_as(b, res_r, id);
     lir_jmp_merge(b, merge_bb, d, merge_want, res_r, id);
     if (b->failed) { free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
+    any_reaches_merge = 1;
   }
 
   int setter_ret = (is_setter && want_val) ? raw_args[0] : -1;
   free(arm_args); free(uniq_mi); free(uniq_bb);
   b->cur_bb = merge_bb;
+  if (!any_reaches_merge) lir_set_unreachable(b, id);
   return is_setter ? setter_ret : merge_v;
 }
 
@@ -2191,13 +2223,18 @@ static int lower_call_poly_switch(LirBuild *b, int id, int rv, const char *writt
     return lir_fail(b, "switch-callee-abi");
   }
   int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
+  int first_pub = -1;
+  for (int i = 0; i < sw.n; i++) {
+    if (!sw.arms[i].is_private) { first_pub = i; break; }
+  }
   int *raw_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
   for (int k = 0; k < ac; k++) {
-    Scope *dcal = &b->c->scopes[sw.arms[0].mi];
-    LocalVar *dplv = dcal->pnames[k] ? scope_local(dcal, dcal->pnames[k]) : NULL;
+    Scope *dcal = first_pub >= 0 ? &b->c->scopes[sw.arms[first_pub].mi] : NULL;
+    LocalVar *dplv = (dcal && dcal->pnames[k]) ? scope_local(dcal, dcal->pnames[k]) : NULL;
     Repr hint_r = dplv ? lir_val_repr(repr_of_slot(b->c, dplv)) : repr_storage(b->c, TY_POLY);
     int all_same = (dplv != NULL);
-    for (int i = 1; all_same && i < sw.n; i++) {
+    for (int i = first_pub + 1; all_same && i < sw.n; i++) {
+      if (sw.arms[i].is_private) continue;
       Scope *acal = &b->c->scopes[sw.arms[i].mi];
       LocalVar *aplv = acal->pnames[k] ? scope_local(acal, acal->pnames[k]) : NULL;
       if (!aplv) { all_same = 0; break; }
@@ -3850,6 +3887,16 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
     case BP_POLY_TILDE: {
       if (ac != 0 || rr.kind != RK_BOXED) return lir_fail(b, "poly-tilde-shape");
       if (!cplan_poly_tilde_plain(b->c, id)) return lir_fail(b, "poly-tilde");
+      int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
+      LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_OP, d, id);
+      in->u.bop.row = row;
+      in->u.bop.nil_msg = written_nm;
+      in->a = rv;
+      return d;
+    }
+    case BP_POLY_ABS: {
+      if (ac != 0 || rr.kind != RK_BOXED) return lir_fail(b, "poly-abs-shape");
+      if (!cplan_poly_abs_plain(b->c, id, row->name)) return lir_fail(b, "poly-abs");
       int d = lir_new_val(b->fn, repr_storage(b->c, TY_POLY));
       LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_CALL_OP, d, id);
       in->u.bop.row = row;

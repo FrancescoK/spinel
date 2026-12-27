@@ -544,6 +544,8 @@ static const BuiltinOp bop_rows[] = {
   { BOP_POLY_BINOP, "to_i", 0, 0, BF_ANY, TY_INT,   BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TO_I, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_POLY_BINOP, "to_f", 0, 0, BF_ANY, TY_FLOAT, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TO_F, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_POLY_BINOP, "~",    0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_TILDE, .eff_flags = BOP_EFF_PROTECT_RECV },
+  { BOP_POLY_BINOP, "abs",  0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_ABS,   .eff_flags = BOP_EFF_PROTECT_RECV },
+  { BOP_POLY_BINOP, "magnitude", 0, 0, BF_ANY, TY_UNKNOWN, BOPE_NONE, NULL, 0, 0, 0, .prim = BP_POLY_ABS, .eff_flags = BOP_EFF_PROTECT_RECV },
   { BOP_BOXED_FALLBACK, "inspect", 0, 0, BF_ANY, TY_POLY, BOPE_TEMPLATE, "sp_poly_inspect_box($r)", 0, 0, 0, 1 },
   { BOP_BOXED_FALLBACK, "id2name", 0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "sp_poly_sym_id2name($r)", 0, 0, BOPF_RET_HANDLE, 1 },
   { BOP_BOXED_FALLBACK, "append_as_bytes", 0, BOP_ARGC_ANY, BF_ANY, TY_POLY, BOPE_STRING_APPEND_AS_BYTES, NULL, 0, 0, BOPF_SELF | BOPF_ARGV },

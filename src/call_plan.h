@@ -4553,6 +4553,7 @@ typedef struct {
   int cls;
   int mi;
   int def_cls;
+  unsigned char is_private; /* 1 => mi == -1, explicit receiver hits private method -> NoMethodError */
 } CplanInstSwitchArm;
 
 typedef struct {
@@ -4876,5 +4877,10 @@ int cplan_boxed_display_plain(Compiler *c, int site);
    slate, so two-step has_key? + get in 2-arg Hash#fetch is observationally
    identical to a single probe. */
 int cplan_poly_hash_fetch_plain(Compiler *c);
+
+/* Layer 1 oracle: 1 iff boxed `abs` / `magnitude` at call `id` can dispatch
+   directly to `sp_poly_abs(a)` (no blank slate, ostruct, user/core override,
+   or method_missing). */
+int cplan_poly_abs_plain(Compiler *c, int id, const char *name);
 
 #endif

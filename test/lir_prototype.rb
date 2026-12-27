@@ -5548,23 +5548,27 @@ Dir.mktmpdir("spinel_lir_") do |dir|
       c = ob
       [v617_def_bg_in2(0), c ? c.call : :no]
     end
-    p [V617Blank.new.f { 1 }, v617_def_bg_out2 { 42 }]
+    V617Blank.new.f { 1 } if ARGV.size > 99
+    p v617_def_bg_out2 { 42 }
   RUBY
   v617gcsrc = File.join(dir, "v617_guard_c.rb")
-  v617gcc = File.join(dir, "v617_guard_c.c")
+  v617gcbin = File.join(dir, "v617_guard_c")
   File.write(v617gcsrc, v617_guard_c_fixture)
-  v617gctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v617gcsrc, "-o", v617gcc, err: [:child, :out]], &:read)
+  v617gctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v617gcsrc, "-o", v617gcbin, err: [:child, :out]], &:read)
 
   v617_guards_ok = v617gtrace.lines.any? { |l| l.include?("method v617_g_nil_call ") && l.include?("backend=legacy") && l.include?("reason=proc-nil-override") } &&
                    v617gtrace.lines.any? { |l| l.include?("method run ") && l.include?("backend=lir") } &&
                    v617gtrace.lines.any? { |l| l.include?("method v617_def_bg_out ") && l.include?("backend=legacy") } &&
                    v617gctrace.lines.any? { |l| l.include?("method f ") && l.include?("backend=legacy") } &&
-                   v617gctrace.lines.any? { |l| l.include?("method v617_def_bg_out2 ") && l.include?("backend=legacy") && l.include?("reason=opt-default-blk") }
+                   v617gctrace.lines.any? { |l| l.include?("method v617_def_bg_out2 ") && l.include?("backend=lir") }
   puts "v617_guards_ok=#{v617_guards_ok}"
   v617gout = IO.popen([v617gbin], &:read)
   v617ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v617gbin], &:read)
   v617gcruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v617gsrc], &:read)
-  puts "v617_guard_gc2_cruby_match=#{v617gout == v617ggc2 && v617gout == v617gcruby}"
+  v617gcout = IO.popen([v617gcbin], &:read)
+  v617gcgc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v617gcbin], &:read)
+  v617gccruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v617gcsrc], &:read)
+  puts "v617_guard_gc2_cruby_match=#{v617gout == v617ggc2 && v617gout == v617gcruby && v617gcout == v617gcgc2 && v617gcout == v617gccruby}"
   puts v617gout
 
   v618_fixture = <<~'RUBY'
@@ -6207,7 +6211,8 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   RUBY
   File.write(v619_adv_src, v619_adv_fixture)
   v619_adv_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v619_adv_src, "-o", v619_adv_bin, err: [:child, :out]], &:read)
-  v619_guards_ok = %w[v619_g_priv v619_g_bsub v619_g_sing v619_g_cmp_gt v619_g_coerce].all? do |m|
+  v619_guards_ok = v619gtrace.lines.any? { |l| l.include?("method v619_g_priv ") && l.include?("backend=lir") } &&
+                   %w[v619_g_bsub v619_g_sing v619_g_cmp_gt v619_g_coerce].all? do |m|
     v619gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
   end && v619_mm_tr.lines.any? { |l| l.include?("method v619_g_mm ") && l.include?("backend=legacy") } &&
          v619_reopen_tr.lines.any? { |l| l.include?("method v619_g_reopen ") && l.include?("backend=legacy") } &&
@@ -6544,4 +6549,420 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   end
   puts "v620_guard_gc2_cruby_match=#{v620_g_match}"
   v620_g_outs.each { |o| puts o }
+
+  # v6.21: private arms in cplan_poly_user_switch (LIR_TERM_RAISE_NOMETHOD is_private,
+  # PPF_KEY_CLSV via LIR_OBJ_CLS_ID), dynamic TY_INT/RK_OPT/TY_SYMBOL case expressions,
+  # value-position IP_RANGE_EACH returning LIR_RANGE_NEW, TY_RANGE key in CPI_POLY_KEY,
+  # and BP_POLY_ABS (abs / magnitude).
+  v621_fixture = <<~'RUBY'
+    class V621PubA
+      def ping0 = :a0
+      def ping2(x, y) = [:a2, x, y]
+    end
+    class V621PubB
+      def ping0 = :b0
+      def ping2(x, y) = [:b2, x, y]
+    end
+    class V621PrivC
+      private
+      def ping0 = :c0
+      def ping2(x, y) = [:c2, x, y]
+      def only_priv(x) = x + 1
+    end
+    class V621Other
+    end
+
+    def v621_poly_priv_0(x)
+      x.ping0
+    end
+
+    def v621_poly_priv_2(x, a, b)
+      x.ping2(a, b)
+    end
+
+    def v621_poly_priv_all(x, a)
+      x.only_priv(a)
+    end
+
+    def v621_log_i(log, tag, v)
+      log.push(tag)
+      v
+    end
+
+    def v621_log_oi(log, tag, v)
+      log.push(tag)
+      v
+    end
+
+    def v621_log_s(log, tag, v)
+      log.push(tag)
+      v
+    end
+
+    def v621_expr_case_int(x, a, b, log)
+      case x
+      when v621_log_i(log, :w1, a)
+        :hit_a
+      when 10..15, v621_log_i(log, :w2, b)
+        :hit_rng_or_b
+      else
+        :miss
+      end
+    end
+
+    def v621_expr_case_opt(h, k, k1, k2, log)
+      case h[k]
+      when v621_log_oi(log, :o1, h[k1])
+        :hit_k1
+      when 10..15, v621_log_oi(log, :o2, h[k2])
+        :hit_rng_or_k2
+      else
+        :miss
+      end
+    end
+
+    def v621_expr_case_sym(s, s1, s2, log)
+      case s
+      when v621_log_s(log, :s1, s1)
+        :hit_s1
+      when v621_log_s(log, :s2, s2)
+        :hit_s2
+      else
+        :miss
+      end
+    end
+
+    def v621_range_each_val(lo, hi, excl, stop_at)
+      sum = 0
+      r = if excl
+        (lo...hi).each do |i|
+          break sum if i == stop_at
+          sum += i
+        end
+      else
+        (lo..hi).each do |i|
+          break sum if i == stop_at
+          sum += i
+        end
+      end
+      [r, sum]
+    end
+
+    def v621_range_var_each_val(r)
+      sum = 0
+      res = r.each { |i| sum += i }
+      [res, sum]
+    end
+
+    def v621_poly_range_key(x, r)
+      x[r]
+    end
+
+    def v621_poly_abs(x)
+      [x.abs, x.magnitude]
+    end
+
+    def v621_poly_mag_only(x)
+      x.magnitude
+    end
+
+    a = V621PubA.new
+    b = V621PubB.new
+    c = V621PrivC.new
+    o = V621Other.new
+    e_p0 = begin
+      v621_poly_priv_0(c)
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver.class.name, e.args, e.message.include?("private method")]
+    end
+    e_p2 = begin
+      v621_poly_priv_2(c, "hello" + "_1", "world" + "_2")
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver.class.name, e.args, e.message.include?("private method")]
+    end
+    e_cls = begin
+      v621_poly_priv_0(V621PubA)
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver == V621PubA, e.message.include?("undefined method")]
+    end
+    e_oth = begin
+      v621_poly_priv_0(o)
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver.class.name, e.message.include?("undefined method")]
+    end
+    e_all = begin
+      v621_poly_priv_all(c, "arg" + "_x")
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver.class.name, e.args, e.message.include?("private method")]
+    end
+    e_all_o = begin
+      v621_poly_priv_all(o, "arg" + "_y")
+    rescue NoMethodError => e
+      [:nme, e.name, e.receiver.class.name, e.message.include?("undefined method")]
+    end
+    p [:v621_priv, v621_poly_priv_0(a), v621_poly_priv_0(b), v621_poly_priv_2(a, "p", "q"),
+       v621_poly_priv_2(b, 1, 2), e_p0, e_p2, e_cls, e_oth, e_all, e_all_o]
+
+    l1 = []; r1 = v621_expr_case_int(5, 5, 20, l1)
+    l2 = []; r2 = v621_expr_case_int(12, 5, 20, l2)
+    l3 = []; r3 = v621_expr_case_int(20, 5, 20, l3)
+    l4 = []; r4 = v621_expr_case_int(99, 5, 20, l4)
+    p [:v621_ci, [r1, l1], [r2, l2], [r3, l3], [r4, l4]]
+
+    hm = { "a" => 0, "b" => 12, "c" => 20 }
+    lo1 = []; ro1 = v621_expr_case_opt(hm, "miss", "miss2", "c", lo1)
+    lo2 = []; ro2 = v621_expr_case_opt(hm, "miss", "a", "c", lo2)
+    lo3 = []; ro3 = v621_expr_case_opt(hm, "a", "miss", "a", lo3)
+    lo4 = []; ro4 = v621_expr_case_opt(hm, "b", "a", "c", lo4)
+    lo5 = []; ro5 = v621_expr_case_opt(hm, "c", "a", "c", lo5)
+    p [:v621_co, [ro1, lo1], [ro2, lo2], [ro3, lo3], [ro4, lo4], [ro5, lo5]]
+
+    ls1 = []; rs1 = v621_expr_case_sym(:foo, :foo, :bar, ls1)
+    ls2 = []; rs2 = v621_expr_case_sym(:bar, :foo, :bar, ls2)
+    ls3 = []; rs3 = v621_expr_case_sym(:baz, :foo, :bar, ls3)
+    p [:v621_cs, [rs1, ls1], [rs2, ls2], [rs3, ls3]]
+
+    p [:v621_rng, v621_range_each_val(1, 4, false, -1), v621_range_each_val(1, 4, true, -1),
+       v621_range_each_val(1, 5, false, 3), v621_range_var_each_val(2..4)]
+
+    rh = { (1..2) => :hit }
+    p [:v621_rkey, v621_poly_range_key(0b110110, 1..3), v621_poly_range_key("abcdef", 1..3),
+       v621_poly_range_key("abcdef", 1...3), v621_poly_range_key([10, 20, 30, 40], 1..2),
+       v621_poly_range_key(rh, 1..2)]
+
+    e_abs_s = begin; v621_poly_abs("hi"); rescue NoMethodError => e; [:abs_nme, e.name]; end
+    e_abs_n = begin; v621_poly_abs(nil); rescue NoMethodError => e; [:abs_nil_nme, e.name]; end
+    e_mag_s = begin; v621_poly_mag_only("hi"); rescue NoMethodError => e; [:mag_nme, e.name, e.message.include?("magnitude")]; end
+    e_mag_n = begin; v621_poly_mag_only(nil); rescue NoMethodError => e; [:mag_nil_nme, e.name, e.message.include?("magnitude")]; end
+    neg_big = -(1 << 80)
+    neg_brat = Rational(-(1 << 80), 3)
+    p [:v621_abs, v621_poly_abs(-7), v621_poly_abs(0), v621_poly_abs(5),
+       v621_poly_abs(-2.5), v621_poly_abs(3.25), v621_poly_abs(neg_big),
+       v621_poly_abs(neg_brat), v621_poly_mag_only(-9), e_abs_s, e_abs_n, e_mag_s, e_mag_n]
+  RUBY
+  v621src = File.join(dir, "v621_slice.rb")
+  v621bin = File.join(dir, "v621_slice")
+  File.write(v621src, v621_fixture)
+  v621trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621src, "-o", v621bin, err: [:child, :out]], &:read)
+  v621_all_lir = %w[v621_poly_priv_0 v621_poly_priv_2 v621_poly_priv_all
+                    v621_expr_case_int v621_expr_case_opt v621_expr_case_sym
+                    v621_range_each_val
+                    v621_poly_range_key v621_poly_abs v621_poly_mag_only].all? do |m|
+    v621trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v621_all_lir=#{v621_all_lir}"
+  v621out = IO.popen([v621bin], &:read)
+  v621gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v621bin], &:read)
+  v621cr = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v621src], &:read)
+  puts "v621_gc2_cruby_match=#{v621out == v621gc2 && v621out == v621cr}"
+  puts v621out
+
+  # v6.21 negative soundness guards:
+  # 1. Literal `self.priv_m` must NOT be treated as a private raise.
+  # 2. Protected arm on poly switch must decline and allow same-hierarchy calls.
+  # 3. Dynamic case with reopened Integer#===, NilClass#===, Symbol#===, or *splat must decline.
+  # 4. Reopened Integer#abs and user def abs must decline BP_POLY_ABS.
+  v621_g_self_src = File.join(dir, "v621_g_self.rb")
+  v621_g_self_bin = File.join(dir, "v621_g_self")
+  File.write(v621_g_self_src, <<~'RUBY')
+    class V621SelfBase
+      def v621_g_self_call = self.secret
+      private
+      def secret = :base_secret
+    end
+    class V621SelfSub < V621SelfBase
+      private
+      def secret = :sub_secret
+    end
+    p [:v621_gself, V621SelfBase.new.v621_g_self_call, V621SelfSub.new.v621_g_self_call]
+  RUBY
+  v621_g_self_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_self_src, "-o", v621_g_self_bin, err: [:child, :out]], &:read)
+
+  v621_g_prot_src = File.join(dir, "v621_g_prot.rb")
+  v621_g_prot_bin = File.join(dir, "v621_g_prot")
+  File.write(v621_g_prot_src, <<~'RUBY')
+    class V621ProtA
+      def v621_g_prot(x) = x.pm
+      protected
+      def pm = :pa
+    end
+    class V621ProtB
+      def pm = :pb
+    end
+    p [:v621_gprot, V621ProtA.new.v621_g_prot(V621ProtA.new), V621ProtA.new.v621_g_prot(V621ProtB.new)]
+  RUBY
+  v621_g_prot_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_prot_src, "-o", v621_g_prot_bin, err: [:child, :out]], &:read)
+
+  v621_g_ieqq_src = File.join(dir, "v621_g_ieqq.rb")
+  v621_g_ieqq_c = File.join(dir, "v621_g_ieqq.c")
+  File.write(v621_g_ieqq_src, <<~'RUBY')
+    class Integer
+      def ===(o) = (self + 1 == o)
+    end
+    def v621_g_ieqq(x, a)
+      case x
+      when a
+        :hit
+      else
+        :miss
+      end
+    end
+    p [:v621_gieqq, v621_g_ieqq(5, 4), v621_g_ieqq(5, 5)]
+  RUBY
+  v621_g_ieqq_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v621_g_ieqq_src, "-o", v621_g_ieqq_c, err: [:child, :out]], &:read)
+
+  v621_g_neqq_src = File.join(dir, "v621_g_neqq.rb")
+  v621_g_neqq_c = File.join(dir, "v621_g_neqq.c")
+  File.write(v621_g_neqq_src, <<~'RUBY')
+    class NilClass
+      def ===(o) = (o == 0)
+    end
+    def v621_g_neqq(h, k, k1)
+      case h[k]
+      when h[k1]
+        :hit
+      else
+        :miss
+      end
+    end
+    hm = { "z" => 0 }
+    p [:v621_gneqq, v621_g_neqq(hm, "z", "miss"), v621_g_neqq(hm, "miss", "miss")]
+  RUBY
+  v621_g_neqq_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v621_g_neqq_src, "-o", v621_g_neqq_c, err: [:child, :out]], &:read)
+
+  v621_g_seqq_src = File.join(dir, "v621_g_seqq.rb")
+  v621_g_seqq_c = File.join(dir, "v621_g_seqq.c")
+  File.write(v621_g_seqq_src, <<~'RUBY')
+    class Symbol
+      def ===(o) = (self != o)
+    end
+    def v621_g_seqq(s, a)
+      case s
+      when a
+        :hit
+      else
+        :miss
+      end
+    end
+    p [:v621_gseqq, v621_g_seqq(:a, :b), v621_g_seqq(:a, :a)]
+  RUBY
+  v621_g_seqq_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v621_g_seqq_src, "-o", v621_g_seqq_c, err: [:child, :out]], &:read)
+
+  v621_g_splat_src = File.join(dir, "v621_g_splat.rb")
+  v621_g_splat_bin = File.join(dir, "v621_g_splat")
+  File.write(v621_g_splat_src, <<~'RUBY')
+    def v621_g_splat(x, arr)
+      case x
+      when *arr
+        :hit
+      else
+        :miss
+      end
+    end
+    p [:v621_gsplat, v621_g_splat(2, [1, 2, 3]), v621_g_splat(9, [1, 2, 3])]
+  RUBY
+  v621_g_splat_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_splat_src, "-o", v621_g_splat_bin, err: [:child, :out]], &:read)
+
+  v621_g_abs_src = File.join(dir, "v621_g_abs.rb")
+  v621_g_abs_bin = File.join(dir, "v621_g_abs")
+  File.write(v621_g_abs_src, <<~'RUBY')
+    class V621Vec
+      def initialize(v) = (@v = v)
+      def abs = @v * 10
+    end
+    def v621_g_abs(x) = x.abs
+    p [:v621_gabs, v621_g_abs(V621Vec.new(3)), v621_g_abs(-4)]
+  RUBY
+  v621_g_abs_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_abs_src, "-o", v621_g_abs_bin, err: [:child, :out]], &:read)
+
+  v621_g_numsub_src = File.join(dir, "v621_g_numsub.rb")
+  v621_g_numsub_bin = File.join(dir, "v621_g_numsub")
+  File.write(v621_g_numsub_src, <<~'RUBY')
+    class V621MyNum < Numeric
+      def initialize(v) = (@v = v)
+      def v = @v
+      def <(o) = (@v < o)
+      def -@ = V621MyNum.new(-@v)
+    end
+    def v621_g_numsub(x) = x.abs
+    p [:v621_gnumsub, v621_g_numsub(V621MyNum.new(-7)).v, v621_g_numsub(-4)]
+  RUBY
+  v621_g_numsub_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_numsub_src, "-o", v621_g_numsub_bin, err: [:child, :out]], &:read)
+
+  v621_g_mag_src = File.join(dir, "v621_g_mag.rb")
+  v621_g_mag_bin = File.join(dir, "v621_g_mag")
+  File.write(v621_g_mag_src, <<~'RUBY')
+    class Integer
+      def abs = 777
+    end
+    def v621_g_mag(x) = x.magnitude
+    p [:v621_gmag, v621_g_mag(-3), v621_g_mag(-2.5)]
+  RUBY
+  v621_g_mag_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_mag_src, "-o", v621_g_mag_bin, err: [:child, :out]], &:read)
+
+  v621_g_ie_priv_src = File.join(dir, "v621_g_ie_priv.rb")
+  v621_g_ie_priv_bin = File.join(dir, "v621_g_ie_priv")
+  File.write(v621_g_ie_priv_src, <<~'RUBY')
+    class V621IePub
+      def secret = :pub
+    end
+    class V621IePriv
+      private
+      def secret = :priv
+    end
+    def v621_g_ie_priv(x)
+      x.instance_eval { secret }
+    end
+    p [:v621_giep, v621_g_ie_priv(V621IePub.new), v621_g_ie_priv(V621IePriv.new)]
+  RUBY
+  v621_g_ie_priv_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v621_g_ie_priv_src, "-o", v621_g_ie_priv_bin, err: [:child, :out]], &:read)
+
+  v621_g_cmp_src = File.join(dir, "v621_g_cmp.rb")
+  v621_g_cmp_c = File.join(dir, "v621_g_cmp.c")
+  File.write(v621_g_cmp_src, <<~'RUBY')
+    class Integer
+      def <=>(o) = 0
+    end
+    def v621_g_cmp(x, a)
+      case x
+      when 1..5, a
+        :hit
+      else
+        :miss
+      end
+    end
+    p [:v621_gcmp, v621_g_cmp(99, 2)]
+  RUBY
+  v621_g_cmp_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v621_g_cmp_src, "-o", v621_g_cmp_c, err: [:child, :out]], &:read)
+
+  v621_guards_ok =
+    v621_g_prot_tr.lines.any? { |l| l.include?("method v621_g_prot ") && l.include?("backend=legacy") } &&
+    v621_g_ieqq_tr.lines.any? { |l| l.include?("method v621_g_ieqq ") && l.include?("backend=legacy") } &&
+    v621_g_neqq_tr.lines.any? { |l| l.include?("method v621_g_neqq ") && l.include?("backend=legacy") } &&
+    v621_g_seqq_tr.lines.any? { |l| l.include?("method v621_g_seqq ") && l.include?("backend=legacy") } &&
+    v621_g_splat_tr.lines.any? { |l| l.include?("method v621_g_splat ") && l.include?("backend=legacy") } &&
+    v621_g_abs_tr.lines.any? { |l| l.include?("method v621_g_abs ") && l.include?("backend=legacy") } &&
+    v621_g_numsub_tr.lines.any? { |l| l.include?("method v621_g_numsub ") && l.include?("backend=legacy") } &&
+    v621_g_mag_tr.lines.any? { |l| l.include?("method v621_g_mag ") && l.include?("backend=legacy") } &&
+    v621_g_cmp_tr.lines.any? { |l| l.include?("method v621_g_cmp ") && l.include?("backend=legacy") }
+  puts "v621_guards_ok=#{v621_guards_ok}"
+  v621_g_pairs = [
+    [v621_g_self_src, v621_g_self_bin],
+    [v621_g_prot_src, v621_g_prot_bin],
+    [v621_g_splat_src, v621_g_splat_bin],
+    [v621_g_abs_src, v621_g_abs_bin],
+    [v621_g_numsub_src, v621_g_numsub_bin],
+    [v621_g_mag_src, v621_g_mag_bin],
+    [v621_g_ie_priv_src, v621_g_ie_priv_bin],
+  ]
+  v621_g_outs = []
+  v621_g_match = v621_g_pairs.all? do |src, bin|
+    o = IO.popen([bin], &:read)
+    g2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [bin], &:read)
+    cr = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", src], &:read)
+    v621_g_outs << o
+    o == g2 && o == cr
+  end
+  puts "v621_guard_gc2_cruby_match=#{v621_g_match}"
+  v621_g_outs.each { |o| puts o }
 end
