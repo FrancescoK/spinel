@@ -779,6 +779,126 @@ static int lower_iter_rebind_prefix(LirBuild *b, int body_n, int *head_out) {
   return 0;
 }
 
+/* Lower Kernel#loop { ... } into an explicit exception-protected SSA CFG
+   (LIR_TRY -> iter_bb -> body_bb(redo) -> iter_bb; break -> brk_bb(EXC_POP) ->
+   exit_bb; unwind -> catch_bb(EXC_LAND + StopIteration match) -> stop_bb /
+   reraise_bb) using zero new LIR opcodes. */
+static int lower_kernel_loop(LirBuild *b, int id, int blk, int body_n, int want_val) {
+  const char *pnames[2];
+  int nreq = 0;
+  if (!lir_iter_block_params(b, blk, 0, pnames, &nreq))
+    return lir_fail(b, "iter-blk-params");
+
+  int frame = loop_may_stop(b->c, id);
+  int sv_unwind = b->cur_unwind_bb;
+  int exit_bb = lir_add_block(b);
+  Repr res_r;
+  int exit_v = lir_merge_param(b, id, want_val, exit_bb, &res_r);
+  if (b->failed) return -1;
+  if (frame && want_val && res_r.kind != RK_BOXED)
+    return lir_fail(b, "loop-stop-repr");
+
+  int catch_bb = -1, stop_bb = -1, reraise_bb = -1, brk_bb = exit_bb;
+  int brk_v = exit_v;
+  int iter_bb, body_bb;
+  if (frame) {
+    catch_bb   = lir_add_block(b);
+    stop_bb    = lir_add_block(b);
+    reraise_bb = lir_add_block(b);
+    b->cur_unwind_bb = catch_bb;
+    int try_bb = lir_add_block(b);
+    iter_bb    = lir_add_block(b);
+    body_bb    = lir_add_block(b);
+    brk_bb     = lir_add_block(b);
+    brk_v      = want_val ? lir_block_add_param(b->fn, brk_bb, res_r) : -1;
+    lir_set_try(b, try_bb, catch_bb, id);
+    b->cur_bb = try_bb;
+    lir_set_jmp(b, iter_bb, NULL, 0, id);
+    b->exc_depth++;
+  }
+  else {
+    iter_bb = lir_add_block(b);
+    body_bb = lir_add_block(b);
+    lir_set_jmp(b, iter_bb, NULL, 0, id);
+  }
+
+  b->cur_bb = iter_bb;
+  if (lower_block_locals_reset(b, blk) < 0) {
+    if (frame) { b->exc_depth--; b->cur_unwind_bb = sv_unwind; }
+    return -1;
+  }
+  int head = 0;
+  if (lower_iter_rebind_prefix(b, body_n, &head) < 0) {
+    if (frame) { b->exc_depth--; b->cur_unwind_bb = sv_unwind; }
+    return -1;
+  }
+  lir_set_jmp(b, body_bb, NULL, 0, id);
+
+  b->loops[b->loop_depth++] = (LirLoop){
+    .header_bb = iter_bb,
+    .redo_bb = body_bb,
+    .exit_bb = brk_bb,
+    .want_val = want_val,
+    .res_r = res_r,
+    .next_want_val = 0,
+    .exc_depth = b->exc_depth,
+    .rescue_depth = b->rescue_depth,
+    .ensure_active = b->ensure_active
+  };
+
+  b->cur_bb = body_bb;
+  lir_emit_loop_poll_ex(b, body_n >= 0 ? body_n : id, 1, 0);
+  Repr no_hint = { .ty = TY_UNKNOWN, .as_ty = TY_UNKNOWN, .kind = RK_NONE };
+  lower_stmts_from(b, body_n, 0, no_hint, head);
+  b->loop_depth--;
+  if (!b->failed && !lir_terminated(b))
+    lir_set_jmp(b, iter_bb, NULL, 0, id);
+
+  if (frame) {
+    b->cur_bb = brk_bb;
+    if (!b->failed) {
+      lir_emit(b->fn, b->cur_bb, LIR_EXC_POP, -1, id);
+      if (want_val) lir_set_jmp1(b, exit_bb, brk_v, id);
+      else lir_set_jmp(b, exit_bb, NULL, 0, id);
+    }
+    b->exc_depth--;
+    b->cur_unwind_bb = sv_unwind;
+    if (b->failed) return -1;
+
+    b->cur_bb = catch_bb;
+    lir_emit(b->fn, b->cur_bb, LIR_EXC_LAND, -1, id);
+    int m = lir_new_val_ty(b, TY_BOOL);
+    LirInst *mi = lir_emit(b->fn, b->cur_bb, LIR_EXC_MATCH_STD, m, id);
+    mi->u.exc_cls = lir_intern_owned_str(b->fn, "StopIteration", 13);
+    lir_set_branch(b, m, stop_bb, reraise_bb, id);
+
+    b->cur_bb = reraise_bb;
+    b->fn->blocks[b->cur_bb].term.kind = LIR_TERM_RERAISE;
+    b->fn->blocks[b->cur_bb].term.node = id;
+
+    b->cur_bb = stop_bb;
+    if (want_val) {
+      int ev = lir_new_val_ty(b, TY_POLY);
+      lir_emit(b->fn, b->cur_bb, LIR_EXC_SAVE, ev, id);
+      int resv = lir_new_val_ty(b, TY_POLY);
+      LirInst *rc = lir_emit(b->fn, b->cur_bb, LIR_RT_CALL, resv, id);
+      rc->u.rt_op = LIR_RT_EXC_RESULT;
+      rc->a = ev;
+      lir_jmp_merge(b, exit_bb, resv, 1, res_r, id);
+      if (b->failed) return -1;
+    }
+    else {
+      lir_set_jmp(b, exit_bb, NULL, 0, id);
+    }
+  }
+  else if (b->failed) {
+    return -1;
+  }
+
+  b->cur_bb = exit_bb;
+  return exit_v;
+}
+
 /* Lower an inline builtin iterator planned by Layer 1 cplan_iter() into a
    4-block SSA CFG (hdr_bb -> load_bb -> body_bb(redo) -> step_bb(next) -> hdr_bb,
    plus norm_bb -> exit_bb) using zero new LIR opcodes. */
@@ -795,25 +915,30 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
              recv_ty != TY_UNKNOWN ? ty_name(recv_ty) : "?", nm ? nm : "?", ac);
     return lir_fail_d(b, "call-block", dbuf);
   }
-  if (ip.ewi_recv_node >= 0) {
-    rv = lower_val(b, ip.ewi_recv_node);
+  int blk = nt_ref(b->nt, id, "block");
+  int body_n = nt_ref(b->nt, blk, "body");
+  if (ip.kind == IP_KERNEL_LOOP) {
+    memset(&b->iter_hint, 0, sizeof b->iter_hint);
+    return lower_kernel_loop(b, id, blk, body_n, want_val);
+  }
+  if (ip.synth_recv_node >= 0) {
+    rv = lower_val(b, ip.synth_recv_node);
     if (b->failed || lir_terminated(b)) return -1;
     recv_ty = b->fn->vals[rv].repr.as_ty;
-    if (!ty_is_array(recv_ty)) return lir_fail(b, "iter-ewi-recv");
+    if (!ty_is_array(recv_ty)) return lir_fail(b, "iter-synth-recv");
   }
   if (ip.kind == IP_RANGE_EACH && want_val)
     return lir_fail(b, "iter-range-val");
 
-  int blk = nt_ref(b->nt, id, "block");
-  int body_n = nt_ref(b->nt, blk, "body");
-  int max_p = (ip.kind == IP_ARRAY_EWI) ? 2 : 1;
+  int is_range = (ip.kind >= IP_RANGE_EACH && ip.kind <= IP_RANGE_REDUCE);
+  int is_array = (ip.kind >= IP_ARRAY_EACH && ip.kind <= IP_ARRAY_REDUCE);
+  int is_reduce = (ip.kind == IP_ARRAY_REDUCE || ip.kind == IP_RANGE_REDUCE);
+  int max_p = (ip.kind == IP_ARRAY_EWI || is_reduce) ? 2 : 1;
   const char *pnames[2];
   int nreq = 0;
   if (!lir_iter_block_params(b, blk, max_p, pnames, &nreq))
     return lir_fail(b, "iter-blk-params");
 
-  int is_range = (ip.kind >= IP_RANGE_EACH && ip.kind <= IP_RANGE_NONE);
-  int is_array = (ip.kind >= IP_ARRAY_EACH && ip.kind <= IP_ARRAY_SUM);
   int is_map = (ip.kind == IP_ARRAY_MAP || ip.kind == IP_RANGE_MAP);
   int is_select = (ip.kind == IP_ARRAY_SELECT || ip.kind == IP_RANGE_SELECT);
   int is_reject = (ip.kind == IP_ARRAY_REJECT || ip.kind == IP_RANGE_REJECT);
@@ -825,7 +950,7 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   int is_sum = (ip.kind == IP_ARRAY_SUM);
 
   /* Evaluate bounds / args and handle nil receiver BEFORE allocating any output. */
-  int lo_v = -1, hi_v = -1, arr_v = -1;
+  int lo_v = -1, hi_v = -1, arr_v = -1, init_v = -1;
   const BuiltinOp *size_row = NULL;
   if (is_range) {
     int rlo = nt_ref(b->nt, ip.range_node, "left");
@@ -837,6 +962,10 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     if (b->fn->vals[lo_v].repr.kind != RK_SCALAR || b->fn->vals[lo_v].repr.as_ty != TY_INT ||
         b->fn->vals[hi_v].repr.kind != RK_SCALAR || b->fn->vals[hi_v].repr.as_ty != TY_INT)
       return lir_fail(b, "iter-range-bound");
+    if (is_reduce) {
+      init_v = lower_val(b, ip.init_node);
+      if (b->failed || lir_terminated(b)) return -1;
+    }
   }
   else if (ip.kind == IP_TIMES || ip.kind == IP_UPTO || ip.kind == IP_DOWNTO || ip.kind == IP_STEP) {
     if (rv < 0) return lir_fail(b, "iter-no-recv");
@@ -859,14 +988,18 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   }
   else if (is_array) {
     if (rv < 0 || b->fn->vals[rv].repr.kind != RK_PTR) return lir_fail(b, "iter-arr-recv");
+    if (is_reduce) {
+      init_v = lower_val(b, ip.init_node);
+      if (b->failed || lir_terminated(b)) return -1;
+    }
     int nil_handled = 0;
     int nil_res = lower_nil_dispatch_guard(b, id, rv, ip.written_name, av, ac, want_val, recv_non_nil, 0, &nil_handled);
     if (b->failed || nil_handled) return nil_res;
     size_row = bop_find(BOP_ANY_ARRAY, "size", 0, 0);
     if (!size_row || size_row->prim != BP_ARR_LEN) return lir_fail(b, "iter-arr-size");
     arr_v = rv;
-    /* Check nil receiver before allocating output array on map/select/reject. */
-    if ((is_map || is_filter) && !b->fn->vals[arr_v].non_null) {
+    /* Check nil receiver before allocating output array or coercing reduce init. */
+    if ((is_map || is_filter || is_reduce) && !b->fn->vals[arr_v].non_null) {
       emit_lir_call_op(b, id, size_row, ip.written_name, arr_v, -1, repr_storage(b->c, TY_INT), 0);
       if (b->failed) return -1;
     }
@@ -931,9 +1064,25 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   Repr acc_r;
   memset(&acc_r, 0, sizeof acc_r);
   int acc_param = -1;
+  int init_c = -1;
+  int norm_acc = -1;
   if (is_sum) {
     acc_r = repr_storage(b->c, TY_INT);
     acc_param = lir_block_add_param(b->fn, hdr_bb, acc_r);
+  }
+  else if (is_reduce) {
+    LocalVar *alv = pnames[0] ? scope_local(b->scope, pnames[0]) : NULL;
+    if (alv && alv->type != TY_UNKNOWN && !ty_is_nil_or_void(alv->type))
+      acc_r = lir_val_repr(repr_of_slot(b->c, alv));
+    else if (want_val)
+      acc_r = res_r;
+    else
+      acc_r = b->fn->vals[init_v].repr;
+    if (!lir_supported_repr(b->c, acc_r)) return lir_fail(b, "iter-reduce-acc");
+    acc_param = lir_block_add_param(b->fn, hdr_bb, acc_r);
+    init_c = lower_coerce(b, init_v, acc_r, id);
+    if (b->failed) return -1;
+    if (is_range) norm_acc = lir_block_add_param(b->fn, norm_bb, acc_r);
   }
 
   /* Entry -> hdr_bb / norm_bb */
@@ -941,8 +1090,8 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     int zero = lir_new_val_ty(b, TY_INT);
     LirInst *cz = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, zero, id);
     cz->u.i = 0;
-    if (is_sum) {
-      int args2[2] = { zero, zero };
+    if (is_sum || is_reduce) {
+      int args2[2] = { zero, is_sum ? zero : init_c };
       lir_set_jmp(b, hdr_bb, args2, 2, id);
     }
     else {
@@ -958,9 +1107,20 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     cm->a = lo_v;
     cm->b = hi_v;
     int start_bb = lir_add_block(b);
-    lir_set_branch(b, cond0, start_bb, norm_bb, id);
-    b->cur_bb = start_bb;
-    lir_set_jmp1(b, hdr_bb, lo_v, id);
+    if (is_reduce) {
+      int empty_bb = lir_add_block(b);
+      lir_set_branch(b, cond0, start_bb, empty_bb, id);
+      b->cur_bb = empty_bb;
+      lir_set_jmp1(b, norm_bb, init_c, id);
+      b->cur_bb = start_bb;
+      int args2[2] = { lo_v, init_c };
+      lir_set_jmp(b, hdr_bb, args2, 2, id);
+    }
+    else {
+      lir_set_branch(b, cond0, start_bb, norm_bb, id);
+      b->cur_bb = start_bb;
+      lir_set_jmp1(b, hdr_bb, lo_v, id);
+    }
   }
 
   /* hdr_bb: loop condition check -> load_bb / norm_bb */
@@ -993,12 +1153,13 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   b->cur_bb = load_bb;
   int elem_push = -1;
   int elem_p0 = -1;
+  const char *elem_pname = is_reduce ? pnames[1] : pnames[0];
   if (is_array && ip.kind != IP_ARRAY_EACH_INDEX) {
     TyKind et = ty_array_elem(recv_ty);
     int is_opt_arr = (recv_ty == TY_INT_ARRAY || recv_ty == TY_FLOAT_ARRAY);
     int p0_wants_opt = 0;
-    if (pnames[0]) {
-      LocalVar *plv = scope_local(b->scope, pnames[0]);
+    if (elem_pname) {
+      LocalVar *plv = scope_local(b->scope, elem_pname);
       if (plv && plv->type != TY_UNKNOWN && !ty_is_nil_or_void(plv->type)) {
         Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
         if (pr.kind == RK_OPT || pr.kind == RK_BOXED) p0_wants_opt = 1;
@@ -1011,7 +1172,7 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
       ag->a = arr_v; ag->b = i_param;
       ag->u.get.opt = 1; ag->u.get.nil_msg = ip.written_name;
     }
-    if (pnames[0] || (is_filter && out_v >= 0 && elem_push < 0)) {
+    if (elem_pname || (is_filter && out_v >= 0 && elem_push < 0)) {
       if (is_opt_arr && p0_wants_opt) {
         elem_p0 = elem_push;
       }
@@ -1032,8 +1193,14 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   }
 
   if (lower_block_locals_reset(b, blk) < 0) return -1;
-  if (pnames[0] && lower_iter_bind_param(b, pnames[0], elem_p0, blk) < 0) return -1;
-  if (ip.kind == IP_ARRAY_EWI && pnames[1] && lower_iter_bind_param(b, pnames[1], i_param, blk) < 0) return -1;
+  if (is_reduce) {
+    if (pnames[0] && lower_iter_bind_param(b, pnames[0], acc_param, blk) < 0) return -1;
+    if (pnames[1] && lower_iter_bind_param(b, pnames[1], elem_p0, blk) < 0) return -1;
+  }
+  else {
+    if (pnames[0] && lower_iter_bind_param(b, pnames[0], elem_p0, blk) < 0) return -1;
+    if (ip.kind == IP_ARRAY_EWI && pnames[1] && lower_iter_bind_param(b, pnames[1], i_param, blk) < 0) return -1;
+  }
 
   /* The desugarer's parameter copies (`bp_rebind`) are part of binding, once
      per yield, before body_bb (the `redo` target). */
@@ -1051,7 +1218,7 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     next_r = elem_out_r;
     step_v = lir_block_add_param(b->fn, step_bb, next_r);
   }
-  else if (is_sum) {
+  else if (is_sum || is_reduce) {
     next_want = 1;
     next_r = acc_r;
     step_v = lir_block_add_param(b->fn, step_bb, next_r);
@@ -1128,6 +1295,9 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     sa->a = acc_param;
     sa->b = step_v;
   }
+  else if (is_reduce) {
+    acc_next = step_v;
+  }
   else if (is_filter && out_v >= 0) {
     int push_bb = lir_add_block(b);
     inc_bb = lir_add_block(b);
@@ -1177,7 +1347,7 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     LirInst *ad = lir_emit(b->fn, b->cur_bb, LIR_BINOP, i_next, id);
     ad->u.binop = LBIN_ADD;
     ad->a = i_param; ad->b = one;
-    if (is_sum) {
+    if (is_sum || is_reduce) {
       int bargs[2] = { i_next, acc_next };
       lir_set_jmp(b, hdr_bb, bargs, 2, id);
     }
@@ -1199,9 +1369,20 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     cm->u.binop = LBIN_LT;
     cm->a = i_next; cm->b = hi_v;
     int back_bb = lir_add_block(b);
-    lir_set_branch(b, more, back_bb, norm_bb, id);
-    b->cur_bb = back_bb;
-    lir_set_jmp1(b, hdr_bb, i_next, id);
+    if (is_reduce) {
+      int done_bb = lir_add_block(b);
+      lir_set_branch(b, more, back_bb, done_bb, id);
+      b->cur_bb = done_bb;
+      lir_set_jmp1(b, norm_bb, acc_next, id);
+      b->cur_bb = back_bb;
+      int bargs[2] = { i_next, acc_next };
+      lir_set_jmp(b, hdr_bb, bargs, 2, id);
+    }
+    else {
+      lir_set_branch(b, more, back_bb, norm_bb, id);
+      b->cur_bb = back_bb;
+      lir_set_jmp1(b, hdr_bb, i_next, id);
+    }
   }
   else if (ip.kind == IP_STEP) {
     long long sv = ip.step_val;
@@ -1234,7 +1415,15 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     cm->u.binop = LBIN_EQ;
     cm->a = i_param; cm->b = hi_v;
     int adv_bb = lir_add_block(b);
-    lir_set_branch(b, done, norm_bb, adv_bb, id);
+    if (is_reduce) {
+      int done_bb = lir_add_block(b);
+      lir_set_branch(b, done, done_bb, adv_bb, id);
+      b->cur_bb = done_bb;
+      lir_set_jmp1(b, norm_bb, acc_next, id);
+    }
+    else {
+      lir_set_branch(b, done, norm_bb, adv_bb, id);
+    }
     b->cur_bb = adv_bb;
     int one = lir_new_val_ty(b, TY_INT);
     LirInst *c1 = lir_emit(b->fn, b->cur_bb, LIR_CONST_INT, one, id);
@@ -1243,7 +1432,13 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
     LirInst *ad = lir_emit(b->fn, b->cur_bb, LIR_BINOP, i_next, id);
     ad->u.binop = (ip.kind == IP_DOWNTO) ? LBIN_SUB : LBIN_ADD;
     ad->a = i_param; ad->b = one;
-    lir_set_jmp1(b, hdr_bb, i_next, id);
+    if (is_reduce) {
+      int bargs[2] = { i_next, acc_next };
+      lir_set_jmp(b, hdr_bb, bargs, 2, id);
+    }
+    else {
+      lir_set_jmp1(b, hdr_bb, i_next, id);
+    }
   }
 
   /* norm_bb: normal completion return value -> exit_bb */
@@ -1252,6 +1447,7 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   if (want_val) {
     if (is_map || is_filter) norm_val = out_v;
     else if (is_sum) norm_val = acc_param;
+    else if (is_reduce) norm_val = is_range ? norm_acc : acc_param;
     else if (is_pred) {
       norm_val = lir_new_val_ty(b, TY_BOOL);
       LirInst *cb = lir_emit(b->fn, b->cur_bb, LIR_CONST_BOOL, norm_val, id);
@@ -3488,7 +3684,8 @@ static int lower_call_builtin_op(LirBuild *b, int id, int rv, Repr rr, const cha
           (ir.as_ty != TY_INT ||
            !(ir.kind == RK_SCALAR || (ir.kind == RK_OPT && !ty_is_ptr_array(rr.as_ty)))))
         return lir_fail(b, "arr-idx");
-      int sv = lir_coerce_elem(b, vv, et, av[1]);
+      int sv = (rr.as_ty == TY_INT_ARRAY && b->fn->vals[vv].repr.kind == RK_BOXED)
+               ? vv : lir_coerce_elem(b, vv, et, av[1]);
       if (b->failed) return -1;
       LirInst *in = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_SET, -1, id);
       in->a = rv; in->b = iv; in->c_op = sv;

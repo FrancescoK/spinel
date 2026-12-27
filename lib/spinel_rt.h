@@ -12632,6 +12632,9 @@ static inline void *sp_exc_caught_obj(void) {
   }
   return e;
 }
+static inline sp_RbVal sp_poly_exc_result(sp_RbVal v) {
+  return v.tag == SP_TAG_OBJ ? sp_exc_result((sp_Exception *)v.v.p) : sp_box_nil();
+}
 /* Each of the fixed-depth handler stacks below raises the same way when a
    program nests deeper than its array holds: CRuby's SystemStackError, into
    the exception frame on top, which the check before every push leaves

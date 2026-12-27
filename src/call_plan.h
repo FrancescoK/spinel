@@ -4508,6 +4508,7 @@ typedef enum {
   IP_RANGE_ANY,      /* (lo..hi).any? { |i| ... } -> bool */
   IP_RANGE_ALL,      /* (lo..hi).all? { |i| ... } -> bool */
   IP_RANGE_NONE,     /* (lo..hi).none? { |i| ... } -> bool */
+  IP_RANGE_REDUCE,   /* (lo..hi).reduce(init) / inject(init) { |acc, i| ... } -> acc */
   IP_ARRAY_EACH,     /* Array#each { |x| ... } -> recv */
   IP_ARRAY_EACH_INDEX, /* Array#each_index { |i| ... } -> recv */
   IP_ARRAY_EWI,      /* Array#each_with_index { |x, i| ... } -> recv */
@@ -4518,6 +4519,8 @@ typedef enum {
   IP_ARRAY_ALL,      /* Array#all? { |x| ... } -> bool */
   IP_ARRAY_NONE,     /* Array#none? { |x| ... } -> bool */
   IP_ARRAY_SUM,      /* Array#sum { |x| ... } -> int */
+  IP_ARRAY_REDUCE,   /* Array#reduce(init) / inject(init) { |acc, x| ... } -> acc */
+  IP_KERNEL_LOOP,    /* Kernel#loop { ... } -> break val / StopIteration#result */
 } IterPlanKind;
 
 typedef struct {
@@ -4527,7 +4530,8 @@ typedef struct {
   int range_node;            /* NK_RangeNode id for IP_RANGE_*, else -1 */
   int range_excl;            /* 1 for `...`, 0 for `..` */
   long long step_val;        /* positive literal step for IP_STEP */
-  int ewi_recv_node;         /* receiver expr node for desugared __enum_each_with_index__N(arr), else -1 */
+  int synth_recv_node;       /* receiver expr node for desugared __enum_<m>__N(recv[, init]), else -1 */
+  int init_node;             /* initial accumulator expr node for IP_*_REDUCE, else -1 */
 } IterPlan;
 
 int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);

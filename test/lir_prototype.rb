@@ -5563,4 +5563,304 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v617gcruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v617gsrc], &:read)
   puts "v617_guard_gc2_cruby_match=#{v617gout == v617ggc2 && v617gout == v617gcruby}"
   puts v617gout
+
+  v618_fixture = <<~'RUBY'
+    def v618_loop_stmt(n)
+      i = 0
+      sum = 0
+      did_redo = false
+      loop do
+        loc = loc ? loc + 100 : 1
+        i += 1
+        if i == 2 && !did_redo
+          did_redo = true
+          redo
+        end
+        next if i == 3
+        sum += i * 10 + loc
+        break if i >= n
+      end
+      sum
+    end
+
+    def v618_loop_val_int(n)
+      i = 0
+      loop do
+        i += 1
+        break i * 7 if i == n
+      end
+    end
+
+    def v618_loop_val_str(n)
+      i = 0
+      s = +"p"
+      loop do
+        s = s + "a"
+        i += 1
+        break s + "!" if i >= n
+      end
+    end
+
+    def v618_raise_stop
+      raise StopIteration
+    end
+
+    def v618_loop_stop_stmt(n)
+      i = 0
+      acc = 0
+      loop do
+        i += 1
+        v618_raise_stop if i > n
+        acc += i
+      end
+      acc
+    end
+
+    def v618_loop_stop_val(flag)
+      loop do
+        break 77 if flag
+        v618_raise_stop
+      end
+    end
+
+    def v618_loop_escape_root(flag)
+      held = +"alive"
+      held = held + "_ok"
+      begin
+        loop do
+          raise "boom" if flag
+          break
+        end
+      rescue RuntimeError
+        return held + ":caught"
+      end
+      held + ":clean"
+    end
+
+    def v618_loop_early_ret(n)
+      i = 0
+      loop do
+        i += 1
+        return i * 11 if i == n
+      end
+    end
+
+    def v618_loop_nested(a, b)
+      out = 0
+      i = 0
+      loop do
+        i += 1
+        j = 0
+        loop do
+          j += 1
+          out += i * 10 + j
+          break if j >= b
+        end
+        break if i >= a
+      end
+      out
+    end
+
+    def v618_arr_reduce_int(fb)
+      fb.reduce(0) { |h, px| ((h * 31) + px) & 0xffffffff }
+    end
+
+    def v618_arr_inject_str(arr)
+      arr.inject(+"init") { |acc, s| acc + "-" + s }
+    end
+
+    def v618_arr_reduce_cf(arr, stop_at)
+      did_redo = false
+      arr.reduce(0) do |acc, x|
+        if x == 2 && !did_redo
+          did_redo = true
+          x = 20
+          redo
+        end
+        next acc + 1000 if x == 3
+        break acc + 9000 if x == stop_at
+        acc + x
+      end
+    end
+
+    def v618_arr_reduce_nil_order(flag)
+      log = []
+      a = [1, 2] if flag
+      begin
+        r = a.reduce((log << :init; 10)) { |acc, x| acc + x }
+        [log, r]
+      rescue NoMethodError
+        [log, :nme]
+      end
+    end
+
+    def v618_arr_reduce_nil_opt_init(flag)
+      a = [1, 2] if flag
+      init = [10][flag ? 0 : 5]
+      a.reduce(init) { |acc, x| acc + x }
+    end
+
+    def v618_arr_set_frozen_err(a, p)
+      begin
+        a[0] = p
+        :ok
+      rescue FrozenError
+        :frozen
+      rescue TypeError
+        :type
+      end
+    end
+
+    def v618_arr_set_idx_err(a, idx, p)
+      a[idx] = p
+      :ok
+    end
+
+    def v618_range_all_opt_poly(a, b)
+      return true if (0..3).all? { |i| a[i] == b[i] }
+      a[0] = b[0]
+      false
+    end
+
+    def v618_range_reduce_incl(lo, hi)
+      (lo..hi).reduce(10) { |acc, i| acc + i }
+    end
+
+    def v618_range_reduce_max(lo, hi)
+      (lo..hi).reduce(0) { |acc, i| acc + (i > 0 ? 1 : 0) }
+    end
+
+    def v618_range_reduce_excl(lo, hi)
+      (lo...hi).inject(+"r") { |acc, i| acc + i.to_s }
+    end
+
+    def v618_range_reduce_cf(lo, hi, stop_at)
+      did_redo = false
+      (lo..hi).reduce(0) do |acc, i|
+        if i == 2 && !did_redo
+          did_redo = true
+          i = 20
+          redo
+        end
+        next acc + 100 if i == 3
+        break acc + 500 if i == stop_at
+        acc + i
+      end
+    end
+
+    p [:v618_loop, v618_loop_stmt(5), v618_loop_val_int(6), v618_loop_val_str(4),
+       v618_loop_stop_stmt(4), v618_loop_stop_val(true), v618_loop_stop_val(false),
+       v618_loop_escape_root(true), v618_loop_escape_root(false),
+       v618_loop_early_ret(4), v618_loop_nested(2, 3)]
+    nil_opt_err = begin
+      v618_arr_reduce_nil_opt_init(false)
+    rescue NoMethodError => e
+      [:nme, e.name]
+    rescue TypeError
+      [:te]
+    end
+    p [:v618_arr_red, v618_arr_reduce_int([1, 2, 3, 4]), v618_arr_reduce_int([]),
+       v618_arr_inject_str(["a", "b", "c"]), v618_arr_inject_str([]),
+       v618_arr_reduce_cf([1, 2, 3, 4], 99), v618_arr_reduce_cf([1, 2, 3, 4], 4),
+       v618_arr_reduce_nil_order(true), v618_arr_reduce_nil_order(false),
+       v618_arr_reduce_nil_opt_init(true), nil_opt_err]
+    pa_same = [10, 20, 30, 40, "x"]
+    pa_diff = [10, 20, 99, 40, "x"]
+    fa = [1, 2].freeze
+    idx_err = begin
+      v618_arr_set_idx_err([1, 2], pa_same[4], pa_same[4])
+    rescue TypeError => e
+      e.message.include?("String") ? :idx_type : :other_type
+    end
+    p [:v618_arr_set_err, v618_arr_set_frozen_err(fa, pa_same[4]), idx_err]
+    p [:v618_range, v618_range_all_opt_poly([10, 20, 30, 40], pa_same),
+       v618_range_all_opt_poly([10, 20, 30, 40], pa_diff),
+       v618_range_reduce_incl(1, 5), v618_range_reduce_incl(5, 1),
+       v618_range_reduce_max(9223372036854775807, 9223372036854775807),
+       v618_range_reduce_excl(1, 4), v618_range_reduce_excl(4, 4),
+       v618_range_reduce_cf(1, 4, 99), v618_range_reduce_cf(1, 4, 4)]
+  RUBY
+  v618src = File.join(dir, "v618_slice.rb")
+  v618bin = File.join(dir, "v618_slice")
+  File.write(v618src, v618_fixture)
+  v618trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v618src, "-o", v618bin, err: [:child, :out]], &:read)
+  v618_methods = %w[v618_loop_stmt v618_loop_val_int v618_loop_val_str v618_loop_stop_stmt
+                    v618_loop_stop_val v618_loop_escape_root v618_loop_early_ret v618_loop_nested
+                    v618_arr_reduce_int v618_arr_inject_str v618_arr_reduce_cf v618_arr_reduce_nil_order
+                    v618_arr_reduce_nil_opt_init v618_arr_set_frozen_err v618_arr_set_idx_err
+                    v618_range_all_opt_poly v618_range_reduce_incl v618_range_reduce_max v618_range_reduce_excl v618_range_reduce_cf]
+  v618_all_lir = v618_methods.all? do |m|
+    v618trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v618_all_lir=#{v618_all_lir}"
+  v618out = IO.popen([v618bin], &:read)
+  v618gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v618bin], &:read)
+  v618cruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v618src], &:read)
+  puts "v618_gc2_cruby_match=#{v618out == v618gc2 && v618out == v618cruby}"
+  puts v618out
+
+  v618_guard_fixture = <<~'RUBY'
+    class V618LoopOv
+      def loop
+        yield
+        :user_loop
+      end
+      def run
+        x = 0
+        r = loop { x += 1 }
+        [x, r]
+      end
+    end
+    def v618_top_loop_helper
+      loop { break :top_ok }
+    end
+    class V618LoopOv
+      def call_top = v618_top_loop_helper
+    end
+    class V618Blank < BasicObject
+      def method_missing(m, *a, &b) = [:mm, m]
+      def run = loop { break 1 }
+    end
+    class Array
+      def reduce(init)
+        init + 99
+      end
+    end
+    def v618_g_arr_red(a) = a.reduce(0) { |s, x| s + x }
+    class Range
+      def each
+        yield 77
+        self
+      end
+    end
+    def v618_g_rng_all = (1..3).all? { |x| x == 77 }
+    def v618_g_rng_red = (1..3).reduce(0) { |s, x| s + x }
+    p [:v618_guard, V618LoopOv.new.run, V618LoopOv.new.call_top, V618Blank.new.run, v618_g_arr_red([1, 2]), v618_g_rng_all, v618_g_rng_red]
+  RUBY
+  v618gsrc = File.join(dir, "v618_guard.rb")
+  v618gbin = File.join(dir, "v618_guard")
+  File.write(v618gsrc, v618_guard_fixture)
+  v618gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v618gsrc, "-o", v618gbin, err: [:child, :out]], &:read)
+  v618_each_ov_src = File.join(dir, "v618_each_ov.rb")
+  v618_each_ov_c = File.join(dir, "v618_each_ov.c")
+  File.write(v618_each_ov_src, "class Array; def each; yield 99; self; end; end\ndef v618_g_ae_red(a) = a.reduce(0) { |s, x| s + x }\np v618_g_ae_red([1, 2])\n")
+  v618_each_ov_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v618_each_ov_src, "-o", v618_each_ov_c, err: [:child, :out]], &:read)
+  v618_loop_undef_src = File.join(dir, "v618_loop_undef.rb")
+  v618_loop_undef_c = File.join(dir, "v618_loop_undef.c")
+  File.write(v618_loop_undef_src, "def v618_cls_helper = loop { break :wrong }\nclass V618LC; def self.loop = :cls_loop; def self.go = v618_cls_helper; end\nclass V618LU; undef_method :loop; def run = loop { break 1 }; end\nclass V618LCU; class << self; undef_method :loop; end; def self.run = loop { break 1 }; end\np V618LC.go, V618LU.new.run, V618LCU.run\n")
+  v618_loop_undef_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v618_loop_undef_src, "-o", v618_loop_undef_c, err: [:child, :out]], &:read)
+  v618_guards_ok = %w[v618_g_arr_red v618_g_rng_all v618_g_rng_red v618_top_loop_helper].all? do |m|
+    v618gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && v618gtrace.lines.any? { |l| l.include?("entry=sp_V618LoopOv_run ") && l.include?("backend=legacy") } &&
+         v618gtrace.lines.any? { |l| l.include?("entry=sp_V618Blank_run ") && l.include?("backend=legacy") } &&
+         v618_each_ov_tr.lines.any? { |l| l.include?("method v618_g_ae_red ") && l.include?("backend=legacy") } &&
+         v618_loop_undef_tr.lines.any? { |l| l.include?("method v618_cls_helper ") && l.include?("backend=legacy") } &&
+         v618_loop_undef_tr.lines.any? { |l| l.include?("entry=sp_V618LU_run ") && l.include?("backend=legacy") } &&
+         v618_loop_undef_tr.lines.any? { |l| l.include?("entry=sp_V618LCU_s_run ") && l.include?("backend=legacy") }
+  puts "v618_guards_ok=#{v618_guards_ok}"
+  v618gout = IO.popen([v618gbin], &:read)
+  v618ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v618gbin], &:read)
+  v618gcruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v618gsrc], &:read)
+  puts "v618_guard_gc2_cruby_match=#{v618gout == v618ggc2 && v618gout == v618gcruby}"
+  puts v618gout
 end

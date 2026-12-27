@@ -65,7 +65,7 @@ static void lir_set_ret(LirBuild *b, int val, int node) {
   t->node = node;
 }
 
-static void lir_set_try(LirBuild *b, int try_bb, int catch_bb, int node) {
+void lir_set_try(LirBuild *b, int try_bb, int catch_bb, int node) {
   LirTerm *t = &b->fn->blocks[b->cur_bb].term;
   t->kind = LIR_TERM_TRY;
   lir_edge_set(&t->edge, try_bb, NULL, 0);
@@ -1105,6 +1105,14 @@ int lower_scalar_binop(LirBuild *b, int id, LirBinOp bop, const char *nm,
     if (lr.kind == RK_OPT && r_is_nil) {
       int is_n = lower_is_nil(b, lv, id);
       return (bop == LBIN_NE) ? lir_negate_bool(b, is_n, id) : is_n;
+    }
+    if (lr.kind == RK_OPT && rr.kind == RK_BOXED) {
+      const BuiltinOp *prow = bop_find(TY_POLY, nm, 1, 0);
+      if (prow) {
+        int blv = lower_coerce(b, lv, repr_storage(b->c, TY_POLY), id);
+        if (b->failed) return -1;
+        return lower_poly_binop(b, id, prow, nm, blv, rv);
+      }
     }
     return lir_fail(b, "opt-eq");
   }

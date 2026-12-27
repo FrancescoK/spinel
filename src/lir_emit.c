@@ -1225,8 +1225,10 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
     case LIR_ARRAY_SET: {
       TyKind at = av->repr.as_ty;
       const char *k = array_iter_kind(at);
-      int is_opt = (at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) && fn->vals[in->c_op].repr.kind == RK_OPT;
+      int boxed_elem = (at == TY_INT_ARRAY && fn->vals[in->c_op].repr.kind == RK_BOXED);
+      int is_opt = boxed_elem || ((at == TY_INT_ARRAY || at == TY_FLOAT_ARRAY) && fn->vals[in->c_op].repr.kind == RK_OPT);
       const char *acls = array_frozen_cls(at);
+      if (boxed_elem) g_cgp.tu_poly_values = 1;
       if (!av->non_null) buf_printf(b, "if (SP_UNLIKELY(!%s)) sp_nil_recv(\"[]=\");\n  ", ra);
       if (bv->repr.kind == RK_OPT) {
         buf_printf(b, "if (SP_UNLIKELY(%s.nil)) { if (%s->frozen) sp_raise_frozen_array_at(%s, %s); "
@@ -1240,11 +1242,18 @@ static void emit_lir_inst(const LirEmitCtx *ec, const LirInst *in, const LirInst
         buf_printf(b, "if (SP_UNLIKELY(%s->frozen)) sp_raise_frozen_array_at(%s, %s);\n  { sp_int _ai = sp_poly_arg_int_chk(%s); ",
                    ra, ra, acls, rb);
         emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
-        buf_printf(b, "(%s, _ai, %s); }\n", ra, rc);
+        if (boxed_elem) buf_printf(b, "(%s, _ai, sp_poly_elem_i(%s)); }\n", ra, rc);
+        else buf_printf(b, "(%s, _ai, %s); }\n", ra, rc);
       }
       else {
+        if (boxed_elem)
+          buf_printf(b, "if (SP_UNLIKELY(%s->frozen)) sp_raise_frozen_array_at(%s, %s);\n  ", ra, ra, acls);
         emit_elem_entry(b, 0, at, k, is_opt ? "oset" : "set", "");
-        if (bv->repr.kind == RK_OPT) buf_printf(b, "(%s, %s.v, %s);\n", ra, rb, rc);
+        if (bv->repr.kind == RK_OPT) {
+          if (boxed_elem) buf_printf(b, "(%s, %s.v, sp_poly_elem_i(%s));\n", ra, rb, rc);
+          else buf_printf(b, "(%s, %s.v, %s);\n", ra, rb, rc);
+        }
+        else if (boxed_elem) buf_printf(b, "(%s, %s, sp_poly_elem_i(%s));\n", ra, rb, rc);
         else buf_printf(b, "(%s, %s, %s);\n", ra, rb, rc);
       }
       break;

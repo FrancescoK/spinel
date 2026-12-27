@@ -417,6 +417,10 @@ static const LirRtOpSpec lir_rt_ops[LIR_RT_COUNT] = {
   [LIR_RT_FLOAT_FIT_I] = {
     "float_fit_i", "sp_float_fit_i", 1, { LIR_RT_ARG_FLOAT }, LIR_RT_ARG_INT, 0,
     1, 1, 0, 1, 0, 0
+  },
+  [LIR_RT_EXC_RESULT] = {
+    "exc_result", "sp_poly_exc_result", 1, { LIR_RT_ARG_BOXED }, LIR_RT_ARG_BOXED, 0,
+    0, 0, 0, 1, 0, 0
   }
 };
 
@@ -1960,7 +1964,8 @@ static const char *lir_verify_inst(const LirFunc *fn, const LirInst *in,
       if (!((bv->repr.kind == RK_SCALAR && bv->repr.as_ty == TY_INT) || opt_idx_ok))
         return "array_set index is not int";
       TyKind et = lir_array_elem_ty(av->repr.as_ty);
-      if (!lir_elem_repr_ok(cv->repr, et, 1))
+      int boxed_elem_ok = (av->repr.as_ty == TY_INT_ARRAY && cv->repr.kind == RK_BOXED);
+      if (!boxed_elem_ok && !lir_elem_repr_ok(cv->repr, et, 1))
         return "array_set value Repr mismatch";
       return NULL;
     }
@@ -3439,6 +3444,10 @@ void lir_plan_frame(const LirFunc *fn, LirFramePlan *plan) {
           if (in->op == LIR_ARRAY_SET && in->b >= 0 &&
               (fn->vals[in->b].repr.kind == RK_OPT || fn->vals[in->b].repr.kind == RK_BOXED)) {
             ma = 1; mb = 1;
+          }
+          if (in->op == LIR_ARRAY_SET && in->c_op >= 0 &&
+              fn->vals[in->c_op].repr.kind == RK_BOXED) {
+            ma = 1; mc = 1;
           }
           break;
         case LIR_HASH_SET:
@@ -6052,6 +6061,75 @@ static int lir_self_test_part4(void) {
     id_call->args[1] = vi;
     if (!lir_verify(f)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#37h has_blk_param callee accepted int trailing param)\n");
+      fails++;
+    }
+    lir_func_free(f);
+  }
+  /* #38: LIR_RT_EXC_RESULT contract (non-GC, non-raising, boxed -> boxed). */
+  {
+    Repr r_int  = { .ty = TY_INT,  .as_ty = TY_INT,  .kind = RK_SCALAR };
+    Repr r_poly = { .ty = TY_POLY, .as_ty = TY_POLY, .kind = RK_BOXED, .may_nil = 1 };
+    ScopeAbi abi;
+    memset(&abi, 0, sizeof abi);
+    abi.ret = r_poly;
+    LirFunc *f = lir_func_new(NULL, abi, 0);
+    int b0 = lir_new_block(f);
+    int vp = lir_new_val(f, r_poly);
+    int vi = lir_new_val(f, r_int);
+    int vr = lir_new_val(f, r_poly);
+    lir_emit(f, b0, LIR_CONST_NIL, vp, 0);
+    LirInst *ci = lir_emit(f, b0, LIR_CONST_INT, vi, 0);
+    ci->u.i = 7;
+    LirInst *er = lir_emit(f, b0, LIR_RT_CALL, vr, 0);
+    er->u.rt_op = LIR_RT_EXC_RESULT;
+    er->a = vp;
+    f->blocks[b0].term.kind = LIR_TERM_RET;
+    f->blocks[b0].term.ret_val = vr;
+    if (lir_verify(f) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38a valid LIR_RT_EXC_RESULT rejected: %s)\n", lir_verify(f));
+      fails++;
+    }
+    LirEffects ef = lir_inst_effects(f, er);
+    if (ef.may_gc || ef.may_raise || ef.protect_mask != 0) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38b LIR_RT_EXC_RESULT effects wrong)\n");
+      fails++;
+    }
+    er->a = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38c LIR_RT_EXC_RESULT accepted scalar int arg)\n");
+      fails++;
+    }
+    er->a = vp;
+    er->dst = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38d LIR_RT_EXC_RESULT accepted scalar int dst)\n");
+      fails++;
+    }
+    er->dst = vr;
+    /* Also verify LIR_ARRAY_SET accepting RK_BOXED element for TY_INT_ARRAY
+       (and rejecting RK_BOXED element for TY_FLOAT_ARRAY). */
+    Repr r_ia = { .ty = TY_INT_ARRAY, .as_ty = TY_INT_ARRAY, .kind = RK_PTR };
+    Repr r_fa = { .ty = TY_FLOAT_ARRAY, .as_ty = TY_FLOAT_ARRAY, .kind = RK_PTR };
+    int via = lir_new_val(f, r_ia);
+    LirInst *aia = lir_emit(f, b0, LIR_ARRAY_ALLOC, via, 0);
+    aia->u.alloc.ty = TY_INT_ARRAY; aia->u.alloc.cap = 0;
+    int vfa = lir_new_val(f, r_fa);
+    LirInst *afa = lir_emit(f, b0, LIR_ARRAY_ALLOC, vfa, 0);
+    afa->u.alloc.ty = TY_FLOAT_ARRAY; afa->u.alloc.cap = 0;
+    LirInst *as = lir_emit(f, b0, LIR_ARRAY_SET, -1, 0);
+    as->a = via; as->b = vi; as->c_op = vp;
+    if (lir_verify(f) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38e valid IntArray boxed elem LIR_ARRAY_SET rejected: %s)\n", lir_verify(f));
+      fails++;
+    }
+    LirEffects aef = lir_inst_effects(f, as);
+    if (!aef.may_gc || !aef.may_raise || aef.protect_mask != (LIR_PROT_A | LIR_PROT_B | LIR_PROT_C)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38f LIR_ARRAY_SET effects wrong)\n");
+      fails++;
+    }
+    as->a = vfa;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#38g FloatArray LIR_ARRAY_SET accepted boxed elem)\n");
       fails++;
     }
     lir_func_free(f);

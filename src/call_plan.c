@@ -40693,11 +40693,147 @@ static int cplan_iter_chain_overridden(Compiler *c, int id, const int *slots, in
   return 0;
 }
 
+static int cplan_unwrap_range_node(const NodeTable *nt, int id) {
+  while (id >= 0) {
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_RangeNode) return id;
+    if (k == NK_ParenthesesNode) {
+      int body = nt_ref(nt, id, "body");
+      if (body < 0) return -1;
+      if (nt_kind(nt, body) == NK_StatementsNode) {
+        int n = 0;
+        const int *st = nt_arr(nt, body, "body", &n);
+        if (n != 1) return -1;
+        id = st[0];
+      }
+      else id = body;
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+static int cplan_iter_parse_synth_enum(const NodeTable *nt, int id, const char *nm,
+                                       char *base_out, size_t cap) {
+  if (nt_ref(nt, id, "receiver") >= 0 || nt_int(nt, id, "enum_copy", -1) < 0)
+    return 0;
+  if (strncmp(nm, "__enum_", 7) != 0) return 0;
+  const char *p = nm + 7;
+  const char *sep = strstr(p, "__");
+  if (!sep || sep == p) return 0;
+  const char *dig = sep + 2;
+  if (!*dig) return 0;
+  for (const char *q = dig; *q; q++)
+    if (*q < '0' || *q > '9') return 0;
+  size_t len = (size_t)(sep - p);
+  if (len + 1 > cap) return 0;
+  memcpy(base_out, p, len);
+  base_out[len] = '\0';
+  return 1;
+}
+
+static IterPlanKind cplan_iter_range_kind(const char *nm, int ac, const char **canon_out) {
+  const char *cn = NULL;
+  IterPlanKind k = IP_NONE;
+  if (ac == 0) {
+    if (sp_streq(nm, "each")) { k = IP_RANGE_EACH; cn = "each"; }
+    else if (sp_streq(nm, "map") || sp_streq(nm, "collect")) { k = IP_RANGE_MAP; cn = "map"; }
+    else if (sp_streq(nm, "select") || sp_streq(nm, "filter")) { k = IP_RANGE_SELECT; cn = "select"; }
+    else if (sp_streq(nm, "reject")) { k = IP_RANGE_REJECT; cn = "reject"; }
+    else if (sp_streq(nm, "any?")) { k = IP_RANGE_ANY; cn = "any?"; }
+    else if (sp_streq(nm, "all?")) { k = IP_RANGE_ALL; cn = "all?"; }
+    else if (sp_streq(nm, "none?")) { k = IP_RANGE_NONE; cn = "none?"; }
+  }
+  else if (ac == 1 && (sp_streq(nm, "reduce") || sp_streq(nm, "inject"))) {
+    k = IP_RANGE_REDUCE;
+    cn = sp_streq(nm, "inject") ? "inject" : "reduce";
+  }
+  if (canon_out) *canon_out = cn;
+  return k;
+}
+
+static IterPlanKind cplan_iter_array_kind(Compiler *c, int id, const char *nm, int ac,
+                                          const char **canon_out) {
+  const char *cn = NULL;
+  IterPlanKind k = IP_NONE;
+  if (ac == 0) {
+    if (sp_streq(nm, "each")) { k = IP_ARRAY_EACH; cn = "each"; }
+    else if (sp_streq(nm, "each_index")) { k = IP_ARRAY_EACH_INDEX; cn = "each_index"; }
+    else if (sp_streq(nm, "each_with_index")) { k = IP_ARRAY_EWI; cn = "each_with_index"; }
+    else if (sp_streq(nm, "map") || sp_streq(nm, "collect")) { k = IP_ARRAY_MAP; cn = "map"; }
+    else if (sp_streq(nm, "select") || sp_streq(nm, "filter")) { k = IP_ARRAY_SELECT; cn = "select"; }
+    else if (sp_streq(nm, "reject")) { k = IP_ARRAY_REJECT; cn = "reject"; }
+    else if (sp_streq(nm, "any?")) { k = IP_ARRAY_ANY; cn = "any?"; }
+    else if (sp_streq(nm, "all?")) { k = IP_ARRAY_ALL; cn = "all?"; }
+    else if (sp_streq(nm, "none?")) { k = IP_ARRAY_NONE; cn = "none?"; }
+    else if (sp_streq(nm, "sum")) {
+      Repr rr = repr_of(c, id);
+      if (rr.kind != RK_SCALAR || rr.big || rr.as_ty != TY_INT) return IP_NONE;
+      int ici = comp_core_class(c, CORE_INTEGER);
+      if (ici >= 0 && (call_target(c, id, ici, "+", CT_METHODS | CT_REACH, NULL) >= 0 ||
+                       cplan_undefined(c, ici, 0, "+")))
+        return IP_NONE;
+      k = IP_ARRAY_SUM; cn = "sum";
+    }
+  }
+  else if (ac == 1 && (sp_streq(nm, "reduce") || sp_streq(nm, "inject"))) {
+    k = IP_ARRAY_REDUCE;
+    cn = sp_streq(nm, "inject") ? "inject" : "reduce";
+  }
+  if (canon_out) *canon_out = cn;
+  return k;
+}
+
+static int cplan_iter_kernel_loop_ok(Compiler *c, int id, const char *nm, const char *wnm) {
+  static const int kslots[] = { CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT };
+  int iec = ie_class_of(c, id);
+  if (iec < 0 && ie_rebound_node(c, id)) return 0;
+  if (cplan_kernel_owned(c, id, iec, -1) || cplan_kernel_undef_at(c, id, iec, -1))
+    return 0;
+  if (call_target(c, id, -1, nm, CT_TOP, NULL) >= 0) return 0;
+  KernelFn kf = cplan_kernel_fn(c, id, nm, iec, -1);
+  if (kf == KF_NONE || kf == KF_TOP || kf == KF_MISS || kf == KF_SOME) return 0;
+  int sel[64], n = -1;
+  if (iec >= 0) {
+    int self = cplan_bare_self_at(c, id, iec, -1);
+    if (self == BARE_SELF_ANY) return 0;
+    if (self >= 0) n = bare_selves_of(c, self, 0, -1, sel, 64);
+    else { sel[0] = self; n = 1; }
+  }
+  else {
+    n = cplan_bare_selves(c, id, sel, 64);
+  }
+  if (n > 0) {
+    for (int i = 0; i < n; i++) {
+      int cs = bare_self_class_side(sel[i]);
+      if (cs >= 0 && (class_side_undef(c, id, cs, nm) || elab_name_has_undef(c, nm)))
+        return 0;
+      if (cplan_bare_arm(c, id, sel[i]).kind != BA_ROW) return 0;
+    }
+  }
+  else {
+    /* Unknown/open self set (e.g. top-level def, module, or >64 subclasses):
+       only allow when the whole program neither defines nor undefines `loop`,
+       and the method runs on Object (not a BasicObject blank slate). */
+    const Scope *sc = comp_scope_of(c, id);
+    if (iec >= 0 || !sc || !sc->name || sc->class_id >= 0 || sc->is_cmethod ||
+        cplan_block_self_call(c, id) >= 0)
+      return 0;
+    if (comp_name_answered_any_side(c, nm) || elab_name_has_undef(c, nm)) return 0;
+    if (cplan_bare_arm(c, id, BARE_SELF_MAIN).kind != BA_ROW) return 0;
+  }
+  int st = cplan_main_chain_step(c, id, nm);
+  if (st > EMC_CORE || st == EMC_STOP) return 0;
+  return !cplan_iter_chain_overridden(c, id, kslots, 3, nm, wnm);
+}
+
 int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out) {
   if (!out) return 0;
   memset(out, 0, sizeof *out);
   out->range_node = -1;
-  out->ewi_recv_node = -1;
+  out->synth_recv_node = -1;
+  out->init_node = -1;
   if (!c || id < 0) return 0;
   const NodeTable *nt = c->nt;
   int blk = nt_ref(nt, id, "block");
@@ -40705,10 +40841,9 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
   const char *nm = nt_str(nt, id, "name");
   if (!nm) return 0;
 
-  int is_synth_ewi = (recv_ty == TY_UNKNOWN && range_node < 0 &&
-                      nt_ref(nt, id, "receiver") < 0 &&
-                      nt_int(nt, id, "enum_copy", -1) >= 0 &&
-                      strncmp(nm, "__enum_each_with_index__", 24) == 0);
+  char synth_base[48];
+  int is_synth_enum = (recv_ty == TY_UNKNOWN && range_node < 0 &&
+                       cplan_iter_parse_synth_enum(nt, id, nm, synth_base, sizeof synth_base));
 
   /* Context, visibility, and user-method / root-override checks. */
   if (nt_str(nt, id, "vis_enforce") || nt_str(nt, id, "send_blind") ||
@@ -40718,7 +40853,7 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
   CplanVisRefusal vis;
   cplan_call_vis(c, id, 0, &vis);
   if (vis.kind != CVR_NONE || vis.protected_guard >= 0 || vis.vis_guarded) return 0;
-  if (!is_synth_ewi && cplan_user(c, id).dispatch != CP_NONE) return 0;
+  if (!is_synth_enum && cplan_user(c, id).dispatch != CP_NONE) return 0;
   int rvis = SP_VIS_PUBLIC;
   if (cplan_root_closed(c, id, &rvis) >= 0) return 0;
   const char *wnm = cplan_call_name(nt, id);
@@ -40737,12 +40872,56 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
       return 0;
   }
 
+  static const int range_slots[] = {
+    CORE_RANGE, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
+  };
+  static const int arr_slots[] = {
+    CORE_ARRAY, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
+  };
+
   IterPlanKind kind = IP_NONE;
-  if (range_node >= 0 && nt_kind(nt, range_node) == NK_RangeNode) {
-    static const int range_slots[] = {
-      CORE_RANGE, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
-    };
-    if (ac != 0) return 0;
+  if (is_synth_enum) {
+    if (ac < 1) return 0;
+    const char *orig = nt_str(nt, id, "orig_name");
+    const char *canon = NULL;
+    int rnode = cplan_unwrap_range_node(nt, av[0]);
+    if (rnode >= 0) {
+      int rlo = nt_ref(nt, rnode, "left");
+      int rhi = nt_ref(nt, rnode, "right");
+      if (rlo < 0 || rhi < 0) return 0;
+      Repr lr = repr_of(c, rlo), rr = repr_of(c, rhi);
+      if (lr.kind != RK_SCALAR || lr.as_ty != TY_INT || lr.big ||
+          rr.kind != RK_SCALAR || rr.as_ty != TY_INT || rr.big)
+        return 0;
+      kind = cplan_iter_range_kind(synth_base, ac - 1, &canon);
+      if (kind == IP_NONE || kind == IP_RANGE_EACH) return 0;
+      wnm = orig ? orig : canon;
+      if (cplan_iter_chain_overridden(c, id, range_slots, 5, synth_base, wnm)) return 0;
+      if (cplan_range_each(c, id) != RANGE_EACH_NATIVE) return 0;
+      out->range_node = rnode;
+      out->range_excl = nt_range_excl(nt, rnode) ? 1 : 0;
+      if (kind == IP_RANGE_REDUCE) out->init_node = av[1];
+    }
+    else {
+      Repr ar = repr_of(c, av[0]);
+      if (ar.kind != RK_PTR || !ty_is_array(ar.as_ty)) return 0;
+      kind = cplan_iter_array_kind(c, id, synth_base, ac - 1, &canon);
+      if (kind == IP_NONE || kind == IP_ARRAY_EACH || kind == IP_ARRAY_EACH_INDEX ||
+          kind == IP_ARRAY_SUM)
+        return 0;
+      wnm = orig ? orig : canon;
+      if (cplan_iter_chain_overridden(c, id, arr_slots, 5, synth_base, wnm)) return 0;
+      if (cplan_iter_chain_overridden(c, id, arr_slots, 5, "each", NULL)) return 0;
+      out->synth_recv_node = av[0];
+      if (kind == IP_ARRAY_REDUCE) out->init_node = av[1];
+    }
+  }
+  else if (recv_ty == TY_UNKNOWN && range_node < 0 && nt_ref(nt, id, "receiver") < 0 &&
+           ac == 0 && sp_streq(nm, "loop")) {
+    if (!cplan_iter_kernel_loop_ok(c, id, nm, wnm)) return 0;
+    kind = IP_KERNEL_LOOP;
+  }
+  else if (range_node >= 0 && nt_kind(nt, range_node) == NK_RangeNode) {
     int rlo = nt_ref(nt, range_node, "left");
     int rhi = nt_ref(nt, range_node, "right");
     if (rlo < 0 || rhi < 0) return 0;
@@ -40750,20 +40929,15 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
     if (lr.kind != RK_SCALAR || lr.as_ty != TY_INT || lr.big ||
         rr.kind != RK_SCALAR || rr.as_ty != TY_INT || rr.big)
       return 0;
-    if (sp_streq(nm, "each")) kind = IP_RANGE_EACH;
-    else if (sp_streq(nm, "map") || sp_streq(nm, "collect")) kind = IP_RANGE_MAP;
-    else if (sp_streq(nm, "select") || sp_streq(nm, "filter")) kind = IP_RANGE_SELECT;
-    else if (sp_streq(nm, "reject")) kind = IP_RANGE_REJECT;
-    else if (sp_streq(nm, "any?")) kind = IP_RANGE_ANY;
-    else if (sp_streq(nm, "all?")) kind = IP_RANGE_ALL;
-    else if (sp_streq(nm, "none?")) kind = IP_RANGE_NONE;
-    else return 0;
+    kind = cplan_iter_range_kind(nm, ac, NULL);
+    if (kind == IP_NONE) return 0;
     if (cplan_iter_chain_overridden(c, id, range_slots, 5, nm, wnm)) return 0;
     /* Enumerable methods on Range dispatch through Range#each (shared Layer 1 contract). */
     if (kind != IP_RANGE_EACH && cplan_range_each(c, id) != RANGE_EACH_NATIVE)
       return 0;
     out->range_node = range_node;
     out->range_excl = nt_range_excl(nt, range_node) ? 1 : 0;
+    if (kind == IP_RANGE_REDUCE) out->init_node = av[0];
   }
   else if (recv_ty == TY_INT) {
     static const int int_slots[] = {
@@ -40792,49 +40966,15 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
     else return 0;
     if (cplan_iter_chain_overridden(c, id, int_slots, 5, nm, wnm)) return 0;
   }
-  else if (is_synth_ewi) {
-    static const int arr_slots[] = {
-      CORE_ARRAY, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
-    };
-    if (ac != 1) return 0;
-    Repr ar = repr_of(c, av[0]);
-    if (ar.kind != RK_PTR || !ty_is_array(ar.as_ty)) return 0;
-    if (cplan_iter_chain_overridden(c, id, arr_slots, 5, "each_with_index", NULL)) return 0;
-    if (cplan_iter_chain_overridden(c, id, arr_slots, 5, "each", NULL)) return 0;
-    kind = IP_ARRAY_EWI;
-    out->ewi_recv_node = av[0];
-    wnm = "each_with_index";
-  }
   else if (ty_is_array(recv_ty)) {
-    static const int arr_slots[] = {
-      CORE_ARRAY, CORE_ENUMERABLE, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT
-    };
-    if (ac != 0) return 0;
-    if (sp_streq(nm, "each")) kind = IP_ARRAY_EACH;
-    else if (sp_streq(nm, "each_index")) kind = IP_ARRAY_EACH_INDEX;
-    else if (sp_streq(nm, "each_with_index")) kind = IP_ARRAY_EWI;
-    else if (sp_streq(nm, "map") || sp_streq(nm, "collect")) kind = IP_ARRAY_MAP;
-    else if (sp_streq(nm, "select") || sp_streq(nm, "filter")) kind = IP_ARRAY_SELECT;
-    else if (sp_streq(nm, "reject")) kind = IP_ARRAY_REJECT;
-    else if (sp_streq(nm, "any?")) kind = IP_ARRAY_ANY;
-    else if (sp_streq(nm, "all?")) kind = IP_ARRAY_ALL;
-    else if (sp_streq(nm, "none?")) kind = IP_ARRAY_NONE;
-    else if (sp_streq(nm, "sum")) {
-      Repr rr = repr_of(c, id);
-      if (rr.kind != RK_SCALAR || rr.big || rr.as_ty != TY_INT)
-        return 0;
-      int ici = comp_core_class(c, CORE_INTEGER);
-      if (ici >= 0 && (call_target(c, id, ici, "+", CT_METHODS | CT_REACH, NULL) >= 0 ||
-                       cplan_undefined(c, ici, 0, "+")))
-        return 0;
-      kind = IP_ARRAY_SUM;
-    }
-    else return 0;
+    kind = cplan_iter_array_kind(c, id, nm, ac, NULL);
+    if (kind == IP_NONE) return 0;
     if (cplan_iter_chain_overridden(c, id, arr_slots, 5, nm, wnm)) return 0;
-    /* Enumerable#each_with_index on Array dispatches through Array#each. */
-    if (kind == IP_ARRAY_EWI &&
+    /* Enumerable#each_with_index and #reduce/#inject on Array dispatch through Array#each. */
+    if ((kind == IP_ARRAY_EWI || kind == IP_ARRAY_REDUCE) &&
         cplan_iter_chain_overridden(c, id, arr_slots, 5, "each", NULL))
       return 0;
+    if (kind == IP_ARRAY_REDUCE) out->init_node = av[0];
   }
   else {
     return 0;

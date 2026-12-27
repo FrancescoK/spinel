@@ -271,6 +271,7 @@ typedef enum {
   LIR_RT_STR_TO_F_STRICT,   /* float = sp_str_to_f_strict(sp_String_cstr[_nil](str)) */
   LIR_RT_FLO_DOMAIN_CK,     /* void = sp_poly_flo_domain_ck(float) */
   LIR_RT_FLOAT_FIT_I,       /* int = sp_float_fit_i(float) */
+  LIR_RT_EXC_RESULT,        /* boxed = sp_poly_exc_result(boxed) (StopIteration#result) */
   LIR_RT_COUNT
 } LirRtOp;
 

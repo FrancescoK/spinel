@@ -78,6 +78,7 @@ Repr lir_bop_result_repr(const Compiler *c, int id, TyKind ty, int opt, int may_
 int lir_implied_has_user(Compiler *c, int site, int op_node, TyKind t, const char *nm);
 int lir_supported_repr(Compiler *c, Repr r);
 int lir_new_val_ty(LirBuild *b, TyKind t);
+void lir_set_try(LirBuild *b, int try_bb, int catch_bb, int node);
 int lir_negate_bool(LirBuild *b, int cond, int node);
 int lir_merge_param(LirBuild *b, int id, int want_val, int merge_bb, Repr *out_r);
 void lir_jmp_merge(LirBuild *b, int merge_bb, int val, int want_val, Repr res_r, int node);

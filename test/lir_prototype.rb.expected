@@ -532,3 +532,12 @@ v617_gc2_cruby_match=true
 v617_guards_ok=true
 v617_guard_gc2_cruby_match=true
 [:v617_guard, 99, [1, :bg_override], [[false, :in], 42]]
+v618_all_lir=true
+v618_gc2_cruby_match=true
+[:v618_loop, 103, 42, "paaaa!", 10, 77, nil, "alive_ok:caught", "alive_ok:clean", 44, 102]
+[:v618_arr_red, 31810, 0, "init-a-b-c", "init", 1025, 10021, [[:init], 13], [[:init], :nme], 13, [:nme, :reduce]]
+[:v618_arr_set_err, :frozen, :idx_type]
+[:v618_range, true, false, 25, 10, 1, "r123", "r", 125, 621]
+v618_guards_ok=true
+v618_guard_gc2_cruby_match=true
+[:v618_guard, [1, :user_loop], :top_ok, [:mm, :loop], 99, true, 77]
