@@ -133,5 +133,7 @@ int lower_super(LirBuild *b, int id, int want_val);
 int lower_yield_expr(LirBuild *b, int id, int want_val);
 int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
                     const int *av, int ac, int want_val, int recv_non_nil);
+int lower_poly_binop_switch(LirBuild *b, int id, const BuiltinOp *prow,
+                            const char *written_nm, int lv, int rv);
 
 #endif

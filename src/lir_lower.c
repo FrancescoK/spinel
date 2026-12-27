@@ -980,7 +980,7 @@ int lower_poly_binop(LirBuild *b, int id, const BuiltinOp *prow,
       return lir_fail(b, "poly-eq");
   }
   else if (!cplan_poly_binop_plain(b->c, id, prow->name, id == b->cond_node_id)) {
-    return lir_fail(b, "poly-binop");
+    return lower_poly_binop_switch(b, id, prow, written_nm, lv, rv);
   }
   Repr poly_r = repr_storage(b->c, TY_POLY);
   lv = lower_coerce(b, lv, poly_r, id);
@@ -3088,7 +3088,7 @@ static int lower_call_expr(LirBuild *b, int id, int want_val) {
 
 int lower_expr(LirBuild *b, int id, int want_val) {
   if (b->failed || id < 0) return -1;
-  if (b->c->box_lift_arr && id < b->c->node_cap && b->c->box_lift_arr[id])
+  if (repr_array_box_lift(b->c, id, repr_as_ty(b->c, id)))
     return lir_fail(b, "array-box-lift");
   NodeKind k = nt_kind(b->nt, id);
   switch (k) {

@@ -1877,6 +1877,203 @@ static int lower_call_inst_switch(LirBuild *b, int id, int rv, const char *writt
   return is_setter ? setter_ret : merge_v;
 }
 
+static int lir_poly_switch_arms_ok(LirBuild *b, const CplanPolySwitch *sw, int ac, int need_bool_ret) {
+  for (int i = 0; i < sw->n; i++) {
+    int mi = sw->arms[i].mi;
+    Scope *cal = &b->c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(b->c, mi);
+    if (!cabi.takes_self || cabi.self_kind != SA_SELF_PTR ||
+        !lir_scope_callable_plain(b->c, mi, 0, 0) || cal->nparams != ac)
+      return 0;
+    if (need_bool_ret && (cabi.ret_void || cabi.ret.kind != RK_SCALAR || cabi.ret.as_ty != TY_BOOL))
+      return 0;
+    if (!cabi.ret_void && !lir_supported_repr(b->c, lir_val_repr(cabi.ret)))
+      return 0;
+    for (int k = 0; k < ac; k++) {
+      LocalVar *plv = cal->pnames[k] ? scope_local(cal, cal->pnames[k]) : NULL;
+      if (!plv || !lir_supported_repr(b->c, lir_val_repr(repr_of_slot(b->c, plv))))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+static int lower_poly_switch_emit(LirBuild *b, int id, const CplanPolySwitch *sw,
+                                  int rv, const char *written_nm, const char *call_nm,
+                                  const int *raw_args, int ac, int want_val,
+                                  int is_setter, int has_fixed_res, Repr fixed_res_r) {
+  Repr poly_r = repr_storage(b->c, TY_POLY);
+  rv = lower_coerce(b, rv, poly_r, id);
+  if (b->failed) return -1;
+
+  int cid_v = lir_new_val_ty(b, TY_INT);
+  LirInst *ci = lir_emit(b->fn, b->cur_bb, LIR_OBJ_CLS_ID, cid_v, id);
+  ci->a = rv;
+  ci->u.nil_msg = NULL;
+
+  int *uniq_mi = sp_xmalloc(sizeof(int) * (size_t)(sw->n + 1));
+  int *uniq_bb = sp_xmalloc(sizeof(int) * (size_t)(sw->n + 1));
+  int n_uniq = 0;
+  int def_bb = lir_add_block(b);
+  LirSwitchCase *cases = sp_xcalloc((size_t)sw->n, sizeof(LirSwitchCase));
+  for (int i = 0; i < sw->n; i++) {
+    int target_bb = -1;
+    for (int u = 0; u < n_uniq; u++) {
+      if (uniq_mi[u] == sw->arms[i].mi) { target_bb = uniq_bb[u]; break; }
+    }
+    if (target_bb < 0) {
+      target_bb = lir_add_block(b);
+      uniq_mi[n_uniq] = sw->arms[i].mi;
+      uniq_bb[n_uniq++] = target_bb;
+    }
+    cases[i].key = sw->arms[i].cls;
+    lir_edge_set(&cases[i].edge, target_bb, NULL, 0);
+  }
+
+  int merge_bb = lir_add_block(b);
+  int merge_want = (!is_setter && want_val);
+  Repr res_r = fixed_res_r;
+  int merge_v = -1;
+  if (merge_want) {
+    if (has_fixed_res) merge_v = lir_block_add_param(b->fn, merge_bb, res_r);
+    else merge_v = lir_merge_param(b, id, 1, merge_bb, &res_r);
+  }
+  if (b->failed) {
+    for (int i = 0; i < sw->n; i++) free(cases[i].edge.args);
+    free(cases); free(uniq_mi); free(uniq_bb);
+    return -1;
+  }
+
+  LirTerm *st = &b->fn->blocks[b->cur_bb].term;
+  st->kind = LIR_TERM_SWITCH;
+  st->cond = cid_v;
+  st->node = id;
+  lir_edge_set(&st->edge, def_bb, NULL, 0);
+  st->cases = cases;
+  st->ncases = sw->n;
+
+  /* Default block: either NoMethodError or BOP_POLY_BINOP. */
+  b->cur_bb = def_bb;
+  if (sw->def_kind == CPS_DEF_RAISE) {
+    int *nm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+    for (int k = 0; k < ac; k++) {
+      nm_args[k] = lower_coerce(b, raw_args[k], poly_r, id);
+      if (b->failed) { free(nm_args); free(uniq_mi); free(uniq_bb); return -1; }
+    }
+    LirTerm *rt = &b->fn->blocks[b->cur_bb].term;
+    rt->kind = LIR_TERM_RAISE_NOMETHOD;
+    rt->ret_val = rv;
+    rt->exc_cls = call_nm;
+    rt->node = id;
+    if (ac > 0) lir_term_set_args(rt, nm_args, ac);
+    free(nm_args);
+  }
+  else {
+    int rhs_b = lower_coerce(b, raw_args[0], poly_r, id);
+    if (b->failed) { free(uniq_mi); free(uniq_bb); return -1; }
+    int bv = emit_lir_call_op(b, id, sw->prow, written_nm, rv, rhs_b, res_r, 0);
+    lir_jmp_merge(b, merge_bb, bv, merge_want, res_r, id);
+    if (b->failed) { free(uniq_mi); free(uniq_bb); return -1; }
+  }
+
+  /* User-class arm blocks: unbox receiver, coerce evaluated args, CALL_DIRECT. */
+  int *arm_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+  for (int u = 0; u < n_uniq; u++) {
+    int mi = uniq_mi[u];
+    Scope *cal = &b->c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(b->c, mi);
+    b->cur_bb = uniq_bb[u];
+    int arm_rv = lower_coerce(b, rv, repr_storage(b->c, ty_object(cal->class_id)), id);
+    if (b->failed) { free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
+    for (int k = 0; k < ac; k++) {
+      LocalVar *plv = scope_local(cal, cal->pnames[k]);
+      if (param_strict(b->c, mi, k, NULL, NULL) &&
+          (b->fn->vals[raw_args[k]].repr.kind == RK_OPT ||
+           b->fn->vals[raw_args[k]].repr.kind == RK_BOXED ||
+           b->fn->vals[raw_args[k]].repr.as_ty == TY_NIL)) {
+        free(arm_args); free(uniq_mi); free(uniq_bb);
+        return lir_fail(b, "switch-strict-param");
+      }
+      arm_args[k] = lower_coerce(b, raw_args[k], lir_val_repr(repr_of_slot(b->c, plv)), id);
+      if (b->failed) { free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
+    }
+    int d = (merge_want && !cabi.ret_void) ? lir_new_val(b->fn, lir_val_repr(cabi.ret)) : -1;
+    LirInst *call_in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, d, id);
+    call_in->u.call.callee_id = lir_snapshot_callee(b, mi, -1);
+    call_in->u.call.name = written_nm;
+    call_in->a = arm_rv;
+    if (ac > 0) lir_inst_set_args(call_in, arm_args, ac);
+    if (merge_want && cabi.ret_void) d = lower_const_nil_as(b, res_r, id);
+    lir_jmp_merge(b, merge_bb, d, merge_want, res_r, id);
+    if (b->failed) { free(arm_args); free(uniq_mi); free(uniq_bb); return -1; }
+  }
+
+  int setter_ret = (is_setter && want_val) ? raw_args[0] : -1;
+  free(arm_args); free(uniq_mi); free(uniq_bb);
+  b->cur_bb = merge_bb;
+  return is_setter ? setter_ret : merge_v;
+}
+
+static int lower_poly_binop_switch_plan(LirBuild *b, int id, const CplanPolySwitch *sw,
+                                        const BuiltinOp *prow, const char *written_nm,
+                                        int lv, int rv) {
+  int is_bool = (prow->prim == BP_LT || prow->prim == BP_LE ||
+                 prow->prim == BP_GT || prow->prim == BP_GE);
+  if (!lir_poly_switch_arms_ok(b, sw, 1, is_bool))
+    return lir_fail(b, "poly-binop");
+  Repr res_r = is_bool ? repr_storage(b->c, TY_BOOL) : repr_storage(b->c, TY_POLY);
+  int raw_args[1] = { rv };
+  return lower_poly_switch_emit(b, id, sw, lv, written_nm, prow->name,
+                                raw_args, 1, 1, 0, 1, res_r);
+}
+
+int lower_poly_binop_switch(LirBuild *b, int id, const BuiltinOp *prow,
+                            const char *written_nm, int lv, int rv) {
+  CplanPolySwitch sw;
+  if (!prow || !cplan_poly_user_switch(b->c, id, prow->name, 1, CPS_DEF_BINOP,
+                                       id == b->cond_node_id, &sw))
+    return lir_fail(b, "poly-binop");
+  int res = lower_poly_binop_switch_plan(b, id, &sw, prow, written_nm, lv, rv);
+  free(sw.arms);
+  return res;
+}
+
+static int lower_call_poly_switch(LirBuild *b, int id, int rv, const char *written_nm,
+                                  const char *nm, const int *av, int ac, int want_val) {
+  const char *call_nm = nt_str(b->nt, id, "name");
+  if (!call_nm) call_nm = nm;
+  CplanPolySwitch sw;
+  if (!cplan_poly_user_switch(b->c, id, call_nm, ac, CPS_DEF_RAISE, 0, &sw))
+    return lir_fail(b, "user-dispatch");
+  if (!lir_poly_switch_arms_ok(b, &sw, ac, 0)) {
+    free(sw.arms);
+    return lir_fail(b, "switch-callee-abi");
+  }
+  int is_setter = (ac == 1 && call_is_setter_assign(b->nt, id));
+  int *raw_args = ac > 0 ? sp_xmalloc(sizeof(int) * (size_t)ac) : NULL;
+  for (int k = 0; k < ac; k++) {
+    Scope *dcal = &b->c->scopes[sw.arms[0].mi];
+    LocalVar *dplv = dcal->pnames[k] ? scope_local(dcal, dcal->pnames[k]) : NULL;
+    Repr hint_r = dplv ? lir_val_repr(repr_of_slot(b->c, dplv)) : repr_storage(b->c, TY_POLY);
+    int all_same = (dplv != NULL);
+    for (int i = 1; all_same && i < sw.n; i++) {
+      Scope *acal = &b->c->scopes[sw.arms[i].mi];
+      LocalVar *aplv = acal->pnames[k] ? scope_local(acal, acal->pnames[k]) : NULL;
+      if (!aplv) { all_same = 0; break; }
+      Repr ar = lir_val_repr(repr_of_slot(b->c, aplv));
+      if (ar.kind != hint_r.kind || ar.as_ty != hint_r.as_ty) all_same = 0;
+    }
+    int v = all_same ? lower_val_hint(b, av[k], hint_r) : lower_val(b, av[k]);
+    if (b->failed || lir_terminated(b)) { free(raw_args); free(sw.arms); return -1; }
+    raw_args[k] = v;
+  }
+  int res = lower_poly_switch_emit(b, id, &sw, rv, written_nm, call_nm,
+                                   raw_args, ac, want_val, is_setter, 0, (Repr){0});
+  free(raw_args);
+  free(sw.arms);
+  return res;
+}
+
 int lower_super(LirBuild *b, int id, int want_val) {
   if (b->in_default_expr) return lir_fail(b, "opt-default-super");
   if (nt_ref(b->nt, id, "block") >= 0) return lir_fail(b, "super-block");
@@ -2436,6 +2633,23 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         if (b->failed || lir_terminated(b)) return -1;
         return lower_poly_binop(b, id, prow, written_nm, rv, av0);
       }
+      if (prow && prow->prim != BP_NONE && prow->prim != BP_EQ && prow->prim != BP_NE) {
+        CplanPolySwitch psw;
+        if (cplan_poly_user_switch(b->c, id, prow->name, 1, CPS_DEF_BINOP,
+                                   id == b->cond_node_id, &psw)) {
+          int is_bool = (prow->prim == BP_LT || prow->prim == BP_LE ||
+                         prow->prim == BP_GT || prow->prim == BP_GE);
+          if (!lir_poly_switch_arms_ok(b, &psw, 1, is_bool)) {
+            free(psw.arms);
+            return lir_fail(b, "poly-binop");
+          }
+          int av0 = lower_val(b, av[0]);
+          if (b->failed || lir_terminated(b)) { free(psw.arms); return -1; }
+          int res = lower_poly_binop_switch_plan(b, id, &psw, prow, written_nm, rv, av0);
+          free(psw.arms);
+          return res;
+        }
+      }
       CplanPolyIndexKind pk = CPI_NONE;
       if (cplan_poly_index(b->c, id, &pk))
         return lower_poly_index_call(b, id, rv, av, pk);
@@ -2450,6 +2664,8 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
       if (cplan_poly_aset(b->c, id, &pa))
         return lower_poly_aset_call(b, id, rv, av, &pa, want_val);
     }
+    if (cp.via == UC_POLY && rv >= 0 && b->fn->vals[rv].repr.kind == RK_BOXED)
+      return lower_call_poly_switch(b, id, rv, written_nm, nm, av, ac, want_val);
     return lower_call_inst_switch(b, id, rv, written_nm, nm, av, ac, want_val, recv_non_nil);
   }
   if (cp.dispatch != CP_NONE) return lir_fail(b, "user-dispatch");

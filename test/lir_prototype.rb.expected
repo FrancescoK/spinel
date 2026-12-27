@@ -1,5 +1,5 @@
 verifier_self_test=true
-=== lowered funcs (54) ===
+=== lowered funcs (55) ===
 fn sp_Counter_initialize(self: Counter, base: int, label: string) -> void  # vals=2 blocks=1 roots=0
 fn sp_Counter_add_and_tag(self: Counter, delta: int, suffix: string) -> int  # vals=10 blocks=1 roots=1
 fn sp_Counter_total(self: Counter) -> int  # vals=1 blocks=1 roots=0
@@ -44,6 +44,7 @@ fn sp_IvarTrack_set_x(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=
 fn sp_IvarTrack_set_y(self: IvarTrack, v: int) -> void  # vals=2 blocks=1 roots=0
 fn sp_NumEq_initialize(self: NumEq, v: int) -> void  # vals=1 blocks=1 roots=0
 fn sp_NumEq_v(self: NumEq) -> int  # vals=1 blocks=1 roots=0
+fn sp_NumEq__set_set(self: NumEq, o: poly) -> bool  # vals=9 blocks=5 roots=0
 fn sp_CmpBox_initialize(self: CmpBox, v: int) -> void  # vals=1 blocks=1 roots=0
 fn sp_CmpBox_v(self: CmpBox) -> int  # vals=1 blocks=1 roots=0
 fn sp_CmpBox__lt_set_gt(self: CmpBox, o: CmpBox) -> int  # vals=4 blocks=1 roots=0
@@ -541,3 +542,15 @@ v618_gc2_cruby_match=true
 v618_guards_ok=true
 v618_guard_gc2_cruby_match=true
 [:v618_guard, [1, :user_loop], :top_ok, [:mm, :loop], 99, true, 77]
+v619_all_lir=true v619_binop_switched=true
+v619_gc2_cruby_match=true
+[:v619_arith, 4661]
+[:v619_call, 15, 17, 34, nil, 99, [:nme, :ping], [:nme_int, :ping]]
+[:v619_setter, 10, 11, 10, 20, [:set_nme, :val=]]
+[:v619_ord_sn, 6, :nme, [:arg, :arg], nil, 6, 32, [:arg, :arg]]
+[:v619_binop, 15, 21, true, 2, 5, true, false, true, false]
+[:v619_opw, 20, 5]
+v619_guards_ok=true
+v619_guard_gc2_cruby_match=true
+[:v619_guard, :pub, :priv_nme, :arrsub, :plain, :class_ring, :singleton_ring, true, true, false, 15, 99]
+[:v619_adv, 1, :right_ne, 1, 2, 12, 7, 6, 105]

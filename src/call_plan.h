@@ -4682,6 +4682,27 @@ int cplan_poly_case_int_plain(Compiler *c, int id);
    nil vs false is indistinguishable. */
 int cplan_poly_binop_plain(Compiler *c, int id, const char *op, int cond_pos);
 
+/* Layer 1 boxed-receiver user-class switch plan (UC_POLY): enumerates every
+   reachable plain heap-object user class defining `name` (with a plain public
+   method) and specifies the default behavior for non-matching receivers
+   (NoMethodError or BOP_POLY_BINOP). Caller frees out->arms. */
+typedef enum {
+  CPS_DEF_NONE = 0,
+  CPS_DEF_RAISE, /* non-matching receiver raises NoMethodError */
+  CPS_DEF_BINOP  /* non-matching receiver runs BOP_POLY_BINOP (sp_poly_<op>) */
+} CplanPolySwitchDef;
+
+typedef struct {
+  CplanPolySwitchDef def_kind;
+  const BuiltinOp *prow; /* non-NULL iff def_kind == CPS_DEF_BINOP */
+  int n;
+  CplanInstSwitchArm *arms;
+} CplanPolySwitch;
+
+int cplan_poly_user_switch(Compiler *c, int id, const char *name, int argc,
+                           CplanPolySwitchDef want_def, int cond_pos,
+                           CplanPolySwitch *out);
+
 /* Layer 1 oracle: 1 iff boxed `to_s` at call `id` can dispatch directly to
    `sp_poly_as_strbuf(sp_poly_to_s_box(a))` (no user/core override or undef). */
 int cplan_poly_to_s_plain(Compiler *c, int id);

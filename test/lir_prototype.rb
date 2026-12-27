@@ -5863,4 +5863,363 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   v618gcruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v618gsrc], &:read)
   puts "v618_guard_gc2_cruby_match=#{v618gout == v618ggc2 && v618gout == v618gcruby}"
   puts v618gout
+
+  # v6.19: Layer 1 repr_array_box_lift (no false refusal on non-array TY_POLY ops)
+  # and cplan_poly_user_switch (CPS_DEF_RAISE + CPS_DEF_BINOP, 0 new opcodes)
+  v619_fixture = <<~'RUBY'
+    class V619Base
+      def initialize(v)
+        @v = v
+      end
+      def ping(n)
+        @v + n
+      end
+    end
+    class V619Sub < V619Base
+    end
+    class V619Alt
+      def initialize(v)
+        @v = v
+      end
+      def ping(n)
+        @v * 10 + n
+      end
+    end
+    class V619Void
+      def initialize
+        @seen = 0
+      end
+      def ping(n)
+        @seen = n
+        nil
+      end
+      def seen = @seen
+    end
+    class V619Miss
+    end
+
+    class V619SetA
+      def initialize
+        @x = 0
+      end
+      def val=(v)
+        @x = v + 1
+        :ignored
+      end
+      def read_x = @x
+    end
+    class V619SetB
+      def initialize
+        @x = 0
+      end
+      def val=(v)
+        @x = v * 2
+        :ignored2
+      end
+      def read_x = @x
+    end
+
+    class V619Mask
+      def initialize(bits)
+        @bits = bits
+      end
+      def bits = @bits
+      #: (Integer) -> V619Mask
+      def |(other)
+        V619Mask.new(@bits | other)
+      end
+      #: (Integer) -> V619Mask
+      def &(other)
+        V619Mask.new(@bits & other)
+      end
+      #: (Integer) -> bool
+      def gt_mask?(other)
+        @bits > other
+      end
+      alias > gt_mask?
+    end
+
+    class V619RegBox
+      def initialize(v)
+        @state = v
+      end
+      def state = @state
+      def apply_or(rhs)
+        @state |= rhs
+      end
+      def apply_and(rhs)
+        @state &= rhs
+      end
+    end
+
+    def v619_poly_arith_no_box_lift(hi, lo)
+      ((hi << 8) | lo) + 1
+    end
+
+    def v619_poly_switch_call(o, n)
+      o.ping(n)
+    end
+
+    def v619_poly_switch_setter(o, v)
+      o.val = v
+    end
+
+    def v619_poly_switch_order(o, log)
+      o.ping(log.push(:arg).size)
+    end
+
+    def v619_poly_switch_safenav(o, log)
+      o&.ping(log.push(:arg).size)
+    end
+
+    def v619_poly_binop_or(a, b)
+      a | b
+    end
+
+    def v619_poly_binop_and(a, b)
+      a & b
+    end
+
+    def v619_poly_binop_gt(a, b)
+      a > b
+    end
+
+    # Force a mixed array-widening path so box_lift_arr is active in the program
+    # while v619_poly_arith_no_box_lift operates on TY_POLY non-array values.
+    mixed_arr = [1, 2]
+    mixed_arr_poly = (mixed_arr.size > 0 ? mixed_arr : [3, "x"])
+    mixed_arr_poly << "z"
+    poly_hi = (mixed_arr_poly.size > 0 ? 0x12 : "s")
+    poly_lo = (mixed_arr_poly.size > 0 ? 0x34 : "t")
+
+    a = V619Base.new(5)
+    b = V619Sub.new(7)
+    c = V619Alt.new(3)
+    vd = V619Void.new
+    ms = V619Miss.new
+    r_miss = begin
+      v619_poly_switch_call(ms, 9)
+    rescue NoMethodError => e
+      [:nme, e.name]
+    end
+    r_int_miss = begin
+      v619_poly_switch_call(123, 9)
+    rescue NoMethodError => e
+      [:nme_int, e.name]
+    end
+
+    sa = V619SetA.new
+    sb = V619SetB.new
+    r_set_miss = begin
+      v619_poly_switch_setter(ms, 4)
+    rescue NoMethodError => e
+      [:set_nme, e.name]
+    end
+
+    ord_log = []
+    ord_hit = v619_poly_switch_order(a, ord_log)
+    ord_res = begin
+      v619_poly_switch_order(ms, ord_log)
+    rescue NoMethodError
+      :nme
+    end
+    sn_log = []
+    sn_nil = v619_poly_switch_safenav(nil, sn_log)
+    sn_hit = v619_poly_switch_safenav(a, sn_log)
+    sn_alt = v619_poly_switch_safenav(c, sn_log)
+
+    # Keep V619Mask's other param scalar int (not poly) so cplan_poly_binop_plain
+    # declines (not in sp_user_binop_dispatch) and exercises CPS_DEF_BINOP directly!
+    m1 = V619Mask.new(0b1010)
+    m_or = v619_poly_binop_or(m1, 0b0101)
+    m_and = v619_poly_binop_and(m1, 0b0011)
+    rb_int = V619RegBox.new(0x10)
+    rb_int.apply_or(0x04)
+    rb_int.apply_and(0x1f)
+    rb_mask = V619RegBox.new(V619Mask.new(0b1100))
+    rb_mask.apply_or(0b0011)
+    rb_mask.apply_and(0b0101)
+
+    p [:v619_arith, v619_poly_arith_no_box_lift(poly_hi, poly_lo)]
+    p [:v619_call, v619_poly_switch_call(a, 10), v619_poly_switch_call(b, 10),
+       v619_poly_switch_call(c, 4), v619_poly_switch_call(vd, 99), vd.seen, r_miss, r_int_miss]
+    p [:v619_setter, v619_poly_switch_setter(sa, 10), sa.read_x,
+       v619_poly_switch_setter(sb, 10), sb.read_x, r_set_miss]
+    p [:v619_ord_sn, ord_hit, ord_res, ord_log, sn_nil, sn_hit, sn_alt, sn_log]
+    p [:v619_binop, m_or.bits, v619_poly_binop_or(0x10, 0x05),
+       v619_poly_binop_or(nil, 1),
+       m_and.bits, v619_poly_binop_and(0x17, 0x05),
+       v619_poly_binop_gt(m1, 5), v619_poly_binop_gt(m1, 20),
+       v619_poly_binop_gt(10, 3), v619_poly_binop_gt(2, 9)]
+    p [:v619_opw, rb_int.state, rb_mask.state.bits]
+  RUBY
+  v619src = File.join(dir, "v619_slice.rb")
+  v619bin = File.join(dir, "v619_slice")
+  File.write(v619src, v619_fixture)
+  v619trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v619src, "-o", v619bin, err: [:child, :out]], &:read)
+  v619dump = IO.popen(["bin/spinel", "--lir", "--dump-lir", v619src, err: [:child, :out]], &:read)
+  v619_methods = %w[v619_poly_arith_no_box_lift v619_poly_switch_call v619_poly_switch_setter
+                    v619_poly_switch_order v619_poly_switch_safenav
+                    v619_poly_binop_or v619_poly_binop_and v619_poly_binop_gt]
+  v619_all_lir = v619_methods.all? do |m|
+    v619trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end && v619trace.lines.any? { |l| l.include?("entry=sp_V619RegBox_apply_or ") && l.include?("backend=lir") } &&
+         v619trace.lines.any? { |l| l.include?("entry=sp_V619RegBox_apply_and ") && l.include?("backend=lir") }
+  v619_binop_switched = %w[sp_V619RegBox_apply_or sp_v619_poly_binop_or sp_v619_poly_binop_gt].all? do |fn|
+    v619dump.include?("fn #{fn}") &&
+      v619dump.split("fn #{fn}").last.split("fn ").first.include?("switch ")
+  end
+  puts "v619_all_lir=#{v619_all_lir} v619_binop_switched=#{v619_binop_switched}"
+  v619out = IO.popen([v619bin], &:read)
+  v619gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v619bin], &:read)
+  v619cruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v619src], &:read)
+  puts "v619_gc2_cruby_match=#{v619out == v619gc2 && v619out == v619cruby}"
+  puts v619out
+
+  # v6.19 negative guards: private method, singleton method, builtin subclass,
+  # undef_method, method_missing, coerce, Comparable <=>, and reopened builtin
+  # must all decline cleanly and match Ruby 4.0.10.
+  v619_guard_fixture = <<~'RUBY'
+    class V619GPub
+      def ping = :pub
+    end
+    class V619GPriv
+      private
+      def ping = :priv
+    end
+    def v619_g_priv(o) = o.ping
+
+    class V619GArrSub < Array
+      def hop = :arrsub
+    end
+    class V619GPlain
+      def hop = :plain
+    end
+    def v619_g_bsub(o) = o.hop
+
+    class V619GSing
+      def ring = :class_ring
+    end
+    def v619_g_sing(o) = o.ring
+
+    class V619GCmp
+      include Comparable
+      def initialize(v) = (@v = v)
+      def v = @v
+      def <=>(other) = (@v <=> other.v)
+    end
+    class V619GGt
+      def >(other) = true
+    end
+    def v619_g_cmp_gt(a, b) = (a > b)
+
+    class V619GCoerce
+      def coerce(other) = [other, 10]
+    end
+    class V619GAdd
+      def +(other) = 99
+    end
+    def v619_g_coerce(a, b) = (a + b)
+
+    priv_msg = begin
+      v619_g_priv(V619GPriv.new)
+    rescue NoMethodError => e
+      e.message.include?("private method") ? :priv_nme : :other_nme
+    end
+    sing_obj = V619GSing.new
+    def sing_obj.ring = :singleton_ring
+    p [:v619_guard, v619_g_priv(V619GPub.new), priv_msg,
+       v619_g_bsub(V619GArrSub.new), v619_g_bsub(V619GPlain.new),
+       v619_g_sing(V619GSing.new), v619_g_sing(sing_obj),
+       v619_g_cmp_gt(V619GCmp.new(5), V619GCmp.new(2)), v619_g_cmp_gt(V619GGt.new, 0), v619_g_cmp_gt(1, 2),
+       v619_g_coerce(5, V619GCoerce.new), v619_g_coerce(V619GAdd.new, 1)]
+  RUBY
+  v619gsrc = File.join(dir, "v619_guard.rb")
+  v619gbin = File.join(dir, "v619_guard")
+  File.write(v619gsrc, v619_guard_fixture)
+  v619gtrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v619gsrc, "-o", v619gbin, err: [:child, :out]], &:read)
+  v619_mm_src = File.join(dir, "v619_mm.rb")
+  v619_mm_c = File.join(dir, "v619_mm.c")
+  File.write(v619_mm_src, "class V619A; def ping = 1; end\nclass V619MM; def method_missing(m, *a) = m; end\ndef v619_g_mm(o) = o.ping\np v619_g_mm(V619A.new), v619_g_mm(V619MM.new)\n")
+  v619_mm_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v619_mm_src, "-o", v619_mm_c, err: [:child, :out]], &:read)
+  v619_reopen_src = File.join(dir, "v619_reopen.rb")
+  v619_reopen_c = File.join(dir, "v619_reopen.c")
+  File.write(v619_reopen_src, "class Integer; def |(o) = 777; end\nclass V619M; def |(o) = 888; end\ndef v619_g_reopen(a, b) = (a | b)\np v619_g_reopen(1, 2), v619_g_reopen(V619M.new, 2)\n")
+  v619_reopen_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v619_reopen_src, "-o", v619_reopen_c, err: [:child, :out]], &:read)
+  v619_kalias_src = File.join(dir, "v619_kalias.rb")
+  v619_kalias_c = File.join(dir, "v619_kalias.c")
+  File.write(v619_kalias_src, "module Kernel; alias v619_k_ping object_id; end\nclass V619KA; def v619_k_ping = 1; end\nclass V619KB; def v619_k_ping = 2; end\ndef v619_g_kalias(o) = o.v619_k_ping\np v619_g_kalias(V619KA.new), v619_g_kalias(V619KB.new)\n")
+  v619_kalias_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v619_kalias_src, "-o", v619_kalias_c, err: [:child, :out]], &:read)
+  # Adversarial review regressions: instance_eval vcall NameError, Kernel attr_writer,
+  # module alias included into Integer, and conditional/unplaced define_method.
+  v619_adv_src = File.join(dir, "v619_adv.rb")
+  v619_adv_bin = File.join(dir, "v619_adv")
+  v619_adv_fixture = <<~'RUBY'
+    class V619IeA; def ie_ping = 1; end
+    class V619IeB; end
+    def v619_g_ie_vcall(o) = o.instance_eval { ie_ping }
+
+    module Kernel
+      attr_writer :v619_k_val
+    end
+    class V619KA; def v619_k_val=(v); v; end; end
+    class V619KB; def v619_k_val=(v); v; end; end
+    def v619_g_kattrw(o, v) = (o.v619_k_val = v)
+
+    module V619ModMul
+      def mul_op(o) = (self * o)
+      alias | mul_op
+    end
+    class Integer
+      include V619ModMul
+    end
+    class V619MaskM
+      def |(other) = (other + 10)
+    end
+    def v619_g_modalias_or(a, b) = (a | b)
+
+    $v619_cond_dm = true
+    class V619DmA
+      #: (Integer) -> Integer
+      def ^(other) = (other + 1)
+    end
+    class V619DmB
+      if $v619_cond_dm
+        define_method(:^) { |other| other + 100 }
+      end
+    end
+    def v619_g_dm_xor(a, b) = (a ^ b)
+
+    ie_err = begin
+      v619_g_ie_vcall(V619IeB.new)
+    rescue NoMethodError
+      :wrong_nme
+    rescue NameError
+      :right_ne
+    end
+    p [:v619_adv, v619_g_ie_vcall(V619IeA.new), ie_err,
+       v619_g_kattrw(V619KA.new, 1), v619_g_kattrw(Object.new, 2),
+       v619_g_modalias_or(V619MaskM.new, 2), v619_g_modalias_or(3, 4),
+       v619_g_dm_xor(V619DmA.new, 5), v619_g_dm_xor(V619DmB.new, 5)]
+  RUBY
+  File.write(v619_adv_src, v619_adv_fixture)
+  v619_adv_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v619_adv_src, "-o", v619_adv_bin, err: [:child, :out]], &:read)
+  v619_guards_ok = %w[v619_g_priv v619_g_bsub v619_g_sing v619_g_cmp_gt v619_g_coerce].all? do |m|
+    v619gtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  end && v619_mm_tr.lines.any? { |l| l.include?("method v619_g_mm ") && l.include?("backend=legacy") } &&
+         v619_reopen_tr.lines.any? { |l| l.include?("method v619_g_reopen ") && l.include?("backend=legacy") } &&
+         v619_kalias_tr.lines.any? { |l| l.include?("method v619_g_kalias ") && l.include?("backend=legacy") } &&
+         %w[v619_g_kattrw v619_g_modalias_or v619_g_dm_xor].all? do |m|
+           v619_adv_tr.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+         end
+  puts "v619_guards_ok=#{v619_guards_ok}"
+  v619gout = IO.popen([v619gbin], &:read)
+  v619ggc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v619gbin], &:read)
+  v619gcruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v619gsrc], &:read)
+  v619aout = IO.popen([v619_adv_bin], &:read)
+  v619agc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v619_adv_bin], &:read)
+  v619acruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v619_adv_src], &:read)
+  puts "v619_guard_gc2_cruby_match=#{v619gout == v619ggc2 && v619gout == v619gcruby && v619aout == v619agc2 && v619aout == v619acruby}"
+  puts v619gout
+  puts v619aout
 end
