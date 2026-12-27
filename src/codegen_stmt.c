@@ -23872,22 +23872,6 @@ int tail_iter_receiver(Compiler *c, int id) {
   return r;
 }
 
-/* `n.times { }`, `lo.upto(hi) { }`, `x.step(..) { }` and the rest of the
-   numeric iterators emit_call's value form runs as a loop and answers the
-   receiver of -- the same receiver types it takes. */
-int num_iter_answers_recv(Compiler *c, int id) {
-  const NodeTable *nt = c->nt;
-  const char *nm = nt_str(nt, id, "name");
-  int r = nt_ref(nt, id, "receiver");
-  if (!nm || r < 0) return 0;
-  TyKind rt = repr_of(c, r).as_ty;
-  if (sp_streq(nm, "step"))
-    return rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL || rt == TY_BIGINT ||
-           rt == TY_RANGE;
-  return rt == TY_INT &&
-         is_int_step(nm);
-}
-
 /* Does this statement list end in something that leaves the function -- a
    `return`, or a bare `raise`/`throw`? Used to decide whether a construct in
    tail position produces a value at all. Parentheses preserve divergence. */
@@ -24262,7 +24246,8 @@ static int emit_tail_iter_call(Compiler *c, int id, Buf *b, int indent, const No
                         sp_streq(tv_name, "delete_if") ||
                         (sp_streq(tv_name, "with_index") && with_index_answer_known(c, id)) ||
                         nt_int(nt, id, "enum_self_result", -1) >= 0);
-  int is_tail_recv_val = (iter_value_answers_recv(c, id) || num_iter_answers_recv(c, id) ||
+  int is_tail_recv_val = (cplan_iter_answers_recv(c, id, user_defines_or_reads) ||
+                          cplan_num_iter_answers_recv(c, id) ||
                           (tv_name && is_scan_name(tv_name))) &&
                          tail_iter_receiver(c, id) < 0;
   if (is_tail_valued || is_tail_recv_val || iter_fwd_proc_to_driver(c, id) ||

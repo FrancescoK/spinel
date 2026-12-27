@@ -4536,6 +4536,33 @@ typedef struct {
 
 int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *out);
 
+/* Shared Layer 1 iterator value-return contracts (consumed by legacy codegen
+   and LIR): whether a block-taking iterator call returns its receiver. */
+int cplan_iter_answers_recv(Compiler *c, int id,
+                            int (*boxed_str_blocked)(Compiler *, const char *));
+int cplan_num_iter_answers_recv(Compiler *c, int id);
+
+/* Shared Layer 1 block-parameter binding contract (consumed by both legacy
+   codegen_iter.c and LIR lir_lower_call.c): settles parameter liveness,
+   enclosing shadow local, slot representation, boxing, String handle face,
+   and optional-scalar (sp_oint/sp_ofloat) element reading in one place. */
+typedef struct {
+  const char *orig_name;
+  LocalVar *lv;           /* block-scope slot (NULL if unused/pruned) */
+  LocalVar *outer_lv;     /* enclosing-scope shadowed local (NULL if none) */
+  int active;             /* lv != NULL && lv->type settled non-nil/void */
+  int outer_box_to_poly;  /* outer_lv is TY_POLY && elem_ty != TY_POLY */
+  int box_to_poly;        /* outer_lv or lv is TY_POLY && elem_ty != TY_POLY */
+  int to_strbuf;          /* elem_ty == TY_STRING && (outer or lv is handle) */
+  int is_oint;            /* numeric elem_ty && lv uses sp_oint/sp_ofloat */
+  int wants_opt;          /* numeric elem_ty && active && (RK_OPT/RK_BOXED/oint) */
+  int str_handle;         /* resolved String handle face for outer_lv ? outer_lv : lv */
+} IterParamBind;
+
+void cplan_iter_param_bind(Compiler *c, int id, int block, int idx,
+                           const char *renamed, TyKind elem_ty,
+                           IterParamBind *out);
+
 /* Whether a Proc#call / () / [] / yield call site `id` has no user override
    on Proc's ancestor chain (Proc, Object, Kernel, BasicObject). */
 int cplan_proc_call_builtin(Compiler *c, int id, const char *nm, const char *wnm);

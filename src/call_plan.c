@@ -40802,13 +40802,12 @@ static IterPlanKind cplan_iter_array_kind(Compiler *c, int id, const char *nm, i
 
 static int cplan_iter_kernel_loop_ok(Compiler *c, int id, const char *nm, const char *wnm) {
   static const int kslots[] = { CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT };
+  if (!cplan_kernel_loop(c, id)) return 0;
   int iec = ie_class_of(c, id);
   if (iec < 0 && ie_rebound_node(c, id)) return 0;
   if (cplan_kernel_owned(c, id, iec, -1) || cplan_kernel_undef_at(c, id, iec, -1))
     return 0;
   if (call_target(c, id, -1, nm, CT_TOP, NULL) >= 0) return 0;
-  KernelFn kf = cplan_kernel_fn(c, id, nm, iec, -1);
-  if (kf == KF_NONE || kf == KF_TOP || kf == KF_MISS || kf == KF_SOME) return 0;
   int sel[64], n = -1;
   if (iec >= 0) {
     int self = cplan_bare_self_at(c, id, iec, -1);
@@ -40828,9 +40827,6 @@ static int cplan_iter_kernel_loop_ok(Compiler *c, int id, const char *nm, const 
     }
   }
   else {
-    /* Unknown/open self set (e.g. top-level def, module, or >64 subclasses):
-       only allow when the whole program neither defines nor undefines `loop`,
-       and the method runs on Object (not a BasicObject blank slate). */
     const Scope *sc = comp_scope_of(c, id);
     if (iec >= 0 || !sc || !sc->name || sc->class_id >= 0 || sc->is_cmethod ||
         cplan_block_self_call(c, id) >= 0)
@@ -41009,6 +41005,96 @@ int cplan_iter(Compiler *c, int id, TyKind recv_ty, int range_node, IterPlan *ou
   else
     out->ret_arr_ty = (rr.kind == RK_PTR && ty_is_array(rr.as_ty)) ? rr.as_ty : TY_UNKNOWN;
   return 1;
+}
+
+int cplan_iter_answers_recv(Compiler *c, int id,
+                            int (*boxed_str_blocked)(Compiler *, const char *)) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, id, "name");
+  IterOp op = iter_op_of_name(name);
+  if (op == ITER_OP_NONE) return 0;
+  switch (op) {
+    case ITER_OP_EACH:
+    case ITER_OP_EACH_PAIR:
+    case ITER_OP_EACH_VALUE:
+    case ITER_OP_EACH_KEY:
+    case ITER_OP_EACH_WITH_INDEX:
+    case ITER_OP_REVERSE_EACH:
+    case ITER_OP_EACH_ENTRY:
+    case ITER_OP_SPLIT:
+      return 1;
+    default:
+      break;
+  }
+  int recv = nt_ref(nt, id, "receiver");
+  if (recv < 0) return 0;
+  int has_blk = nt_ref(nt, id, "block") >= 0;
+  if (op == ITER_OP_EACH_SLICE || op == ITER_OP_EACH_CONS) {
+    if ((nt_kind(nt, recv) == NK_CallNode && nt_str(nt, recv, "enum_recv")) ||
+        repr_of(c, recv).as_ty == TY_RANGE)
+      return 1;
+    return has_blk && ty_is_array(repr_of(c, recv).as_ty);
+  }
+  if (!has_blk) return 0;
+  TyKind rt = repr_of(c, recv).as_ty;
+  switch (op) {
+    case ITER_OP_PERMUTATION:
+    case ITER_OP_COMBINATION:
+    case ITER_OP_REPEATED_PERMUTATION:
+    case ITER_OP_REPEATED_COMBINATION:
+      return ty_is_array(rt);
+    case ITER_OP_CHARS:
+    case ITER_OP_BYTES:
+    case ITER_OP_CODEPOINTS:
+    case ITER_OP_GRAPHEME_CLUSTERS:
+      return rt == TY_POLY && !(boxed_str_blocked && boxed_str_blocked(c, name));
+    case ITER_OP_STEP:
+      return rt == TY_RANGE || rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE ||
+             rt == TY_TIME_RANGE || rt == TY_OBJ_RANGE;
+    case ITER_OP_UPTO:
+      return rt == TY_STRING;
+    default:
+      return 0;
+  }
+}
+
+int cplan_num_iter_answers_recv(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, id, "name");
+  int r = nt_ref(nt, id, "receiver");
+  if (!nm || r < 0) return 0;
+  TyKind rt = repr_of(c, r).as_ty;
+  if (iter_op_of_name(nm) == ITER_OP_STEP)
+    return rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL || rt == TY_BIGINT ||
+           rt == TY_RANGE;
+  return rt == TY_INT && is_int_step(nm);
+}
+
+void cplan_iter_param_bind(Compiler *c, int id, int block, int idx,
+                           const char *renamed, TyKind elem_ty,
+                           IterParamBind *out) {
+  memset(out, 0, sizeof *out);
+  if (!c || block < 0 || idx < 0) return;
+  const char *orig = block_param_name(c, block, idx);
+  out->orig_name = orig;
+  if (!orig) return;
+  Scope *bs = comp_scope_of(c, block);
+  LocalVar *lv = bs ? scope_local(bs, orig) : NULL;
+  Scope *cs = (id >= 0) ? comp_scope_of(c, id) : NULL;
+  const char *outer_nm = renamed ? renamed : orig;
+  LocalVar *outer_lv = (cs && outer_nm) ? scope_local(cs, outer_nm) : NULL;
+  out->lv = lv;
+  out->outer_lv = outer_lv;
+  Repr r = lv ? repr_of_slot(c, lv) : (Repr){0};
+  Repr orr = outer_lv ? repr_of_slot(c, outer_lv) : (Repr){0};
+  out->active = (lv != NULL && lv->type != TY_UNKNOWN && !ty_is_nil_or_void(lv->type));
+  out->outer_box_to_poly = (outer_lv && outer_lv->type == TY_POLY && elem_ty != TY_POLY) ? 1 : 0;
+  out->box_to_poly = (out->outer_box_to_poly || (lv && lv->type == TY_POLY && elem_ty != TY_POLY)) ? 1 : 0;
+  out->to_strbuf = (!out->box_to_poly && elem_ty == TY_STRING && (orr.handle || r.handle)) ? 1 : 0;
+  out->is_oint = ((elem_ty == TY_INT || elem_ty == TY_FLOAT) && lv && slot_is_oint(lv)) ? 1 : 0;
+  out->wants_opt = ((elem_ty == TY_INT || elem_ty == TY_FLOAT) && out->active &&
+                    (r.kind == RK_OPT || r.kind == RK_BOXED || slot_is_oint(lv))) ? 1 : 0;
+  out->str_handle = outer_lv ? orr.handle : r.handle;
 }
 
 int cplan_proc_call_builtin(Compiler *c, int id, const char *nm, const char *wnm) {

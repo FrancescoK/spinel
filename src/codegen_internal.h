@@ -2678,7 +2678,6 @@ int emit_iter_value_expr(Compiler *c, int id, Buf *b);
 void set_enum_walk_result(int tmp);
 /* Is the walk's result temp set_enum_walk_result named still untaken (no walk recorded into it)? */
 int enum_walk_result_pending(void);
-int iter_value_answers_recv(Compiler *c, int id);
 int iter_fwd_proc_to_driver(Compiler *c, int id);
 int fwd_typed_ary_to_driver(Compiler *c, int id);
 void emit_fwd_proc_nil_check(int proc, const char *name, Buf *b);
@@ -4091,7 +4090,6 @@ void emit_with_prelude(Compiler *c, int id, Buf *b, int indent, void (*inner)(Co
 void emit_stmt(Compiler *c, int id, Buf *b, int indent);
 void emit_stmt_tail(Compiler *c, int id, Buf *b, int indent);
 int tail_iter_receiver(Compiler *c, int id);
-int num_iter_answers_recv(Compiler *c, int id);
 void emit_stmt_inner(Compiler *c, int id, Buf *b, int indent);
 int emit_ver_cell_cls_write(Compiler *c, int id, Buf *b, int indent);  /* 1 when handled: the write was emitted under its class test, or emits nothing in another class's copy of the method */
 void emit_stmt_tail_inner(Compiler *c, int id, Buf *b, int indent);

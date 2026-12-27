@@ -1302,14 +1302,9 @@ int lower_iter_call(LirBuild *b, int id, int rv, int range_node,
   if (is_array && ip.kind != IP_ARRAY_EACH_INDEX) {
     TyKind et = ty_array_elem(recv_ty);
     int is_opt_arr = (recv_ty == TY_INT_ARRAY || recv_ty == TY_FLOAT_ARRAY);
-    int p0_wants_opt = 0;
-    if (elem_pname) {
-      LocalVar *plv = scope_local(b->scope, elem_pname);
-      if (plv && plv->type != TY_UNKNOWN && !ty_is_nil_or_void(plv->type)) {
-        Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
-        if (pr.kind == RK_OPT || pr.kind == RK_BOXED) p0_wants_opt = 1;
-      }
-    }
+    IterParamBind pb_el;
+    cplan_iter_param_bind(b->c, id, blk, is_reduce ? 1 : 0, NULL, et, &pb_el);
+    int p0_wants_opt = elem_pname ? pb_el.wants_opt : 0;
     if (is_opt_arr && (p0_wants_opt || (is_filter && out_v >= 0))) {
       Repr orr = lir_opt_repr(b->c, et);
       elem_push = lir_new_val(b->fn, orr);
