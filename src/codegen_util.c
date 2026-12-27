@@ -2592,7 +2592,7 @@ void emit_array_push_call(Buf *b, ArrayPushPlan p, const char *recv, const char 
     fprintf(stderr, "spinel: ptr_array push does not support AP_CHECK\n");
     abort();
   }
-  const char *k = repr_array_cname(p.array);
+  const char *k = array_iter_kind(p.array);
   int opt = p.input == AP_OPTIONAL ||
             ((p.input == AP_CHECK || p.input == AP_UNRESOLVED) && ty_is_int_or_float(p.element));
   emit_elem_entry(b, 0, p.array, k, "push", opt ? "_nilable" : "");

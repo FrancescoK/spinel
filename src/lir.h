@@ -240,7 +240,8 @@ typedef enum {
   LIR_RT_ARG_INT_ARRAY,   /* RK_PTR TY_INT_ARRAY */
   LIR_RT_ARG_POLY_ARRAY,  /* RK_PTR TY_POLY_ARRAY */
   LIR_RT_ARG_STR_ARRAY,   /* RK_PTR TY_STR_ARRAY */
-  LIR_RT_ARG_OINT         /* RK_OPT TY_INT */
+  LIR_RT_ARG_OINT,        /* RK_OPT TY_INT */
+  LIR_RT_ARG_BOOL         /* RK_SCALAR TY_BOOL */
 } LirRtType;
 
 typedef enum {
@@ -272,6 +273,9 @@ typedef enum {
   LIR_RT_FLO_DOMAIN_CK,     /* void = sp_poly_flo_domain_ck(float) */
   LIR_RT_FLOAT_FIT_I,       /* int = sp_float_fit_i(float) */
   LIR_RT_EXC_RESULT,        /* boxed = sp_poly_exc_result(boxed) (StopIteration#result) */
+  LIR_RT_IS_CLASS_VAL,      /* bool = (boxed.tag == SP_TAG_CLASS) */
+  LIR_RT_CLASS_VAL_ID,      /* int = class_val_id(boxed) (handles SP_CLASS_BY_NAME + sp_rtclass_site) */
+  LIR_RT_BUILTIN_HASH_AREF1,/* boxed = sp_builtin_class_aref('H', 1, (sp_RbVal[]){boxed}) */
   LIR_RT_COUNT
 } LirRtOp;
 

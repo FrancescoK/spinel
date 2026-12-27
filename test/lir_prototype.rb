@@ -4739,8 +4739,11 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   File.write(v612rcsrc, v612_rev_c_fixture)
   v612rctrace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v612rcsrc, "-o", v612rcc, err: [:child, :out]], &:read)
 
-  v612_rev_guards_ok = %w[v612_r_attr_idx idx v612_r_arr_cls v612_r_def_local v612_r_nil_attr].all? do |m|
-    v612rtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
+  # In v6.20, class-valued boxed `[]` (Array.[]) lowers natively in v612_r_attr_idx,
+  # idx, and v612_r_arr_cls; keep the runtime behavioral check for all of v612_rev
+  # and the legacy-decline check for top-level def ~/[] and shadowed &blk.
+  v612_rev_guards_ok = %w[v612_r_attr_idx idx v612_r_arr_cls].all? do |m|
+    v612rtrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
   end && %w[v612_r_top_tilde v612_r_top_idx v612_r_shad_get].all? do |m|
     v612rctrace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=legacy") }
   end
@@ -6222,4 +6225,323 @@ Dir.mktmpdir("spinel_lir_") do |dir|
   puts "v619_guard_gc2_cruby_match=#{v619gout == v619ggc2 && v619gout == v619gcruby && v619aout == v619agc2 && v619aout == v619acruby}"
   puts v619gout
   puts v619aout
+
+  # v6.20: Class-valued boxed `[]` (Array.[], Hash.[], plain/rest-only user `def self.[]`,
+  # Hash.new{} dproc + user #hash/#eql? on CPI_SYM/CPI_POLY_KEY, unused Hash subclass precision)
+  v620_fixture = <<~'RUBY'
+    class Array
+      def v620_noop = 1
+    end
+    class V620UnusedHash < Hash
+    end
+    class V620Other
+      def my_cls = self.class.name
+    end
+    class V620Bag
+      def initialize(items) = (@items = items)
+      def items = @items
+      def self.[](*ary) = new(ary)
+    end
+    class V620Base
+      def self.[](x) = [self.name, x]
+    end
+    class V620Sub < V620Base
+    end
+    class V620Key
+      def initialize(k) = (@k = k)
+      def k = @k
+      def hash = (@k * 31)
+      def eql?(other) = (other.is_a?(V620Key) && @k == other.k)
+      def to_s = "K#{@k}"
+    end
+
+    $v620_log = []
+    def v620_bump(tag, v)
+      $v620_log << tag
+      v
+    end
+
+    def v620_idx_int(x, i)
+      x[i]
+    end
+
+    def v620_idx_poly(x, k)
+      x[k]
+    end
+
+    def v620_idx_sym(x)
+      x[:hit]
+    end
+
+    def v620_idx_ord(x, i)
+      x[v620_bump(:arg, i)]
+    end
+
+    class V620Reg
+      def initialize(v) = (@v = v)
+      def bit(i) = @v[i]
+      def bit_poly(k) = @v[k]
+    end
+
+    def v620_cls_of(o) = o.class
+
+    uh = V620UnusedHash.new
+    uh_match = (V620UnusedHash === uh)
+    cls_str = V620Other.new.my_cls
+
+    # Exercise Array, Hash, Set-style rest self.[], plain/inherited self.[],
+    # SP_CLASS_BY_NAME boxed user o.class, plus non-Class Integer/String/Array/Hash/dproc/user-hash-key receivers.
+    h_src = { a: 1, b: 2 }
+    h_dproc = Hash.new { |h, k| "#{k}!" }
+    h_ukey = { V620Key.new(7) => :found_ukey }
+    h_int_err = begin; v620_idx_int(Hash, 1); rescue ArgumentError; :odd_ae; end
+    ord_ok = v620_idx_ord([10, 20], 1)
+    int_nme = begin
+      v620_idx_ord(Integer, 9)
+    rescue NoMethodError => e
+      [e.name, e.args]
+    end
+    bag_by_name = v620_cls_of([V620Bag.new([]), 1][0])
+    p [:v620_cls, v620_idx_int(Array, 42), v620_idx_poly(Array, "hi"),
+       v620_idx_poly(Hash, h_src), v620_idx_poly(Hash, [[:x, 10], [:y, 20]]),
+       h_int_err, v620_idx_int(V620Bag, 77).items, v620_idx_poly(V620Bag, "z").items,
+       v620_idx_int(bag_by_name, 88).items,
+       v620_idx_int(V620Base, 5), v620_idx_int(V620Sub, 6), ord_ok, int_nme, $v620_log]
+    p [:v620_inst, v620_idx_int(0b1010, 1), v620_idx_int(0b1010, 2),
+       v620_idx_int("abcd", 2), v620_idx_int([10, 20, 30], 1),
+       v620_idx_int({ 1 => :one }, 1),
+       v620_idx_poly(0b1010, 3), v620_idx_poly(h_ukey, V620Key.new(7)),
+       v620_idx_poly(h_dproc, :miss), v620_idx_sym(h_dproc), v620_idx_sym({ hit: 99 }),
+       V620Reg.new(0b1100).bit(2), V620Reg.new(0b1100).bit_poly(3),
+       uh_match, cls_str]
+  RUBY
+  v620src = File.join(dir, "v620.rb")
+  v620bin = File.join(dir, "v620")
+  File.write(v620src, v620_fixture)
+  v620trace = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620src, "-o", v620bin, err: [:child, :out]], &:read)
+  v620_all_lir = %w[v620_idx_int v620_idx_poly v620_idx_sym v620_idx_ord bit bit_poly].all? do |m|
+    v620trace.lines.any? { |l| l.include?("method #{m} ") && l.include?("backend=lir") }
+  end
+  puts "v620_all_lir=#{v620_all_lir}"
+  v620out = IO.popen([v620bin], &:read)
+  v620gc2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [v620bin], &:read)
+  v620cruby = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", v620src], &:read)
+  puts "v620_gc2_cruby_match=#{v620out == v620gc2 && v620out == v620cruby}"
+  puts v620out
+
+  # v6.20 negative soundness guards (each must decline LIR and match CRuby)
+  v620_g_hsub_src = File.join(dir, "v620_g_hsub.rb")
+  v620_g_hsub_bin = File.join(dir, "v620_g_hsub")
+  File.write(v620_g_hsub_src, <<~'RUBY')
+    class V620UsedHash < Hash; end
+    def v620_g_hsub(x, a) = x[a]
+    r = v620_g_hsub(V620UsedHash, { a: 1 })
+    p [:v620_gh, r.is_a?(V620UsedHash), r[:a], v620_g_hsub([10, 20], 1)]
+  RUBY
+  v620_g_hsub_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_hsub_src, "-o", v620_g_hsub_bin, err: [:child, :out]], &:read)
+
+  v620_g_struct_src = File.join(dir, "v620_g_struct.rb")
+  v620_g_struct_bin = File.join(dir, "v620_g_struct")
+  File.write(v620_g_struct_src, <<~'RUBY')
+    V620S = Struct.new(:x)
+    def v620_g_struct(c, a) = c[a]
+    p [:v620_gs, v620_g_struct(V620S, 7).x, v620_g_struct([5, 6], 1)]
+  RUBY
+  v620_g_struct_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_struct_src, "-o", v620_g_struct_bin, err: [:child, :out]], &:read)
+
+  v620_g_dir_src = File.join(dir, "v620_g_dir.rb")
+  v620_g_dir_c = File.join(dir, "v620_g_dir.c")
+  File.write(v620_g_dir_src, <<~'RUBY')
+    def v620_g_dir(c, a) = c[a]
+    p [:v620_gd, v620_g_dir(Dir, "/nonexistent_v620_dir_xyz_*"), v620_g_dir({ "k" => 3 }, "k")]
+  RUBY
+  v620_g_dir_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_dir_src, "-o", v620_g_dir_c, err: [:child, :out]], &:read)
+
+  v620_g_priv_src = File.join(dir, "v620_g_priv.rb")
+  v620_g_priv_bin = File.join(dir, "v620_g_priv")
+  File.write(v620_g_priv_src, <<~'RUBY')
+    class V620PrivCls
+      def self.[](x) = (x + 1)
+      private_class_method :[]
+    end
+    def v620_g_priv(c, a) = c[a]
+    err = begin; v620_g_priv(V620PrivCls, 1); rescue NoMethodError; :priv_nme; end
+    p [:v620_gp, err, v620_g_priv([10, 20], 1)]
+  RUBY
+  v620_g_priv_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_priv_src, "-o", v620_g_priv_bin, err: [:child, :out]], &:read)
+
+  v620_g_arr_src = File.join(dir, "v620_g_arr.rb")
+  v620_g_arr_c = File.join(dir, "v620_g_arr.c")
+  File.write(v620_g_arr_src, <<~'RUBY')
+    class Array
+      def self.[](x) = [:custom_arr, x]
+    end
+    def v620_g_arr(c, a) = c[a]
+    p [:v620_ga, v620_g_arr(Array, 9), v620_g_arr([10, 20], 1)]
+  RUBY
+  v620_g_arr_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_arr_src, "-o", v620_g_arr_c, err: [:child, :out]], &:read)
+
+  # Adversarial review regressions (Bugs 2-8): Class.new(Base) dynamic self,
+  # Object.[], singleton alias [] new, Warning[:deprecated], Dir.new(".").class,
+  # Hash subclass def self.new = self & included module self.class,
+  # Capturer#== stealing MyHash.new.class, and unboxed param silent coercion.
+  v620_g_dyn_src = File.join(dir, "v620_g_dyn.rb")
+  v620_g_dyn_bin = File.join(dir, "v620_g_dyn")
+  File.write(v620_g_dyn_src, <<~'RUBY')
+    class V620DynBase
+      def self.[](x) = [self, self.name, x]
+    end
+    def v620_make_dyn = Class.new(V620DynBase)
+    def v620_g_dyn(c, x) = c[x]
+    d = v620_make_dyn
+    r = v620_g_dyn(d, 5)
+    p [:v620_gdyn, r[0] == d, r[1], r[2], v620_g_dyn([10, 20], 1)]
+  RUBY
+  v620_g_dyn_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_dyn_src, "-o", v620_g_dyn_bin, err: [:child, :out]], &:read)
+
+  v620_g_obj_src = File.join(dir, "v620_g_obj.rb")
+  v620_g_obj_c = File.join(dir, "v620_g_obj.c")
+  File.write(v620_g_obj_src, <<~'RUBY')
+    class Object; def self.[](x) = [:obj, x]; end
+    def v620_g_obj(c, x) = c[x]
+    p [v620_g_obj(Integer, 1), v620_g_obj([10, 20], 1)]
+  RUBY
+  v620_g_obj_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_obj_src, "-o", v620_g_obj_c, err: [:child, :out]], &:read)
+
+  v620_g_alias_src = File.join(dir, "v620_g_alias.rb")
+  v620_g_alias_c = File.join(dir, "v620_g_alias.c")
+  File.write(v620_g_alias_src, <<~'RUBY')
+    class << Array; alias [] new; end
+    def v620_g_alias(c, x) = c[x]
+    p [v620_g_alias(Array, 3), v620_g_alias([10, 20], 1)]
+  RUBY
+  v620_g_alias_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_alias_src, "-o", v620_g_alias_c, err: [:child, :out]], &:read)
+
+  v620_g_warn_src = File.join(dir, "v620_g_warn.rb")
+  v620_g_warn_bin = File.join(dir, "v620_g_warn")
+  File.write(v620_g_warn_src, <<~'RUBY')
+    def v620_g_warn(c, k) = c[k]
+    p [:v620_gwarn, v620_g_warn(Warning, :deprecated), v620_g_warn([10, 20], 1)]
+  RUBY
+  v620_g_warn_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_warn_src, "-o", v620_g_warn_bin, err: [:child, :out]], &:read)
+
+  v620_g_warnself_src = File.join(dir, "v620_g_warnself.rb")
+  v620_g_warnself_bin = File.join(dir, "v620_g_warnself")
+  File.write(v620_g_warnself_src, <<~'RUBY')
+    module Warning
+      $v620_wself = self
+    end
+    def v620_g_warnself(c, k) = c[k]
+    p [:v620_gws, v620_g_warnself(Array, 1), v620_g_warnself($v620_wself, :deprecated), v620_g_warnself([10, 20], 1)]
+  RUBY
+  v620_g_warnself_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_warnself_src, "-o", v620_g_warnself_bin, err: [:child, :out]], &:read)
+
+  v620_g_dircls_src = File.join(dir, "v620_g_dircls.rb")
+  v620_g_dircls_c = File.join(dir, "v620_g_dircls.c")
+  File.write(v620_g_dircls_src, <<~'RUBY')
+    def v620_g_dircls(c, a) = c[a]
+    p [v620_g_dircls(Array, 1), v620_g_dircls(Dir.new(".").class, "/nonexistent_v620_*")]
+  RUBY
+  v620_g_dircls_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_dircls_src, "-o", v620_g_dircls_c, err: [:child, :out]], &:read)
+
+  v620_g_selfcm_src = File.join(dir, "v620_g_selfcm.rb")
+  v620_g_selfcm_bin = File.join(dir, "v620_g_selfcm")
+  File.write(v620_g_selfcm_src, <<~'RUBY')
+    class V620SelfHash < Hash
+      def self.new = self
+    end
+    def v620_g_selfcm(c, a) = c[a]
+    r = v620_g_selfcm(V620SelfHash.new, { a: 1 })
+    p [:v620_gscm, r.is_a?(V620SelfHash), r[:a], v620_g_selfcm([10, 20], 1)]
+  RUBY
+  v620_g_selfcm_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_selfcm_src, "-o", v620_g_selfcm_bin, err: [:child, :out]], &:read)
+
+  v620_g_modcls_src = File.join(dir, "v620_g_modcls.rb")
+  v620_g_modcls_bin = File.join(dir, "v620_g_modcls")
+  File.write(v620_g_modcls_src, <<~'RUBY')
+    module V620ClsMod
+      def leak_cls = self.class
+    end
+    class V620ModHash < Hash
+      include V620ClsMod
+    end
+    def v620_g_modcls(c, a) = c[a]
+    r = v620_g_modcls(V620ModHash.new.leak_cls, { a: 2 })
+    p [:v620_gmcls, r.is_a?(V620ModHash), r[:a], v620_g_modcls([10, 20], 1)]
+  RUBY
+  v620_g_modcls_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_modcls_src, "-o", v620_g_modcls_bin, err: [:child, :out]], &:read)
+
+  v620_g_cap_src = File.join(dir, "v620_g_cap.rb")
+  v620_g_cap_c = File.join(dir, "v620_g_cap.c")
+  File.write(v620_g_cap_src, <<~'RUBY')
+    class V620Capturer
+      def initialize = (@stolen = nil)
+      def stolen = @stolen
+      def ==(other)
+        @stolen = other
+        false
+      end
+    end
+    class V620CapHash < Hash; end
+    cap = V620Capturer.new
+    eq = (cap == V620CapHash.new.class)
+    def v620_g_cap(c, a) = c[a]
+    r = v620_g_cap(cap.stolen, { a: 3 })
+    p [:v620_gcap, eq, r.is_a?(V620CapHash), r[:a], v620_g_cap(Array, 9), v620_g_cap([10, 20], 1)]
+  RUBY
+  v620_g_cap_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "-c", v620_g_cap_src, "-o", v620_g_cap_c, err: [:child, :out]], &:read)
+
+  v620_g_coerce_src = File.join(dir, "v620_g_coerce.rb")
+  v620_g_coerce_bin = File.join(dir, "v620_g_coerce")
+  File.write(v620_g_coerce_src, <<~'RUBY')
+    class V620FltCls
+      #: (Float) -> Array[untyped]
+      def self.[](x) = [x, x.class.name]
+    end
+    def v620_g_coerce(c, i) = c[i]
+    # V620FltCls is a class value reaching v620_g_coerce while its parameter stays
+    # unboxed Float: LIR must decline rather than silently coercing TY_INT -> TY_FLOAT.
+    flt_or_arr = ARGV.size > 99 ? V620FltCls : Array
+    p [:v620_gco, V620FltCls[1.5], v620_g_coerce([10, 20], 1), v620_g_coerce(flt_or_arr, 5)]
+  RUBY
+  v620_g_coerce_tr = IO.popen(["bin/spinel", "--lir", "--lir-trace", "--check-lir-effects", v620_g_coerce_src, "-o", v620_g_coerce_bin, err: [:child, :out]], &:read)
+
+  v620_guards_ok =
+    v620_g_hsub_tr.lines.any? { |l| l.include?("method v620_g_hsub ") && l.include?("backend=legacy") } &&
+    v620_g_struct_tr.lines.any? { |l| l.include?("method v620_g_struct ") && l.include?("backend=legacy") } &&
+    v620_g_dir_tr.lines.any? { |l| l.include?("method v620_g_dir ") && l.include?("backend=legacy") } &&
+    v620_g_priv_tr.lines.any? { |l| l.include?("method v620_g_priv ") && l.include?("backend=legacy") } &&
+    v620_g_arr_tr.lines.any? { |l| l.include?("method v620_g_arr ") && l.include?("backend=legacy") } &&
+    v620_g_dyn_tr.lines.any? { |l| l.include?("method v620_g_dyn ") && l.include?("backend=legacy") } &&
+    v620_g_obj_tr.lines.any? { |l| l.include?("method v620_g_obj ") && l.include?("backend=legacy") } &&
+    v620_g_alias_tr.lines.any? { |l| l.include?("method v620_g_alias ") && l.include?("backend=legacy") } &&
+    v620_g_warn_tr.lines.any? { |l| l.include?("method v620_g_warn ") && l.include?("backend=legacy") } &&
+    v620_g_warnself_tr.lines.any? { |l| l.include?("method v620_g_warnself ") && l.include?("backend=legacy") } &&
+    v620_g_dircls_tr.lines.any? { |l| l.include?("method v620_g_dircls ") && l.include?("backend=legacy") } &&
+    v620_g_selfcm_tr.lines.any? { |l| l.include?("method v620_g_selfcm ") && l.include?("backend=legacy") } &&
+    v620_g_modcls_tr.lines.any? { |l| l.include?("method v620_g_modcls ") && l.include?("backend=legacy") } &&
+    v620_g_cap_tr.lines.any? { |l| l.include?("method v620_g_cap ") && l.include?("backend=legacy") } &&
+    v620_g_coerce_tr.lines.any? { |l| l.include?("method v620_g_coerce ") && l.include?("backend=legacy") }
+  puts "v620_guards_ok=#{v620_guards_ok}"
+  v620_g_pairs = [
+    [v620_g_hsub_src, v620_g_hsub_bin],
+    [v620_g_struct_src, v620_g_struct_bin],
+    [v620_g_priv_src, v620_g_priv_bin],
+    [v620_g_dyn_src, v620_g_dyn_bin],
+    [v620_g_warn_src, v620_g_warn_bin],
+    [v620_g_warnself_src, v620_g_warnself_bin],
+    [v620_g_selfcm_src, v620_g_selfcm_bin],
+    [v620_g_modcls_src, v620_g_modcls_bin],
+    [v620_g_coerce_src, v620_g_coerce_bin],
+  ]
+  v620_g_outs = []
+  v620_g_match = v620_g_pairs.all? do |src, bin|
+    o = IO.popen([bin], &:read)
+    g2 = IO.popen({ "SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1" }, [bin], &:read)
+    cr = IO.popen([RbConfig.ruby, "--enable=frozen-string-literal", src], &:read)
+    v620_g_outs << o
+    o == g2 && o == cr
+  end
+  puts "v620_guard_gc2_cruby_match=#{v620_g_match}"
+  v620_g_outs.each { |o| puts o }
 end

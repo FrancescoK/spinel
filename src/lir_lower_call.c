@@ -393,9 +393,8 @@ static int lower_rt_call(LirBuild *b, LirRtOp op, int dst, int a, int b_op, int 
   return dst;
 }
 
-static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, CplanPolyIndexKind pk) {
-  int iv = lower_val(b, av[0]);
-  if (b->failed || lir_terminated(b)) return -1;
+static int lower_poly_index_inst(LirBuild *b, int id, int rv, const int *av,
+                                 int iv, CplanPolyIndexKind pk) {
   Repr ir = b->fn->vals[iv].repr;
   Repr poly_r = repr_storage(b->c, TY_POLY);
   if (pk == CPI_SYM) {
@@ -468,6 +467,148 @@ static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av, Cpl
               : (pk == CPI_OINT) ? LIR_RT_POLY_IDX_OINT
               : (pk == CPI_ARR_AON) ? LIR_RT_POLY_ARR_GET_AON : LIR_RT_POLY_ARR_GET_HASH;
   return lower_rt_call(b, rop, lir_new_val(b->fn, res_r), rv, iv, -1, id);
+}
+
+static int lower_poly_index_call(LirBuild *b, int id, int rv, const int *av,
+                                 CplanPolyIndexKind pk, const CplanPolyIndexClass *cls) {
+  /* Validate all user class-method arms before lowering any operands. */
+  if (cls && cls->active) {
+    for (int i = 0; i < cls->n; i++) {
+      Scope *cal = &b->c->scopes[cls->arms[i].mi];
+      ScopeAbi cabi = repr_scope_abi(b->c, cls->arms[i].mi);
+      if (!cabi.ret_void && !lir_supported_repr(b->c, lir_val_repr(cabi.ret)))
+        return lir_fail(b, "poly-idx-cls-ret");
+      LocalVar *plv = cal->pnames[0] ? scope_local(cal, cal->pnames[0]) : NULL;
+      if (!plv || !lir_supported_repr(b->c, lir_val_repr(repr_of_slot(b->c, plv))))
+        return lir_fail(b, "poly-idx-cls-param");
+    }
+  }
+  int iv = lower_val(b, av[0]);
+  if (b->failed || lir_terminated(b)) return -1;
+  if (!cls || !cls->active)
+    return lower_poly_index_inst(b, id, rv, av, iv, pk);
+
+  Repr poly_r = repr_storage(b->c, TY_POLY);
+  int is_cls = lower_rt_call(b, LIR_RT_IS_CLASS_VAL, lir_new_val_ty(b, TY_BOOL), rv, -1, -1, id);
+  int cls_bb = lir_add_block(b);
+  int inst_bb = lir_add_block(b);
+  int join_bb = lir_add_block(b);
+  int join_res = lir_block_add_param(b->fn, join_bb, poly_r);
+  lir_set_branch(b, is_cls, cls_bb, inst_bb, id);
+
+  /* Hot non-Class path: direct existing sp_poly_* helper. */
+  b->cur_bb = inst_bb;
+  int inst_v = lower_poly_index_inst(b, id, rv, av, iv, pk);
+  if (b->failed) return -1;
+  if (!lir_terminated(b)) {
+    inst_v = lower_coerce(b, inst_v, poly_r, id);
+    if (b->failed) return -1;
+    lir_set_jmp(b, join_bb, &inst_v, 1, id);
+  }
+
+  /* Cold SP_TAG_CLASS path: switch on resolved class id over Array, Hash,
+     user def self.[], and default NoMethodError("[]", rv, [boxed_arg]). */
+  b->cur_bb = cls_bb;
+  int boxed_arg = lower_coerce(b, iv, poly_r, av[0]);
+  if (b->failed) return -1;
+  int cid_v = lower_rt_call(b, LIR_RT_CLASS_VAL_ID, lir_new_val_ty(b, TY_INT), rv, -1, -1, id);
+
+  int arr_bb = lir_add_block(b);
+  int hash_bb = lir_add_block(b);
+  int def_bb = lir_add_block(b);
+  int ncases = 2 + (cls->array_bcls != 0) + (cls->hash_bcls != 0) + cls->n;
+  LirSwitchCase *cases = sp_xcalloc((size_t)ncases, sizeof(LirSwitchCase));
+  int ci = 0;
+  cases[ci++].key = cls->array_cid; cases[ci - 1].edge.target = arr_bb;
+  if (cls->array_bcls != 0) {
+    cases[ci++].key = cls->array_bcls; cases[ci - 1].edge.target = arr_bb;
+  }
+  cases[ci++].key = cls->hash_cid; cases[ci - 1].edge.target = hash_bb;
+  if (cls->hash_bcls != 0) {
+    cases[ci++].key = cls->hash_bcls; cases[ci - 1].edge.target = hash_bb;
+  }
+  int *arm_bbs = cls->n > 0 ? sp_xmalloc(sizeof(int) * (size_t)cls->n) : NULL;
+  for (int i = 0; i < cls->n; i++) {
+    arm_bbs[i] = lir_add_block(b);
+    cases[ci].key = cls->arms[i].cid;
+    cases[ci].edge.target = arm_bbs[i];
+    ci++;
+  }
+  LirTerm *st = &b->fn->blocks[cls_bb].term;
+  st->kind = LIR_TERM_SWITCH;
+  st->cond = cid_v;
+  st->edge.target = def_bb;
+  st->cases = cases;
+  st->ncases = ci;
+  st->node = id;
+
+  /* Array.[](arg) -> [arg] */
+  b->cur_bb = arr_bb;
+  Repr pa_r = repr_storage(b->c, TY_POLY_ARRAY);
+  int pa = lir_new_val(b->fn, pa_r);
+  b->fn->vals[pa].non_null = 1;
+  LirInst *al = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_ALLOC, pa, id);
+  al->u.alloc.ty = TY_POLY_ARRAY; al->u.alloc.cap = 1;
+  LirInst *ps = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_PUSH, -1, id);
+  ps->a = pa; ps->b = boxed_arg; ps->u.nil_msg = NULL;
+  int arr_res = lower_coerce(b, pa, poly_r, id);
+  if (b->failed) { free(arm_bbs); return -1; }
+  lir_set_jmp(b, join_bb, &arr_res, 1, id);
+
+  /* Hash.[](arg) -> sp_builtin_class_aref('H', 1, (sp_RbVal[]){arg}) */
+  b->cur_bb = hash_bb;
+  int hash_res = lower_rt_call(b, LIR_RT_BUILTIN_HASH_AREF1, lir_new_val(b->fn, poly_r),
+                               boxed_arg, -1, -1, id);
+  lir_set_jmp(b, join_bb, &hash_res, 1, id);
+
+  /* User def self.[] arms (e.g. Set.[] / plain 1-arg def self.[]) */
+  for (int i = 0; i < cls->n; i++) {
+    b->cur_bb = arm_bbs[i];
+    int mi = cls->arms[i].mi;
+    Scope *cal = &b->c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(b->c, mi);
+    int call_arg;
+    if (cls->arms[i].is_rest) {
+      int ra = lir_new_val(b->fn, pa_r);
+      b->fn->vals[ra].non_null = 1;
+      LirInst *ral = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_ALLOC, ra, id);
+      ral->u.alloc.ty = TY_POLY_ARRAY; ral->u.alloc.cap = 1;
+      LirInst *rps = lir_emit(b->fn, b->cur_bb, LIR_ARRAY_PUSH, -1, id);
+      rps->a = ra; rps->b = boxed_arg; rps->u.nil_msg = NULL;
+      call_arg = ra;
+    }
+    else {
+      LocalVar *plv = scope_local(cal, cal->pnames[0]);
+      Repr pr = lir_val_repr(repr_of_slot(b->c, plv));
+      call_arg = lower_coerce(b, iv, pr, av[0]);
+      if (b->failed) { free(arm_bbs); return -1; }
+    }
+    int cdest = cabi.ret_void ? -1 : lir_new_val(b->fn, lir_val_repr(cabi.ret));
+    LirInst *ci_in = lir_emit(b->fn, b->cur_bb, LIR_CALL_DIRECT, cdest, id);
+    ci_in->u.call.callee_id = lir_snapshot_callee(b, mi, cls->arms[i].cid);
+    ci_in->nargs = 1;
+    ci_in->args = sp_xmalloc(sizeof(int));
+    ci_in->args[0] = call_arg;
+    int arm_v = cabi.ret_void ? lower_const_nil_as(b, poly_r, id)
+                              : lower_coerce(b, cdest, poly_r, id);
+    if (b->failed) { free(arm_bbs); return -1; }
+    lir_set_jmp(b, join_bb, &arm_v, 1, id);
+  }
+  free(arm_bbs);
+
+  /* Default: NoMethodError("[]", rv, [boxed_arg]) */
+  b->cur_bb = def_bb;
+  LirTerm *nt = &b->fn->blocks[def_bb].term;
+  nt->kind = LIR_TERM_RAISE_NOMETHOD;
+  nt->ret_val = rv;
+  nt->exc_cls = "[]";
+  nt->args = sp_xmalloc(sizeof(int));
+  nt->args[0] = boxed_arg;
+  nt->nargs = 1;
+  nt->node = id;
+
+  b->cur_bb = join_bb;
+  return join_res;
 }
 
 static int lower_poly_aset_call(LirBuild *b, int id, int rv, const int *av,
@@ -2651,15 +2792,19 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
         }
       }
       CplanPolyIndexKind pk = CPI_NONE;
-      if (cplan_poly_index(b->c, id, &pk))
-        return lower_poly_index_call(b, id, rv, av, pk);
+      CplanPolyIndexClass pcls;
+      if (cplan_poly_index(b->c, id, &pk, &pcls)) {
+        int res = lower_poly_index_call(b, id, rv, av, pk, &pcls);
+        free(pcls.arms);
+        return res;
+      }
     }
     if (cp.via == UC_POLY && rv >= 0 && b->fn->vals[rv].repr.kind == RK_BOXED &&
         ac == 2 && !nt_safe_nav(b->nt, id) && !nt_str(b->nt, id, "vis_enforce") &&
         !nt_str(b->nt, id, "send_blind")) {
       CplanPolyIndexKind pk = CPI_NONE;
-      if (cplan_poly_index(b->c, id, &pk))
-        return lower_poly_index_call(b, id, rv, av, pk);
+      if (cplan_poly_index(b->c, id, &pk, NULL))
+        return lower_poly_index_call(b, id, rv, av, pk, NULL);
       CplanPolyAset pa;
       if (cplan_poly_aset(b->c, id, &pa))
         return lower_poly_aset_call(b, id, rv, av, &pa, want_val);
@@ -3223,8 +3368,12 @@ int lower_call_core(LirBuild *b, int id, int rv, const char *nm,
   /* 4d. Boxed TY_POLY 1-arg or 2-arg index read / 2-arg index write via Layer 1. */
   if (rr.kind == RK_BOXED && (ac == 1 || ac == 2)) {
     CplanPolyIndexKind pk = CPI_NONE;
-    if (cplan_poly_index(b->c, id, &pk))
-      return lower_poly_index_call(b, id, rv, av, pk);
+    CplanPolyIndexClass pcls;
+    if (cplan_poly_index(b->c, id, &pk, ac == 1 ? &pcls : NULL)) {
+      int res = lower_poly_index_call(b, id, rv, av, pk, ac == 1 ? &pcls : NULL);
+      if (ac == 1) free(pcls.arms);
+      return res;
+    }
     CplanPolyAset pa;
     if (ac == 2 && cplan_poly_aset(b->c, id, &pa))
       return lower_poly_aset_call(b, id, rv, av, &pa, want_val);

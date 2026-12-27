@@ -749,6 +749,27 @@ static void emit_lir_rt_call(const LirEmitCtx *ec, const LirInst *in, const char
                ra, in->u.rt_op == LIR_RT_P_POLY_FLUSH ? " fflush(stdout);" : "");
     return;
   }
+  if (in->u.rt_op == LIR_RT_IS_CLASS_VAL) {
+    buf_printf(b, "{ sp_RbVal _cv = %s; %s = (_cv.tag == SP_TAG_CLASS); }\n", ra, rd);
+    return;
+  }
+  if (in->u.rt_op == LIR_RT_CLASS_VAL_ID) {
+    buf_printf(b, "{ sp_RbVal _cv = %s; if (_cv.cls_id == SP_CLASS_BY_NAME) { "
+                  "sp_int _cid = _cv.v.s ? (sp_int)sp_builtin_class_id_of(_cv.v.s) : (sp_int)-1; ",
+               ra);
+    if (g_cgp.emit_class_names && ec->c->nclasses > 0) {
+      buf_printf(b, "if (_cid == -1 && _cv.v.s) { for (sp_int _j = 0; _j < %d; _j++) { "
+                    "const char *_s = sp_class_to_s((sp_Class){_j, NULL}); "
+                    "if (_s && _s[0] && !strcmp(_s, _cv.v.s)) { _cid = _j; break; } } } ",
+                 ec->c->nclasses);
+    }
+    buf_printf(b, "%s = _cid; } else { %s = sp_rtclass_site(_cv.cls_id); } }\n", rd, rd);
+    return;
+  }
+  if (in->u.rt_op == LIR_RT_BUILTIN_HASH_AREF1) {
+    buf_printf(b, "%s = sp_builtin_class_aref('H', 1, (sp_RbVal[]){%s});\n", rd, ra);
+    return;
+  }
   if (in->dst >= 0) buf_printf(b, "%s = ", rd);
   buf_printf(b, "%s(", sp->c_fn);
   for (int i = 0; i < sp->nargs; i++) {

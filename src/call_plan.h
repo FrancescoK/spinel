@@ -4620,7 +4620,23 @@ typedef enum {
   CPI_SYM,       /* sp_poly_get_sym(recv, sym) -> RK_BOXED */
   CPI_POLY_KEY   /* sp_poly_index_poly(recv, key) -> RK_BOXED */
 } CplanPolyIndexKind;
-int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out);
+typedef struct {
+  int cid;              /* class id for SP_TAG_CLASS switch */
+  int mi;               /* target class-method scope id */
+  unsigned char is_rest;/* 1 => single `*args` rest param (sp_PolyArray *); 0 => plain 1-arg */
+} CplanPolyIndexClassArm;
+
+typedef struct {
+  unsigned char active; /* 1 => recv may hold a Class value; emit cold SP_TAG_CLASS switch */
+  int array_cid;        /* Array class id (reopen index or builtin id) */
+  int array_bcls;       /* builtin Array id if array_cid is a reopen index, else 0 */
+  int hash_cid;         /* Hash class id (reopen index or builtin id) */
+  int hash_bcls;        /* builtin Hash id if hash_cid is a reopen index, else 0 */
+  CplanPolyIndexClassArm *arms; /* caller frees */
+  int n;
+} CplanPolyIndexClass;
+
+int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out, CplanPolyIndexClass *cls_out);
 
 typedef enum {
   CPAS_NONE = 0,

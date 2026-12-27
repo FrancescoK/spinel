@@ -554,3 +554,18 @@ v619_guards_ok=true
 v619_guard_gc2_cruby_match=true
 [:v619_guard, :pub, :priv_nme, :arrsub, :plain, :class_ring, :singleton_ring, true, true, false, 15, 99]
 [:v619_adv, 1, :right_ne, 1, 2, 12, 7, 6, 105]
+v620_all_lir=true
+v620_gc2_cruby_match=true
+[:v620_cls, [42], ["hi"], {a: 1, b: 2}, {x: 10, y: 20}, :odd_ae, [77], ["z"], [88], ["V620Base", 5], ["V620Sub", 6], 20, [:[], [9]], [:arg, :arg]]
+[:v620_inst, 1, 0, "c", 20, :one, 1, :found_ukey, "miss!", "hit!", 99, 1, 1, true, "V620Other"]
+v620_guards_ok=true
+v620_guard_gc2_cruby_match=true
+[:v620_gh, true, 1, 20]
+[:v620_gs, 7, 6]
+[:v620_gp, :priv_nme, 20]
+[:v620_gdyn, true, nil, 5, 20]
+[:v620_gwarn, false, 20]
+[:v620_gws, [1], false, 20]
+[:v620_gscm, true, 1, 20]
+[:v620_gmcls, true, 2, 20]
+[:v620_gco, [1.5, "Float"], 20, [5]]

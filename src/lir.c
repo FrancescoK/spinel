@@ -421,6 +421,18 @@ static const LirRtOpSpec lir_rt_ops[LIR_RT_COUNT] = {
   [LIR_RT_EXC_RESULT] = {
     "exc_result", "sp_poly_exc_result", 1, { LIR_RT_ARG_BOXED }, LIR_RT_ARG_BOXED, 0,
     0, 0, 0, 1, 0, 0
+  },
+  [LIR_RT_IS_CLASS_VAL] = {
+    "is_class_val", NULL, 1, { LIR_RT_ARG_BOXED }, LIR_RT_ARG_BOOL, 0,
+    0, 0, 0, 1, 0, 0
+  },
+  [LIR_RT_CLASS_VAL_ID] = {
+    "class_val_id", NULL, 1, { LIR_RT_ARG_BOXED }, LIR_RT_ARG_INT, 0,
+    1, 0, LIR_PROT_A, 1, 0, 0
+  },
+  [LIR_RT_BUILTIN_HASH_AREF1] = {
+    "builtin_hash_aref1", NULL, 1, { LIR_RT_ARG_BOXED }, LIR_RT_ARG_BOXED, 0,
+    1, 1, LIR_PROT_A, 1, 1, 1
   }
 };
 
@@ -441,6 +453,7 @@ static int lir_rt_type_ok(const LirVal *v, LirRtType t) {
     case LIR_RT_ARG_POLY_ARRAY: return v->repr.kind == RK_PTR && v->repr.as_ty == TY_POLY_ARRAY;
     case LIR_RT_ARG_STR_ARRAY:  return v->repr.kind == RK_PTR && v->repr.as_ty == TY_STR_ARRAY;
     case LIR_RT_ARG_OINT:       return v->repr.kind == RK_OPT && v->repr.as_ty == TY_INT;
+    case LIR_RT_ARG_BOOL:       return v->repr.kind == RK_SCALAR && v->repr.as_ty == TY_BOOL;
     default:                    return 0;
   }
 }
@@ -6130,6 +6143,66 @@ static int lir_self_test_part4(void) {
     as->a = vfa;
     if (!lir_verify(f)) {
       fprintf(stderr, "lir-verify-self-test: FAIL (#38g FloatArray LIR_ARRAY_SET accepted boxed elem)\n");
+      fails++;
+    }
+    lir_func_free(f);
+  }
+  /* #39: v6.20 LIR_RT_IS_CLASS_VAL, LIR_RT_CLASS_VAL_ID, LIR_RT_BUILTIN_HASH_AREF1 contracts. */
+  {
+    Repr r_int  = { .ty = TY_INT,  .as_ty = TY_INT,  .kind = RK_SCALAR };
+    Repr r_bool = { .ty = TY_BOOL, .as_ty = TY_BOOL, .kind = RK_SCALAR };
+    Repr r_poly = { .ty = TY_POLY, .as_ty = TY_POLY, .kind = RK_BOXED, .may_nil = 1 };
+    ScopeAbi abi;
+    memset(&abi, 0, sizeof abi);
+    abi.ret = r_poly;
+    LirFunc *f = lir_func_new(NULL, abi, 0);
+    int b0 = lir_new_block(f);
+    int vp = lir_new_val(f, r_poly);
+    int vi = lir_new_val(f, r_int);
+    int vb = lir_new_val(f, r_bool);
+    int vc = lir_new_val(f, r_int);
+    int vh = lir_new_val(f, r_poly);
+    lir_emit(f, b0, LIR_CONST_NIL, vp, 0);
+    lir_emit(f, b0, LIR_CONST_INT, vi, 0)->u.i = 1;
+    LirInst *ic = lir_emit(f, b0, LIR_RT_CALL, vb, 0);
+    ic->u.rt_op = LIR_RT_IS_CLASS_VAL; ic->a = vp;
+    LirInst *id_i = lir_emit(f, b0, LIR_RT_CALL, vc, 0);
+    id_i->u.rt_op = LIR_RT_CLASS_VAL_ID; id_i->a = vp;
+    LirInst *ih = lir_emit(f, b0, LIR_RT_CALL, vh, 0);
+    ih->u.rt_op = LIR_RT_BUILTIN_HASH_AREF1; ih->a = vp;
+    f->blocks[b0].term.kind = LIR_TERM_RET;
+    f->blocks[b0].term.ret_val = vh;
+    if (lir_verify(f) != NULL) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#39a valid v6.20 RT_CALLs rejected: %s)\n", lir_verify(f));
+      fails++;
+    }
+    LirEffects efc = lir_inst_effects(f, ic);
+    LirEffects efi = lir_inst_effects(f, id_i);
+    LirEffects efh = lir_inst_effects(f, ih);
+    if (efc.may_gc || efc.may_raise || efc.protect_mask != 0 ||
+        !efi.may_gc || efi.may_raise || efi.protect_mask != LIR_PROT_A ||
+        !efh.may_gc || !efh.may_raise || efh.protect_mask != LIR_PROT_A) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#39b v6.20 RT_CALL effects wrong)\n");
+      fails++;
+    }
+    /* Negative 1: LIR_RT_IS_CLASS_VAL with scalar int dst */
+    ic->dst = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#39c IS_CLASS_VAL accepted int dst)\n");
+      fails++;
+    }
+    ic->dst = vb;
+    /* Negative 2: LIR_RT_CLASS_VAL_ID with scalar int arg */
+    id_i->a = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#39d CLASS_VAL_ID accepted int arg)\n");
+      fails++;
+    }
+    id_i->a = vp;
+    /* Negative 3: LIR_RT_BUILTIN_HASH_AREF1 with scalar int arg */
+    ih->a = vi;
+    if (!lir_verify(f)) {
+      fprintf(stderr, "lir-verify-self-test: FAIL (#39e BUILTIN_HASH_AREF1 accepted int arg)\n");
       fails++;
     }
     lir_func_free(f);

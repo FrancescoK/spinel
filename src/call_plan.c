@@ -41401,6 +41401,8 @@ static int cplan_is_sym_dispatch_call(const char *nm);
 static int cplan_scope_dead_for_scan(Compiler *c, int node);
 static int cplan_safe_literal_sym_dispatch(const NodeTable *nt, int cn, int disallow_setter);
 
+static int cplan_class_value_op_clean(Compiler *c, const char *pnm);
+
 static int cplan_const_read_is_class_val_use(Compiler *c, const int *par, int n, const char *cn) {
   const NodeTable *nt = c->nt;
   int p = par ? par[n] : -1;
@@ -41424,7 +41426,7 @@ static int cplan_const_read_is_class_val_use(Compiler *c, const int *par, int n,
       if (!cplan_builtin_reopened_defines(c, pnm)) return 0;
     }
     if (nt_ref(nt, p, "block") < 0 && nt_name_has(nt, p, BN_CLASS_PLAIN_QUERY) &&
-        !cplan_name_altered_any(c, pnm) && !cplan_builtin_reopened_defines(c, pnm))
+        cplan_class_value_op_clean(c, pnm))
       return 0;
     return 1;
   }
@@ -41443,6 +41445,65 @@ static int cplan_class_has_aref(Compiler *c, int ci) {
          call_target(c, -1, ci, "[]", CT_CMETHOD, NULL) >= 0;
 }
 
+/* 1 iff calling `pnm` (e.g. to_s, name, inspect, ==, is_a?) on a Class value
+   cannot run a program method: neither Class/Module/Object/Kernel/BasicObject
+   nor any class's singleton class (`def self.<pnm>`, singleton attr/alias)
+   defines, aliases, or undefs `pnm`. Instance methods on ordinary classes
+   (e.g. `Set#to_s`) do not affect calls where the Class value is the receiver. */
+static int cplan_class_value_op_clean(Compiler *c, const char *pnm) {
+  int ok = 1;
+  mtab_enter(c);
+  if (an_native_defines_method(c, pnm) ||
+      cplan_object_default(c, -1, pnm) >= 0 ||
+      call_target(c, -1, -1, pnm, CT_TOP, NULL) >= 0 ||
+      an_scopes_named_top_def(c, pnm) >= 0 ||
+      cplan_undefined(c, -1, 0, pnm)) {
+    ok = 0;
+  }
+  int mci = module_reopen_class(c);
+  int cci = comp_core_class(c, CORE_CLASS_REOPEN);
+  if (ok && mci >= 0 && (call_target(c, -1, mci, pnm, CT_METHODS, NULL) >= 0 ||
+                         comp_reader_in_chain(c, mci, pnm, NULL) ||
+                         cplan_undefined(c, mci, 0, pnm)))
+    ok = 0;
+  if (ok && cci >= 0 && (call_target(c, -1, cci, pnm, CT_METHODS, NULL) >= 0 ||
+                         comp_reader_in_chain(c, cci, pnm, NULL) ||
+                         cplan_undefined(c, cci, 0, pnm)))
+    ok = 0;
+  for (int k = 0; ok && k < c->nclasses; k++) {
+    ClassInfo *cl = &c->classes[k];
+    if (cplan_undefined(c, k, CT_CMETHOD, pnm) ||
+        call_target(c, -1, k, pnm, CT_CMETHOD, NULL) >= 0 ||
+        comp_is_sg_reader(cl, pnm) || comp_is_sg_writer(cl, pnm)) {
+      ok = 0;
+      break;
+    }
+    int is_meta_reopen = 0;
+    if (class_is_builtin_reopen(c, k)) {
+      const char *cn = cl->name;
+      if (cn && (sp_streq(cn, "Object") || sp_streq(cn, "BasicObject") ||
+                 sp_streq(cn, "Kernel") || sp_streq(cn, "Class") || sp_streq(cn, "Module"))) {
+        is_meta_reopen = 1;
+        if (call_target(c, -1, k, pnm, CT_METHODS, NULL) >= 0 ||
+            comp_reader_in_chain(c, k, pnm, NULL) ||
+            cplan_undefined(c, k, 0, pnm)) {
+          ok = 0;
+          break;
+        }
+      }
+    }
+    for (int a = 0; a < cl->naliases; a++) {
+      if (!cl->alias_new[a] || !sp_streq(cl->alias_new[a], pnm)) continue;
+      if (is_meta_reopen || (cl->alias_sg && cl->alias_sg[a])) {
+        ok = 0;
+        break;
+      }
+    }
+  }
+  mtab_leave(c);
+  return ok;
+}
+
 static int cplan_class_call_escapes(Compiler *c, const int *par, int n) {
   const NodeTable *nt = c->nt;
   int p = par ? par[n] : -1;
@@ -41454,7 +41515,7 @@ static int cplan_class_call_escapes(Compiler *c, const int *par, int n) {
       continue;
     }
     if (pk == NK_EmbeddedStatementsNode)
-      return cplan_name_altered_any(c, "to_s") || cplan_builtin_reopened_defines(c, "to_s");
+      return !cplan_class_value_op_clean(c, "to_s");
     if (pk == NK_CallNode && nt_ref(nt, p, "receiver") == n) {
       const char *pnm = nt_str(nt, p, "name");
       if (pnm && nt_ref(nt, p, "block") < 0 &&
@@ -41464,15 +41525,19 @@ static int cplan_class_call_escapes(Compiler *c, const int *par, int n) {
            sp_streq(pnm, "method_defined?") || sp_streq(pnm, "public_method_defined?") ||
            sp_streq(pnm, "private_method_defined?") || sp_streq(pnm, "protected_method_defined?") ||
            sp_streq(pnm, "<") || sp_streq(pnm, "<=") || sp_streq(pnm, ">") || sp_streq(pnm, ">="))) {
-        if (!cplan_name_altered_any(c, pnm) && !cplan_builtin_reopened_defines(c, pnm))
+        if (cplan_class_value_op_clean(c, pnm))
           return 0;
       }
     }
     if (pk == NK_ArgumentsNode && par[p] >= 0 && nt_kind(nt, par[p]) == NK_CallNode) {
       const char *pnm = nt_str(nt, par[p], "name");
-      if (pnm && (sp_streq(pnm, "==") || sp_streq(pnm, "!=") || sp_streq(pnm, "equal?")) &&
-          !cplan_name_altered_any(c, pnm) && !cplan_builtin_reopened_defines(c, pnm))
-        return 0;
+      if (pnm && (sp_streq(pnm, "==") || sp_streq(pnm, "!=") || sp_streq(pnm, "equal?"))) {
+        int lhs = nt_ref(nt, par[p], "receiver");
+        int lhs_is_cls = (lhs >= 0 && repr_of(c, lhs).as_ty == TY_CLASS);
+        if (lhs_is_cls ? cplan_class_value_op_clean(c, pnm)
+                       : (!cplan_name_altered_any(c, pnm) && !cplan_builtin_reopened_defines(c, pnm)))
+          return 0;
+      }
     }
     return 1;
   }
@@ -41486,6 +41551,30 @@ static int cplan_class_call_escapes(Compiler *c, const int *par, int n) {
 static int cplan_aref_class_valued(Compiler *c) {
   int res = 0;
   if (cplan_core_aref_class_valued(c)) res = 1;
+  /* 0. Module/Class instance `[]` or any builtin reopen class-side `[]` / alias / undef
+        affects arbitrary Class values (e.g. Integer[1] when Object defines self.[]). */
+  int mci = module_reopen_class(c);
+  int cci = comp_core_class(c, CORE_CLASS_REOPEN);
+  if ((mci >= 0 && (call_target(c, -1, mci, "[]", CT_METHODS | CT_REACH, NULL) >= 0 ||
+                    cplan_undefined(c, mci, 0, "[]"))) ||
+      (cci >= 0 && (call_target(c, -1, cci, "[]", CT_METHODS | CT_REACH, NULL) >= 0 ||
+                    cplan_undefined(c, cci, 0, "[]"))))
+    return 2;
+  for (int k = 0; k < c->nclasses; k++) {
+    const ClassInfo *cl = &c->classes[k];
+    if (class_is_builtin_reopen(c, k)) {
+      if (call_target(c, -1, k, "[]", CT_CMETHOD | CT_REACH, NULL) >= 0 ||
+          cplan_undefined(c, k, CT_CMETHOD, "[]"))
+        return 2;
+      for (int a = 0; a < cl->naliases; a++)
+        if (cl->alias_new[a] && sp_streq(cl->alias_new[a], "[]"))
+          return 2;
+    }
+    if (cplan_undefined(c, k, CT_CMETHOD, "[]")) return 2;
+    for (int a = 0; a < cl->naliases; a++)
+      if (cl->alias_sg && cl->alias_sg[a] && cl->alias_new[a] && sp_streq(cl->alias_new[a], "[]"))
+        return 2;
+  }
   /* 1. Every declared/reopened class with class-side `[]` (Struct, Data,
         Array/Hash subclasses via comp_class_builds_by_aref, or `def self.[]`):
         reuse Spinel's full comp_class_may_be_value() analysis. */
@@ -41505,7 +41594,8 @@ static int cplan_aref_class_valued(Compiler *c) {
       if (!cn) continue;
       int relevant = (sp_streq(cn, "Array") || sp_streq(cn, "Hash") ||
                       sp_streq(cn, "Set") || sp_streq(cn, "Dir") ||
-                      sp_streq(cn, "Struct") || sp_streq(cn, "Data"));
+                      sp_streq(cn, "Warning") || sp_streq(cn, "Struct") ||
+                      sp_streq(cn, "Data"));
       if (relevant && cplan_const_read_is_class_val_use(c, par, n, cn)) {
         int p = par ? par[n] : -1;
         if (p >= 0 && nt_kind(nt, p) == NK_CallNode && nt_ref(nt, p, "receiver") == n)
@@ -41631,9 +41721,446 @@ static int cplan_poly_index_user_clean(Compiler *c, int id, int recv, int argc) 
   return 1;
 }
 
-int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out) {
+static int cplan_hash_eql_builtin_clean(Compiler *c, int id) {
+  static const char *const nm[2] = { "hash", "eql?" };
+  mtab_enter(c);
+  for (int i = 0; i < 2; i++) {
+    if (an_native_defines_method(c, nm[i])) { mtab_leave(c); return 0; }
+    if (cplan_object_default(c, id, nm[i]) >= 0) { mtab_leave(c); return 0; }
+    if (call_target(c, id, -1, nm[i], CT_TOP, NULL) >= 0) { mtab_leave(c); return 0; }
+    if (an_scopes_named_top_def(c, nm[i]) >= 0) { mtab_leave(c); return 0; }
+    if (cplan_undefined(c, -1, 0, nm[i])) { mtab_leave(c); return 0; }
+    for (int k = 0; k < c->nclasses; k++) {
+      const ClassInfo *cl = &c->classes[k];
+      if (cplan_undefined(c, k, 0, nm[i])) { mtab_leave(c); return 0; }
+      if (class_is_builtin_reopen(c, k)) {
+        if (call_target(c, id, k, nm[i], CT_METHODS, NULL) >= 0 ||
+            comp_reader_in_chain(c, k, nm[i], NULL)) {
+          mtab_leave(c);
+          return 0;
+        }
+        for (int a = 0; a < cl->naliases; a++)
+          if (cl->alias_new[a] && sp_streq(cl->alias_new[a], nm[i])) {
+            mtab_leave(c);
+            return 0;
+          }
+      }
+    }
+  }
+  mtab_leave(c);
+  return 1;
+}
+
+static int cplan_node_is_trivial_ivar_nil_block(const NodeTable *nt, int blk) {
+  if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode) return 0;
+  int body = nt_ref(nt, blk, "body");
+  if (body < 0) return 1;
+  if (nt_kind(nt, body) == NK_StatementsNode) {
+    int n = 0;
+    const int *st = nt_arr(nt, body, "body", &n);
+    for (int i = 0; i < n; i++) {
+      if (nt_kind(nt, st[i]) != NK_InstanceVariableWriteNode) return 0;
+      int v = nt_ref(nt, st[i], "value");
+      NodeKind vk = v >= 0 ? nt_kind(nt, v) : NK_NONE;
+      if (vk != NK_NilNode && vk != NK_TrueNode && vk != NK_FalseNode &&
+          vk != NK_IntegerNode && vk != NK_SymbolNode)
+        return 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int cplan_mod_mixed_into_cls(Compiler *c, int cls, int mod, int depth) {
+  if (depth > 16) return 1; /* conservative on deep module graphs */
+  if (cls < 0 || cls >= c->nclasses) return 0;
+  if (cls == mod) return 1;
+  const ClassInfo *cl = &c->classes[cls];
+  for (int i = 0; i < cl->nincluded_mods; i++)
+    if (cplan_mod_mixed_into_cls(c, cl->included_mods[i], mod, depth + 1)) return 1;
+  for (int i = 0; i < cl->nprepended_mods; i++)
+    if (cplan_mod_mixed_into_cls(c, cl->prepended_mods[i], mod, depth + 1)) return 1;
+  return 0;
+}
+
+static int cplan_cls_matches_or_rel(Compiler *c, int a, int k) {
+  if (a < 0 || a >= c->nclasses) return 1;
+  if (a == k || is_descendant(c, a, k) || is_descendant(c, k, a)) return 1;
+  /* A module included/prepended into k, an ancestor of k, or any descendant of k. */
+  if (comp_class_is_module(c, &c->classes[a])) {
+    for (int cur = k; cur >= 0; cur = c->classes[cur].parent)
+      if (cplan_mod_mixed_into_cls(c, cur, a, 0)) return 1;
+    for (int j = 0; j < c->nclasses; j++)
+      if (is_descendant(c, j, k) && cplan_mod_mixed_into_cls(c, j, a, 0)) return 1;
+  }
+  return 0;
+}
+
+static int cplan_cls_or_desc_excluded(Compiler *c, int node, int k) {
+  if (node < 0) return 0;
+  if (!cls_fact_excludes(c, node, k)) return 0;
+  for (int j = 0; j < c->nclasses; j++)
+    if (is_descendant(c, j, k) && !cls_fact_excludes(c, node, j)) return 0;
+  return 1;
+}
+
+static int cplan_const_matches_cls_or_desc(Compiler *c, int k, const char *cn) {
+  if (!cn) return 0;
+  for (int j = 0; j < c->nclasses; j++) {
+    if (j != k && !is_descendant(c, j, k)) continue;
+    const char *jn = c->classes[j].name;
+    if (!jn) continue;
+    if (sp_streq(jn, cn)) return 1;
+    const char *leaf = strrchr(jn, ':');
+    if (leaf && leaf > jn && leaf[-1] == ':' && sp_streq(leaf + 1, cn)) return 1;
+  }
+  return 0;
+}
+
+static int cplan_self_node_may_be_cls(Compiler *c, const int *par, int n, int k) {
+  const NodeTable *nt = c->nt;
+  if (par && par[n] >= 0 && nt_kind(nt, par[n]) == NK_DefNode &&
+      nt_ref(nt, par[n], "receiver") == n)
+    return 0;
+  Scope *sc = comp_scope_of(c, n);
+  if (!sc || sc->def_node < 0 || sc->class_id < 0 || sc->class_id >= c->nclasses) return 0;
+  int cid = sc->class_id;
+  int is_mod = comp_class_is_module(c, &c->classes[cid]);
+  if (nt_kind(nt, sc->def_node) != NK_DefNode) {
+    /* Class/module/singleton-class body (or block inside an inherited cmethod):
+       `self` is `cid` itself (matches if `cid == k`, including module `Warning`);
+       a module's body `self` is never a class that merely includes it. */
+    if (cid == k) return 1;
+    if (is_mod) return 0;
+    return is_descendant(c, cid, k) ||
+           (nt_kind(nt, sc->def_node) == NK_BlockNode && is_descendant(c, k, cid));
+  }
+  if (sc->is_cmethod) {
+    /* A module's `def self.foo` has receiver = that module (matches `cid == k`,
+       never an including class). A class's `def self.foo` can be inherited by `k`. */
+    if (cid == k) return 1;
+    if (is_mod) return 0;
+    return is_descendant(c, k, cid) || is_descendant(c, cid, k);
+  }
+  /* Module instance method transplanted onto `k` (or ancestor/descendant) via `extend`. */
+  if (is_mod) {
+    for (int si = 0; si < c->nscopes; si++) {
+      const Scope *s = &c->scopes[si];
+      if (!s->is_extend_copy || s->def_node != sc->def_node) continue;
+      int ec = s->class_id;
+      if (ec >= 0 && (ec == k || is_descendant(c, k, ec) || is_descendant(c, ec, k)))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/* Precise check for whether a `comp_class_builds_by_aref(c, k)` class (Struct,
+   Data, or Array/Hash subclass) can actually be materialized as a runtime Class
+   value. Refines `comp_class_may_be_value` when an unrelated class calls
+   `self.class` (which sets cv_build's global `cls_call` flag). */
+static int cplan_builds_by_aref_may_be_value(Compiler *c, int k) {
+  const ClassInfo *cl = &c->classes[k];
+  if (!cl->name || cl->is_anon_struct || cl->def_node < 0 ||
+      !class_def_is_class(c->nt, cl->def_node) ||
+      cl->is_singleton_of || cl->is_native_class)
+    return 1;
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int is_hash_sub = comp_ary_is_hash(c, k);
+  int is_arr_sub = (comp_ary_root(c, k) >= 0 && !is_hash_sub);
+  for (int n = 0; n < nt->count; n++) {
+    NodeKind nk = nt_kind(nt, n);
+    if (nk == NK_ConstantReadNode || nk == NK_ConstantPathNode) {
+      const char *cn = nt_str(nt, n, "name");
+      if (cn && cplan_const_matches_cls_or_desc(c, k, cn) &&
+          cplan_const_read_is_class_val_use(c, par, n, cn))
+        return 1;
+    }
+    else if (nk == NK_SelfNode) {
+      if (cplan_self_node_may_be_cls(c, par, n, k))
+        return 1;
+    }
+    else if (nk == NK_CallNode) {
+      if (cplan_scope_dead_for_scan(c, n)) continue;
+      const char *nm = nt_str(nt, n, "name");
+      if (!nm) continue;
+      if (nt_name_has(nt, n, BN_CONSTANT_OR_OBJECT_REFLECTION) ||
+          nt_name_has(nt, n, BN_CLASS_RELATIVES_QUERY) ||
+          is_method_owner_query(nm) ||
+          nt_name_has(nt, n, BN_CLASS_EVAL_FAMILY))
+        return 1;
+      int rn = nt_ref(nt, n, "receiver");
+      if (rn >= 0 && nt_kind(nt, rn) == NK_ConstantReadNode &&
+          sp_streq(nt_str(nt, rn, "name") ? nt_str(nt, rn, "name") : "", "Marshal") &&
+          sp_streq(nm, "load"))
+        return 1;
+      if (cplan_is_sym_dispatch_call(nm) && !cplan_safe_literal_sym_dispatch(nt, n, 0))
+        return 1;
+      if (sp_streq(nm, "instance_eval") || sp_streq(nm, "instance_exec")) {
+        int blk = nt_ref(nt, n, "block");
+        if (cplan_node_is_trivial_ivar_nil_block(nt, blk)) continue;
+        Repr rr = (rn >= 0) ? repr_of(c, rn) : (Repr){0};
+        if (rn >= 0 && rr.kind == RK_PTR && ty_is_object(rr.as_ty)) {
+          int rci = ty_object_class(rr.as_ty);
+          if (!cplan_cls_matches_or_rel(c, rci, k) && !class_is_builtin_reopen(c, rci))
+            continue;
+        }
+        return 1;
+      }
+      if (sp_streq(nm, "class") && cplan_class_call_escapes(c, par, n)) {
+        if (rn < 0 || nt_kind(nt, rn) == NK_SelfNode) {
+          Scope *sc = comp_scope_of(c, n);
+          if (!sc || sc->is_cmethod || sc->class_id < 0 ||
+              cplan_cls_matches_or_rel(c, sc->class_id, k) ||
+              class_is_builtin_reopen(c, sc->class_id))
+            return 1;
+        }
+        else {
+          Repr rr = repr_of(c, rn);
+          if (rr.kind == RK_PTR && ty_is_object(rr.as_ty)) {
+            int rci = ty_object_class(rr.as_ty);
+            if (cplan_cls_matches_or_rel(c, rci, k) || class_is_builtin_reopen(c, rci))
+              return 1;
+          }
+          else if ((is_hash_sub && ty_is_hash(rr.as_ty)) ||
+                   (is_arr_sub && ty_is_array(rr.as_ty)) ||
+                   ((rr.kind == RK_BOXED || rr.as_ty == TY_UNKNOWN) &&
+                    !cplan_cls_or_desc_excluded(c, rn, k))) {
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int cplan_dir_or_warning_may_be_class_val(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int dir_ci = comp_builtin_class_named(c, "Dir");
+  int warn_ci = comp_builtin_class_named(c, "Warning");
+  int has_dir_ref = (dir_ci >= 0);
+  for (int n = 0; !has_dir_ref && n < nt->count; n++) {
+    NodeKind nk = nt_kind(nt, n);
+    if (nk == NK_ConstantReadNode || nk == NK_ConstantPathNode) {
+      const char *cn = nt_str(nt, n, "name");
+      if (cn && sp_streq(cn, "Dir")) has_dir_ref = 1;
+    }
+  }
+  for (int n = 0; n < nt->count; n++) {
+    NodeKind nk = nt_kind(nt, n);
+    if (nk == NK_ConstantReadNode || nk == NK_ConstantPathNode) {
+      const char *cn = nt_str(nt, n, "name");
+      if (cn && (sp_streq(cn, "Dir") || sp_streq(cn, "Warning") ||
+                 (dir_ci >= 0 && cplan_const_matches_cls_or_desc(c, dir_ci, cn))) &&
+          cplan_const_read_is_class_val_use(c, par, n, cn))
+        return 1;
+    }
+    else if (nk == NK_SelfNode) {
+      if ((dir_ci >= 0 && cplan_self_node_may_be_cls(c, par, n, dir_ci)) ||
+          (warn_ci >= 0 && cplan_self_node_may_be_cls(c, par, n, warn_ci)))
+        return 1;
+    }
+    else if (nk == NK_CallNode) {
+      if (cplan_scope_dead_for_scan(c, n)) continue;
+      const char *nm = nt_str(nt, n, "name");
+      if (!nm) continue;
+      if (nt_name_has(nt, n, BN_CONSTANT_OR_OBJECT_REFLECTION) ||
+          nt_name_has(nt, n, BN_CLASS_RELATIVES_QUERY) ||
+          is_method_owner_query(nm) ||
+          nt_name_has(nt, n, BN_CLASS_EVAL_FAMILY))
+        return 1;
+      int rn = nt_ref(nt, n, "receiver");
+      if (rn >= 0 && nt_kind(nt, rn) == NK_ConstantReadNode &&
+          sp_streq(nt_str(nt, rn, "name") ? nt_str(nt, rn, "name") : "", "Marshal") &&
+          sp_streq(nm, "load"))
+        return 1;
+      if (cplan_is_sym_dispatch_call(nm) && !cplan_safe_literal_sym_dispatch(nt, n, 0))
+        return 1;
+      if (!has_dir_ref && warn_ci < 0) continue;
+      if (sp_streq(nm, "instance_eval") || sp_streq(nm, "instance_exec")) {
+        int blk = nt_ref(nt, n, "block");
+        if (cplan_node_is_trivial_ivar_nil_block(nt, blk)) continue;
+        Repr rr = (rn >= 0) ? repr_of(c, rn) : (Repr){0};
+        if (rn >= 0 && rr.kind == RK_PTR && ty_is_object(rr.as_ty)) {
+          int rci = ty_object_class(rr.as_ty);
+          if ((dir_ci < 0 || !cplan_cls_matches_or_rel(c, rci, dir_ci)) &&
+              (warn_ci < 0 || !cplan_cls_matches_or_rel(c, rci, warn_ci)) &&
+              !class_is_builtin_reopen(c, rci))
+            continue;
+        }
+        return 1;
+      }
+      if (sp_streq(nm, "class") && cplan_class_call_escapes(c, par, n)) {
+        if (rn < 0 || nt_kind(nt, rn) == NK_SelfNode) {
+          Scope *sc = comp_scope_of(c, n);
+          if (!sc || sc->is_cmethod || sc->class_id < 0 ||
+              (dir_ci >= 0 && cplan_cls_matches_or_rel(c, sc->class_id, dir_ci)) ||
+              (warn_ci >= 0 && cplan_cls_matches_or_rel(c, sc->class_id, warn_ci)) ||
+              class_is_builtin_reopen(c, sc->class_id))
+            return 1;
+        }
+        else {
+          Repr rr = repr_of(c, rn);
+          if (rr.as_ty == TY_DIR || rr.kind == RK_BOXED || rr.as_ty == TY_UNKNOWN)
+            return 1;
+          if (rr.kind == RK_PTR && ty_is_object(rr.as_ty)) {
+            int rci = ty_object_class(rr.as_ty);
+            if ((dir_ci >= 0 && cplan_cls_matches_or_rel(c, rci, dir_ci)) ||
+                (warn_ci >= 0 && cplan_cls_matches_or_rel(c, rci, warn_ci)) ||
+                class_is_builtin_reopen(c, rci))
+              return 1;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Plan the cold `SP_TAG_CLASS` switch for 1-arg boxed `rv[arg]` when `rv` may
+   hold a Class value (Array.[], Hash.[], and plain/rest-only user `def self.[]`
+   arms such as Set.[]). Reuses Layer 1's `cplan_boxed_cmethods` and
+   `cplan_poly_cls_values` oracles. */
+static int cplan_poly_index_class(Compiler *c, int id, int recv, const int *argv,
+                                  CplanPolyIndexClass *out) {
+  memset(out, 0, sizeof *out);
+  if (repr_of(c, id).kind != RK_BOXED) return 0;
+  if (program_has_blank_slate(c) || cplan_has_any_method_missing(c)) return 0;
+  if (cplan_dir_or_warning_may_be_class_val(c)) return 0;
+  if (cplan_poly_cls_values(c, id).n > 0) return 0;
+
+  /* Reject if Module or Class reopens define or undef instance `[]`. */
+  int mci = module_reopen_class(c);
+  int cci = comp_core_class(c, CORE_CLASS_REOPEN);
+  if ((mci >= 0 && (call_target(c, id, mci, "[]", CT_METHODS | CT_REACH, NULL) >= 0 ||
+                    cplan_undefined(c, mci, 0, "[]"))) ||
+      (cci >= 0 && (call_target(c, id, cci, "[]", CT_METHODS | CT_REACH, NULL) >= 0 ||
+                    cplan_undefined(c, cci, 0, "[]"))))
+    return 0;
+
+  int ka = comp_core_class(c, CORE_ARRAY);
+  int kh = comp_core_class(c, CORE_HASH);
+
+  /* Reject if any builtin reopen (Object/BasicObject/Class/Module/Array/Hash/etc.)
+     defines, aliases, or undefs class-side `[]`. */
+  for (int k = 0; k < c->nclasses; k++) {
+    const ClassInfo *cl = &c->classes[k];
+    if (!class_is_builtin_reopen(c, k)) continue;
+    if (call_target(c, id, k, "[]", CT_CMETHOD | CT_REACH, NULL) >= 0 ||
+        cplan_undefined(c, k, CT_CMETHOD, "[]"))
+      return 0;
+    for (int a = 0; a < cl->naliases; a++) {
+      if (cl->alias_new[a] && sp_streq(cl->alias_new[a], "[]"))
+        return 0;
+    }
+  }
+
+  CMethodArms cm = cplan_boxed_cmethods(c, id, "[]", 1, argv);
+  if (cm.has_accessor) { free(cm.arm); return 0; }
+
+  /* Reject any reachable class-valued Struct / Data / Array-or-Hash subclass,
+     class-side `undef :[]`, or singleton `alias []` to a builtin class method. */
+  for (int k = 0; k < c->nclasses; k++) {
+    if (k == ka || k == kh || !comp_cv_arm_class(c, k)) continue;
+    if (!comp_class_may_be_value(c, k) || !poly_cls_value_reaches(c, id, k)) continue;
+    if (cplan_undefined(c, k, CT_CMETHOD, "[]")) { free(cm.arm); return 0; }
+    const ClassInfo *cl = &c->classes[k];
+    for (int a = 0; a < cl->naliases; a++) {
+      if (cl->alias_sg && cl->alias_sg[a] && cl->alias_new[a] && sp_streq(cl->alias_new[a], "[]")) {
+        free(cm.arm);
+        return 0;
+      }
+    }
+    if (comp_class_builds_by_aref(c, k) && cplan_builds_by_aref_may_be_value(c, k)) {
+      free(cm.arm);
+      return 0;
+    }
+  }
+
+  Repr ar0 = repr_of(c, argv[0]);
+  CplanPolyIndexClassArm *arms = NULL;
+  int n = 0, cap = 0;
+  for (int i = 0; i < cm.n; i++) {
+    const CMethodArm *a = &cm.arm[i];
+    if (a->cls == ka || a->cls == kh || class_is_builtin_reopen(c, a->cls)) {
+      free(arms); free(cm.arm); return 0;
+    }
+    if (a->vis != SP_VIS_PUBLIC || a->proc_form >= 0 || a->method < 0) {
+      free(arms); free(cm.arm); return 0;
+    }
+    if (comp_cmethod_vis_declared(c, a->cls, "[]", NULL) != SP_VIS_PUBLIC) {
+      free(arms); free(cm.arm); return 0;
+    }
+    int mi = a->method;
+    if (mi >= c->nscopes || !scope_is_emitted(c, mi)) { free(arms); free(cm.arm); return 0; }
+    Scope *cal = &c->scopes[mi];
+    ScopeAbi cabi = repr_scope_abi(c, mi);
+    if (!cal->is_cmethod || cal->yields || cal->is_proc_form || cal->is_lowered_yield ||
+        cal->is_ext_entry || cal->entry != ENTRY_NONE || cal->ret_rbs_cont ||
+        cal->env_host || cabi.takes_self || cabi.has_blk_param || cabi.params.has_block_node ||
+        scope_reads_callee(c, mi)) {
+      free(arms); free(cm.arm); return 0;
+    }
+    /* Runtime Class.new subclasses need dynamic sp_Class passed as self, not static arm.cid. */
+    if (cabi.takes_self_cls && (c->has_rt_classes || cplan_class_value_may_be_rt(c, recv))) {
+      free(arms); free(cm.arm); return 0;
+    }
+    if (cal->def_node >= 0 && (nt_int(c->nt, cal->def_node, "cond_def_bycount", 0) ||
+                               nt_int(c->nt, cal->def_node, "cond_def_refl", 0) ||
+                               nt_int(c->nt, cal->def_node, "cond_lone", 0) ||
+                               nt_int(c->nt, cal->def_node, "cond_lone_disp", 0) ||
+                               nt_int(c->nt, cal->def_node, "cond_dispatch", 0))) {
+      free(arms); free(cm.arm); return 0;
+    }
+    int is_rest = 0;
+    if (cal->nparams == 1 && cabi.params.plain_positional) {
+      LocalVar *plv = cal->pnames[0] ? scope_local(cal, cal->pnames[0]) : NULL;
+      Repr pr = plv ? repr_of_slot(c, plv) : (Repr){0};
+      int exact_match = (plv && pr.kind == ar0.kind && pr.as_ty == ar0.as_ty &&
+                         (!ar0.may_nil || pr.may_nil));
+      if (!plv || param_strict(c, mi, 0, NULL, NULL) ||
+          (pr.kind != RK_BOXED && !exact_match)) {
+        free(arms); free(cm.arm); return 0;
+      }
+      is_rest = 0;
+    }
+    else if (cal->nparams == 1 && cal->rest_idx == 0 && cabi.params.has_rest &&
+             cabi.params.nreq == 0 && cabi.params.nopt == 0 &&
+             cabi.params.npost == 0 && cabi.params.nkw == 0 &&
+             !cabi.params.has_kwrest) {
+      LocalVar *plv = cal->pnames[0] ? scope_local(cal, cal->pnames[0]) : NULL;
+      Repr pr = plv ? repr_of_slot(c, plv) : (Repr){0};
+      if (!plv || pr.kind != RK_PTR || pr.as_ty != TY_POLY_ARRAY) {
+        free(arms); free(cm.arm); return 0;
+      }
+      is_rest = 1;
+    }
+    else {
+      free(arms); free(cm.arm); return 0;
+    }
+    SP_VEC_ENSURE(arms, cap, n + 1, 4);
+    arms[n++] = (CplanPolyIndexClassArm){ a->cls, mi, (unsigned char)is_rest };
+  }
+  free(cm.arm);
+  int ab = builtin_class_id("Array");
+  int hb = builtin_class_id("Hash");
+  out->active = 1;
+  out->array_cid = ka >= 0 ? ka : ab;
+  out->array_bcls = ka >= 0 ? ab : 0;
+  out->hash_cid = kh >= 0 ? kh : hb;
+  out->hash_bcls = kh >= 0 ? hb : 0;
+  out->arms = arms;
+  out->n = n;
+  return 1;
+}
+
+int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out, CplanPolyIndexClass *cls_out) {
   if (!out) return 0;
   *out = CPI_NONE;
+  if (cls_out) memset(cls_out, 0, sizeof *cls_out);
   if (!c || id < 0) return 0;
   if (nt_ref(c->nt, id, "block") >= 0) return 0;
   const char *name = nt_str(c->nt, id, "name");
@@ -41653,42 +42180,58 @@ int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out) {
   else {
     /* Builtin Class#[] constructors (Array.[], Hash.[], Set.[], Dir.[], Struct.[],
        Data.[]) and user def self.[] are not handled by sp_poly_arr_get_hash /
-       sp_poly_slice2 / sp_poly_sym_get; require recv proved non-Class (or no
-       class-valued #[] host in the program). */
+       sp_poly_slice2 / sp_poly_sym_get; when recv may hold a Class value, plan
+       the cold SP_TAG_CLASS switch for 1-arg boxed `[]` if cls_out is supplied. */
     int acv = cplan_aref_class_valued(c);
-    if (acv && cplan_node_may_be_class_val_d(c, recv, 0, acv < 2)) return 0;
-    /* Instantiated Struct instances answer #[]; Data instances have no #[]. */
-    for (int k = 0; k < c->nclasses; k++) {
-      if (c->classes[k].is_struct && c->classes[k].instantiated && !cls_fact_excludes(c, recv, k))
+    if (acv && cplan_node_may_be_class_val_d(c, recv, 0, acv < 2)) {
+      if (!cls_out || argc != 1 || !cplan_poly_index_class(c, id, recv, argv, cls_out))
         return 0;
     }
+    /* Instantiated Struct instances answer #[]; Data instances have no #[]. */
+    for (int k = 0; k < c->nclasses; k++) {
+      if (c->classes[k].is_struct && c->classes[k].instantiated && !cls_fact_excludes(c, recv, k)) {
+        if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+        return 0;
+      }
+    }
     if (cplan_user(c, id).dispatch != CP_NONE) {
-      if (!cplan_poly_index_user_clean(c, id, recv, argc)) return 0;
+      if (!cplan_poly_index_user_clean(c, id, recv, argc)) {
+        if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+        return 0;
+      }
     }
   }
   Repr ar0 = repr_of(c, argv[0]);
   if (argc == 1 && ar0.as_ty == TY_SYMBOL && ar0.kind == RK_SCALAR && !ar0.may_nil) {
-    if (is_aon) return 0;
-    if (!cplan_hash_no_default_block(c, recv) || cls_fact_may_ostruct(c, recv)) return 0;
-    if (repr_of(c, id).kind != RK_BOXED) return 0;
-    if (!cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1)) return 0;
+    if (is_aon || cls_fact_may_ostruct(c, recv) ||
+        repr_of(c, id).kind != RK_BOXED ||
+        (!cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1))) {
+      if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+      return 0;
+    }
     *out = CPI_SYM;
     return 1;
   }
   if (argc == 1 && ar0.kind == RK_BOXED) {
-    if (repr_of(c, id).kind != RK_BOXED) return 0;
-    if (cplan_name_altered_any(c, "to_int")) return 0;
+    if (repr_of(c, id).kind != RK_BOXED || cplan_name_altered_any(c, "to_int")) {
+      if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+      return 0;
+    }
     if (!is_aon) {
-      if (!cplan_hash_no_default_block(c, recv) || cls_fact_may_ostruct(c, recv) ||
-          program_has_blank_slate(c) ||
-          cplan_name_altered_any(c, "hash") || cplan_name_altered_any(c, "eql?"))
+      if (cls_fact_may_ostruct(c, recv) ||
+          program_has_blank_slate(c) || !cplan_hash_eql_builtin_clean(c, id) ||
+          (!cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1))) {
+        if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
         return 0;
-      if (!cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1)) return 0;
+      }
     }
     *out = CPI_POLY_KEY;
     return 1;
   }
-  if (ar0.as_ty != TY_INT || ar0.big || (ar0.kind != RK_SCALAR && ar0.kind != RK_OPT)) return 0;
+  if (ar0.as_ty != TY_INT || ar0.big || (ar0.kind != RK_SCALAR && ar0.kind != RK_OPT)) {
+    if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+    return 0;
+  }
 
   if (argc == 2) {
     Repr ar1 = repr_of(c, argv[1]);
@@ -41703,8 +42246,12 @@ int cplan_poly_index(Compiler *c, int id, CplanPolyIndexKind *out) {
     return 1;
   }
 
-  if (!is_aon && !cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1)) return 0;
+  if (!is_aon && !cplan_builtin_call(c, id) && !cplan_poly_index_user_clean(c, id, recv, 1)) {
+    if (cls_out) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); }
+    return 0;
+  }
   if (repr_as_ty(c, id) == TY_INT && !repr_of(c, id).big) {
+    if (cls_out && cls_out->active) { free(cls_out->arms); memset(cls_out, 0, sizeof *cls_out); return 0; }
     *out = repr_opt_producer(c, id) ? CPI_OINT : CPI_INT;
     return 1;
   }
