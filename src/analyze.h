@@ -208,6 +208,7 @@ int an_const_path_keys(Compiler *c, int v, const char **early, int cap, int *rea
    facts, the defined? fold and the desugars before inference, which read
    the same facts less the inferred one. */
 int an_const_read_may_raise(Compiler *c, int id);
+int an_const_read_plain_or_flagged(Compiler *c, int id);
 int an_const_read_keeps_class(Compiler *c, int id);
 int an_const_read_is_value(Compiler *c, int id);
 /* The program's files (analyze_program.c, #9898):
@@ -514,6 +515,8 @@ int const_writes_head(Compiler *c, const char *key);
 int const_writes_next(Compiler *c, int node);
 /* the plain `K::X = v` writes of the key, chained by const_writes_next too */
 int const_path_writes_head(Compiler *c, const char *key);
+/* True if any non-plain ConstantPath* write/target (or dropped target) exists for key. */
+int const_has_other_path_writes(Compiler *c, const char *key);
 /* The one write of the constant `name`, a plain `name = v` or a top-level
    path write, where the program writes the name once; -1 otherwise. */
 int const_writes_single(Compiler *c, const char *name);

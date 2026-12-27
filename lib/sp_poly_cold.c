@@ -5593,6 +5593,7 @@ sp_bool sp_feat_base_same(sp_RbVal base, sp_RbVal given, const char *hook) {
 }
 
 SP_COLD void sp_raise_frozen_obj(sp_RbVal v, const char *what) {
+  sp_lir_nogc_clear();
   SP_GC_ROOT_RBVAL(v);
   what = sp_frozen_what(v, what);
   SP_GC_ROOT_STR(what);
@@ -6264,6 +6265,8 @@ static void sp_poly_obj_aref_chk(sp_RbVal v, sp_RbVal key);   /* defined below *
 sp_RbVal sp_poly_arr_get_hash_cold(sp_RbVal a, sp_int i) {
   /* an Array of one kind of element, the common one here (the general Array is the caller's) */
   if (a.tag == SP_TAG_OBJ && a.v.p && sp_poly_is_array_kind(a.cls_id)) return sp_poly_arr_get(a, i);
+  SP_GC_SAVE();
+  SP_GC_ROOT_RBVAL(a);
   /* a bare Object.new or BasicObject.new has no #[]: the NoMethodError naming
      the index, where the read answered nil (here, out of the hot path, as the
      emitter's guard ahead of each read cost optcarrot's pixel loops) */

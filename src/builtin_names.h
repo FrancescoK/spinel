@@ -156,6 +156,8 @@ typedef struct {
 int builtin_method_arity(const char *cls, const char *m, int *out);
 int builtin_method_known(const char *cls, const char *m);
 int builtin_method_known_any(const char *m);
+int builtin_instance_name_known(const char *m);
+int builtin_any_table_has_name(const char *m);
 int builtin_method_fixed_any(const char *m);
 const char *builtin_method_params(const char *owner, const char *m, int *in_c);
 int builtin_class_arity_spec(const char *cls, const char *m, int *min, int *max,
@@ -259,6 +261,7 @@ static inline int is_message_name(const char *n) { return n && sp_streq(n, "mess
 static inline int is_range_membership(const char *n) { return bn_has(n, BN_RANGE_MEMBERSHIP); } /* cover? include? member? ===: Range membership predicates */
 static inline int is_each_walk_or_with_index(const char *n) { return bn_has(n, BN_EACH_WALK_OR_WITH_INDEX); } /* each each_entry reverse_each each_with_index */
 static inline int is_call_or_yield(const char *n) { return bn_has(n, BN_CALL_OR_YIELD); }  /* call () [] yield: is_call_alias's names and yield */
+static inline int is_block_given_name(const char *n) { return n && (sp_streq(n, "block_given?") || sp_streq(n, "iterator?")); }
 static inline int is_proc_invoke(const char *n) { return is_call_or_yield(n) || sp_streq(n, "==="); }    /* call () [] yield ===: every name that invokes a Proc */
 static inline int is_quantifier_or_count(const char *n) { return bn_has(n, BN_QUANTIFIER_OR_COUNT); }  /* all? any? none? one? count: is_quantifier's names and count */
 static inline int is_array_self_mutator0(const char *n) { return bn_has(n, BN_P_IS_ARRAY_SELF_MUTATOR0); }   /* push append unshift: a bare call answering the Array itself */

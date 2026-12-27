@@ -388,7 +388,7 @@ sp_RbVal sp_raise_unrouted(const char *cls, const char *msg) {
 }
 /* NoMethodError for a String method reaching a nil (NULL) receiver,
    matching CRuby's "undefined method 'upcase' for nil" message shape. */
-void sp_nil_recv(const char*meth){SP_GC_ROOT_STR(meth);
+void sp_nil_recv(const char*meth){sp_lir_nogc_clear(); SP_GC_ROOT_STR(meth);
   size_t cap=strlen(meth)+32;
   char*msg=sp_str_alloc_raw(cap);
   snprintf(msg,cap,"undefined method '%s' for nil",meth);
@@ -443,7 +443,7 @@ void sp_exc_stage_recv(sp_RbVal v);   /* generated TU: stages FrozenError#receiv
 void sp_raise_locked_str(void) {
   sp_raise_cls("RuntimeError", "can't modify string; temporarily locked");
 }
-void sp_raise_frozen_str(const char*s){if(sp_str_is_locked(s))sp_raise_locked_str();SP_GC_ROOT_STR(s);
+void sp_raise_frozen_str(const char*s){sp_lir_nogc_clear(); if(sp_str_is_locked(s))sp_raise_locked_str();SP_GC_ROOT_STR(s);
   /* an instance of a program's String subclass is named by its class, as CRuby's message names it (sp_frozen_what) */
   sp_String*own=sp_str_fd_owner(s);SP_GC_ROOT(own);
   const char*what=own?sp_frozen_what(sp_box_obj(own,SP_BUILTIN_STRBUF),&("\xff" "can't modify frozen String")[1]):&("\xff" "can't modify frozen String")[1];SP_GC_ROOT_STR(what);

@@ -131,7 +131,8 @@ static int op_operand_is_plain_read(Compiler *c, int id) {
    pre-rendered receiver, container-kind, and 0..2 argument expressions.
    want_handle=0 emits the row's native return face (unwrapped; still
    sp_String * when bop_returns_handle(row) is true); want_handle=1 promotes a
-   bytes-face TY_STRING result to sp_String * via sp_strface_h_bytes(). */
+   bytes-face TY_STRING result to sp_String * via sp_strface_h_bytes(). Both
+   legacy emit_op_template and LIR emit_lir_call_op share this renderer. */
 void bop_emit_plain_template(const BuiltinOp *row, const BopPlainArgs *a,
                              int want_handle, Buf *b) {
 #ifndef NDEBUG

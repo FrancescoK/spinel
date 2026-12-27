@@ -11326,7 +11326,7 @@ static int hc_builtin_call_ok(Compiler *c, int id, int stmt, HcRegion *r) {
      hc_push_own_stmt, not part of an expression such as `c && (a << i)`):
      like a store past the length, it grows (and so may move) its array, and
      the statement reads the headers again after it (hc_after_stmt). */
-  if (stmt && ty_is_num_array(rt) && cplan_array_push(c, id, rt) == CP_PUSH_ONE &&
+  if (stmt && ty_is_num_array(rt) && cplan_array_push(c, id, rt, NULL) == CP_PUSH_ONE &&
       (repr_of(c, av[0]).as_ty == ty_array_elem(rt) || (rt == TY_INT_ARRAY && hc_promoted_int(c, av[0]))) &&
       an_node_dropped(c, id) && hc_push_own_stmt(c, id)) {
     hc_note_grow(r, id, rt == TY_FLOAT_ARRAY ? HCG_PUSH_FLOAT : HCG_PUSH_INT);
@@ -26521,7 +26521,7 @@ static int emit_array_mutate_stmt_body(Compiler *c, int id, Buf *b, int indent) 
       !read_rebound_by(c, recv, argv[1]) && !read_rebound_by(c, recv, argv[0]))
     return 0;
   if (ty_is_hash(rt)) return emit_hash_store_stmt(c, id, name, recv, rt, argc, argv, b, indent);
-  ArrayPushKind pushing = cplan_array_push(c, id, rt);
+  ArrayPushKind pushing = cplan_array_push(c, id, rt, NULL);
   if (rt == TY_POLY_ARRAY && !pushing) return emit_poly_array_mutate_stmt(c, id, name, recv, argc, argv, b, indent);
   if (rt == TY_POLY && is_push_alias(name) && (argc >= 1 || sp_streq(name, "push")))
     return emit_poly_push_stmt(c, id, nt, name, recv, argc, argv, b, indent);
