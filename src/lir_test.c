@@ -1,4 +1,4 @@
-/* lir_test.c -- what src/lir.c promises, tested without a
+/* lir_test.c -- what src/lir.c and src/lir_emit.c promise, tested without a
    Ruby program (--check-lir). A check is worth what it refuses, so every
    message has a method that is right but for one change. */
 #include "lir.h"
@@ -247,12 +247,95 @@ static void lir_test_two_entries(LirTally *t) {
   }
 }
 
+/* ---- simplification ---- */
+static void lir_expect_dump(LirTally *t, const char *what, const LirFunc *fn, const char *want) {
+  Buf got = { NULL, 0, 0 };
+  lir_dump(fn, &got);
+  lir_expect(t, what, got.p, want);
+  free(got.p);
+}
+/* A branch whose two sides reach a join with a value each, the first of
+   them through two blocks that only lead on, and a block nothing reaches. */
+static void lir_test_threading(LirTally *t) {
+  LirFunc *fn = lir_func_new("join");
+  lir_set_ret_type(fn, LIR_INT);
+  int flag = lir_local(fn, LIR_BOOL, "lv_flag", 1);
+  for (int b = 0; b < 5; b++) lir_block(fn, NULL, 0);
+  int join = lir_block(fn, (int[]){ LIR_INT }, 1), out = lir_block(fn, (int[]){ LIR_INT }, 1);
+  int one = lir_const_int(fn, 0, 1, -1), two = lir_const_int(fn, 0, 2, -1);
+  lir_branch(fn, 0, lir_load(fn, 0, flag, -1), 1, 2, -1);
+  lir_jump(fn, 1, 3, NULL, 0, -1);
+  lir_jump(fn, 2, join, &two, 1, -1);
+  lir_jump(fn, 3, join, &one, 1, -1);
+  lir_return(fn, 4, one, -1);
+  int joined = lir_block_param(fn, join, 0);
+  int sum = lir_binop(fn, join, LIR_ADD, joined, joined, -1);
+  lir_jump(fn, join, out, &sum, 1, -1);
+  lir_return(fn, out, lir_block_param(fn, out, 0), -1);
+  lir_simplify(fn);
+  lir_expect(t, "a join simplified", lir_verify(fn), NULL);
+  lir_expect_dump(t, "a join simplified", fn,
+    "join: sp_int\n"
+    "  param lv_flag: sp_bool\n"
+    "  b0:\n"
+    "    v2: sp_int = int 1\n"
+    "    v3: sp_int = int 2\n"
+    "    v4: sp_bool = load lv_flag\n"
+    "    branch v4 b1 with v2 else b1 with v3\n"
+    "  b1:\n"
+    "    v0: sp_int = param\n"
+    "    v5: sp_int = binop add v0, v0\n"
+    "    return v5\n");
+  lir_func_free(fn);
+}
+/* An endless loop with nothing in it keeps one block to go round in. */
+static void lir_test_empty_ring(LirTally *t) {
+  LirFunc *fn = lir_func_new("ring");
+  for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
+  for (int b = 0; b < 4; b++) lir_jump(fn, b, b == 3 ? 1 : b + 1, NULL, 0, -1);
+  lir_simplify(fn);
+  lir_expect(t, "an empty endless loop", lir_verify(fn), NULL);
+  lir_expect_dump(t, "an empty endless loop", fn, "ring: void\n  b0:\n    jump b1\n  b1:\n    jump b1\n");
+  lir_func_free(fn);
+}
+/* A loop's body is put before what follows the loop, however they were built. */
+static void lir_test_order(LirTally *t) {
+  LirFunc *fn = lir_func_new("order");
+  for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
+  int flag = lir_const_bool(fn, 0, 1, -1);
+  lir_jump(fn, 0, 1, NULL, 0, -1);
+  lir_branch(fn, 1, flag, 3, 2, -1);
+  lir_poll(fn, 2, "sp_after()", -1);
+  lir_return_void(fn, 2, -1);
+  lir_poll(fn, 3, "sp_poll()", -1);
+  lir_jump(fn, 3, 1, NULL, 0, -1);
+  lir_simplify(fn);
+  lir_expect(t, "a loop put in order", lir_verify(fn), NULL);
+  lir_expect_dump(t, "a loop put in order", fn,
+    "order: void\n"
+    "  b0:\n"
+    "    v0: sp_bool = bool true\n"
+    "    jump b1\n"
+    "  b1:\n"
+    "    branch v0 b2 else b3\n"
+    "  b2:\n"
+    "    poll collects\n"
+    "    jump b1\n"
+    "  b3:\n"
+    "    poll collects\n"
+    "    return\n");
+  lir_func_free(fn);
+}
+
 int lir_self_test(void) {
   LirTally t = { 0, 0 };
   lir_test_structure(&t);
   lir_test_types(&t);
   lir_test_verify(&t);
   lir_test_two_entries(&t);
+  lir_test_threading(&t);
+  lir_test_empty_ring(&t);
+  lir_test_order(&t);
   printf("lir: %d checks, %d failed\n", t.nchecks, t.nfailed);
   return t.nfailed;
 }

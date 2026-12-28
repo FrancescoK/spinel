@@ -15,10 +15,13 @@
 
      lir_func_new, the builders     src/lir.c
      lir_verify_structure
-     lir_verify */
+     lir_simplify
+     lir_verify
+     lir_dump prints it             src/lir_emit.c */
 #ifndef SPINEL_LIR_H
 #define SPINEL_LIR_H
 
+#include "codegen_internal.h"
 #include "repr.h"
 
 /* ---- types ----
@@ -219,6 +222,18 @@ const char *lir_verify_structure(const LirFunc *fn);
    value is computed on every way to where it is read and every step, edge and
    return has the types it needs. */
 const char *lir_verify(const LirFunc *fn);
+
+/* ---- simplifying ----
+   Of a method lir_verify_structure passed. Blocks that only lead on to
+   another are skipped, a jump to a bare return becomes the return, blocks
+   nothing reaches are dropped, and the rest are put in the order they are
+   printed in: a branch's block for a true condition follows it, so a loop's
+   body comes before what is after the loop. Block numbers change. */
+void lir_simplify(LirFunc *fn);
+
+/* ---- printing (src/lir_emit.c) ---- */
+/* The method for a reader. */
+void lir_dump(const LirFunc *fn, Buf *out);
 
 /* --check-lir: the checks above, against methods built to pass them and
    to fail them (src/lir_test.c). Answers how many went wrong. */
