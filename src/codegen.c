@@ -3356,15 +3356,26 @@ static int proc_local_needs_volatile(Compiler *c, int create, LocalVar *lv) {
 /* Does this scope read `__callee__`? Only such a method needs the called-name
    channel (#3729). */
 int scope_reads_callee(Compiler *c, int si) {
+  /* (each call of the scope's method asks: a scope's nodes are read once, and codegen only adds to them) */
+  static const NodeTable *of;
+  static int nscopes, *asked;
+  static unsigned char *reads;
   const NodeTable *nt = c->nt;
+  if (of != nt || nscopes != c->nscopes) {
+    of = nt; nscopes = c->nscopes;
+    free(asked); free(reads);
+    asked = sp_xcalloc((size_t)nscopes + 1, sizeof *asked);
+    reads = sp_xcalloc((size_t)nscopes + 1, 1);
+  }
+  if (si < 0 || si >= nscopes) return 0;
   int nids = 0; const int *ids = cg_scope_nodes(c, si, &nids);
-  for (int k = 0; k < nids; k++) {
-    int id = ids[k];
+  for (; asked[si] < nids && !reads[si]; asked[si]++) {
+    int id = ids[asked[si]];
     if (nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "receiver") >= 0) continue;
     const char *nm = nt_str(nt, id, "name");
-    if (nm && sp_streq(nm, "__callee__")) return 1;
+    if (nm && sp_streq(nm, "__callee__")) reads[si] = 1;
   }
-  return 0;
+  return reads[si];
 }
 
 /* Does pattern `id` (a `case/in` branch's, or a part of one) hold a Regexp,
