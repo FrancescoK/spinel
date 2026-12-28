@@ -8001,6 +8001,19 @@ static SP_INLINE sp_RbVal sp_yielder_push(sp_RbVal yielder, sp_RbVal value) {
   sp_Fiber_yield(sp_yield_one(value));
   return yielder;
 }
+/* x << n boxed: a result that leaves the word is a Bignum under
+   --int-overflow=promote, and raises or wraps per mode otherwise (sp_int_shl) */
+static inline sp_RbVal sp_box_int_shl(sp_int x, sp_int n) {
+#ifdef SP_INT_OVERFLOW_MODE_PROMOTE
+  if (n >= 0 && x != 0) {
+    const sp_int w = (sp_int)(sizeof(sp_int) * 8);
+    sp_int r = n >= w ? 0 : (sp_int)((uintptr_t)x << n);
+    if (n >= w || (r >> n) != x)
+      return sp_box_bigint(sp_bigint_shl(sp_bigint_new_int(x), n));
+  }
+#endif
+  return sp_box_int(sp_int_shl(x, n));
+}
 static SP_O0_INLINE sp_RbVal sp_poly_shl(sp_RbVal a, sp_RbVal b) { b = sp_arr_res(b);
   /* Proc#<< composes the other way round: `f << g` calls g then f (#2880) */
   if (a.tag == SP_TAG_OBJ && a.cls_id == SP_BUILTIN_PROC) {
@@ -8084,23 +8097,13 @@ static SP_O0_INLINE sp_RbVal sp_poly_shl(sp_RbVal a, sp_RbVal b) { b = sp_arr_re
      Queue, Proc and a user class were all answered above. */
   if (a.tag != SP_TAG_INT && a.tag != SP_TAG_BIGINT) return sp_poly_binop_bad("<<", a, b);
   /* Integer#<<. A Bignum receiver shifts as a Bignum; an int receiver whose
-     result escapes the word promotes under --int-overflow=promote and
-     raises/wraps per mode otherwise (sp_int_shl carries those semantics). */
+     result escapes the word is sp_box_int_shl's. */
   if (a.tag == SP_TAG_BIGINT)
     return sp_box_bigint(sp_bigint_shl((sp_Bigint *)a.v.p, sp_poly_bit_operand(b, 1)));
-  {
-    sp_int x = sp_poly_to_i(a), n = sp_poly_bit_operand(b, 1);
-#ifdef SP_INT_OVERFLOW_MODE_PROMOTE
-    if (n >= 0 && x != 0) {
-      const sp_int w = (sp_int)(sizeof(sp_int) * 8);
-      sp_int r = n >= w ? 0 : (sp_int)((uintptr_t)x << n);
-      if (n >= w || (r >> n) != x)
-        return sp_box_bigint(sp_bigint_shl(sp_bigint_new_int(x), n));
-    }
-#endif
-    return sp_box_int(sp_int_shl(x, n));
-  }
+  return sp_box_int_shl(sp_poly_to_i(a), sp_poly_bit_operand(b, 1));
 }
+/* Two boxed Integers, as a call that has tested both tags shifts them */
+static inline SP_UNUSED sp_RbVal sp_poly_shl_ints(sp_RbVal a, sp_RbVal b) { return sp_box_int_shl(a.v.i, b.v.i); }
 /* sp_poly_bsub_op for each operator an element's or an attribute's
    op-assign folds with (`a[0] += v`, `o.v += v`): bsub_op_fn names them */
 #define SP_POLY_BSUB_FN(nm, op) \
