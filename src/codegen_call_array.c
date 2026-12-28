@@ -2504,10 +2504,10 @@ int emit_call_append_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
   };
   if (recv >= 0 && repr_of(c, recv).kind == RK_BOXED) {
     const ArrArm *arm = ARR_ARM_FIND(k_poly_append_arms, name, argc);
-    /* (a `&`, `|` or `^` the program gives a builtin's class, Integer's or true's, is the class dispatch's to find,
-       as its `+` is: sp_poly_bitop asks the program's own classes alone) */
-    if (arm && arm->op == PAPP_BITOP && !g_arm.builtin_arm && !cplan_builtin_call(c, id) &&
-        cplan_builtin_reopened_defines(c, name)) arm = NULL;
+    /* (an operator the program gives a builtin's class, Integer's or true's, is the class dispatch's to find: the
+       runtime's helpers ask the program's own classes alone) */
+    if (arm && arm->op != PAPP_SETOP && !g_arm.builtin_arm && !cplan_builtin_call(c, id) &&
+        cplan_builtin_reopened_defines(c, name) && emit_poly_method_dispatch(c, id, b)) return 1;
     if (arm) {
       switch (arm->op) {
       case PAPP_SHL: {
