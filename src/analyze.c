@@ -12902,14 +12902,6 @@ static void bam_retarget(NodeTable *nt, int id, const char *sym, const char *wna
   nt_node_set_str(nt, av[0], "value", wname);
 }
 
-/* Is n a `method` call on the local `nm` of scope sc? */
-static int bam_method_of_local(Compiler *c, int n, const char *nm, int sc) {
-  const NodeTable *nt = c->nt;
-  if (n < 0 || nt_kind(nt, n) != NK_CallNode || !nt_name_is(nt, n, SYM_METHOD)) return 0;
-  int r = nt_ref(nt, n, "receiver");
-  const char *rn = r >= 0 && nt_kind(nt, r) == NK_LocalVariableReadNode ? nt_str(nt, r, "name") : NULL;
-  return rn && c->nscope[r] == sc && sp_streq(rn, nm);
-}
 /* Is sym a method true or false has without the program? */
 static int bam_bool_builtin_name(const char *sym) {
   static const char *const owners[] = { "TrueClass", "FalseClass", "Object", "Kernel" };
@@ -12918,11 +12910,10 @@ static int bam_bool_builtin_name(const char *sym) {
   return builtin_object_method_known(sym);
 }
 /* Must a true or false receiver's Method of the program's def (scope rd) be
-   left to the boxed lookup? Where a `&x.method(...)` boxes the local, the
-   name is a builtin's too, Object and the receiver's class both define it,
-   or the def takes a block, the wrapper's call would not be the def's. */
-static int bam_bool_def_unfit(Compiler *c, int recv, const char *sym, int rd) {
-  const NodeTable *nt = c->nt;
+   left to the boxed lookup? Where the name is a builtin's too, Object and
+   the receiver's class both define it, or the def takes a block, the
+   wrapper's call would not be the def's. */
+static int bam_bool_def_unfit(Compiler *c, const char *sym, int rd) {
   if (bam_bool_builtin_name(sym)) return 1;
   /* (a `&b` def of Object's takes the boxed self, and builds; the class's own does not) */
   if (c->scopes[rd].blk_param && c->scopes[rd].class_id != comp_core_class(c, CORE_OBJECT)) return 1;
@@ -12933,16 +12924,7 @@ static int bam_bool_def_unfit(Compiler *c, int recv, const char *sym, int rd) {
     if (k->class_id == comp_core_class(c, CORE_OBJECT)) object_def = 1;
     else if (is_boolean_class_name(c->classes[k->class_id].name)) bool_def = 1;
   }
-  if (object_def && bool_def) return 1;
-  const char *nm = recv >= 0 && nt_kind(nt, recv) == NK_LocalVariableReadNode ? nt_str(nt, recv, "name") : NULL;
-  if (!nm) return 0;
-  NT_FOREACH_KIND(nt, NK_BlockArgumentNode, ba)
-    if (bam_method_of_local(c, nt_ref(nt, ba, "expression"), nm, c->nscope[recv])) return 1;
-  NT_FOREACH_KIND(nt, NK_LocalVariableWriteNode, w) {
-    const char *wn = nt_str(nt, w, "name");
-    if (wn && !strncmp(wn, "__fwdc_", 7) && bam_method_of_local(c, nt_ref(nt, w, "value"), nm, c->nscope[recv])) return 1;
-  }
-  return 0;
+  return object_def && bool_def;
 }
 
 typedef struct {
@@ -13444,7 +13426,7 @@ static int bam_resolve_builtin_meta(Compiler *c, int id, int recv, const char *b
       int gm = bam_guarded_copy_module(c, rd, sym);
       if (gm < 0 || cplan_method_vis(c, id, gm, sym, 0, NULL) != SP_VIS_PUBLIC) rd = -1;
     }
-    if (rd >= 0 && rt == TY_BOOL && bam_bool_def_unfit(c, recv, sym, rd)) rd = -1;
+    if (rd >= 0 && rt == TY_BOOL && bam_bool_def_unfit(c, sym, rd)) rd = -1;
     if (rd < 0 && !bpriv) return 0;
     /* (a guarded include's copy, `class String; include M if c`: the capture raises CRuby's NameError where the
        include has not run, bam_guarded_copy_capture) */
