@@ -477,6 +477,25 @@ already answers, or should:
 - a list of names, or a walk over class bodies, collected for a fact the
   load record holds (`elab_names_method`, `elab_defines`, `elab_entries`).
 
+## Methods written through steps (`--lir`)
+
+With `--lir`, a method that is simple enough is written as typed steps in
+basic blocks first, and its C function is printed from those (`src/lir.h`).
+Every other method goes to the emitters whole, and without the flag every
+method does.
+
+The steps own three things: the order the work is done in, which C local
+keeps a value, and which values the collector is told of. They decide
+nothing about Ruby. The method a call reaches, what an operator means for
+its operands, how a value is represented and where a loop polls are asked of
+the layers above (`src/lir_lower.c`), and a method is left to the emitters
+where a layer's answer is one the steps do not hold. So a change to what a
+program means never belongs in `src/lir*`. A new kind of step says in one
+table, `lir_op_info`, whether it may collect and where it may be printed.
+The planner, the plan's checker and the printer all read it there.
+
+`--dump-lir` prints each method's steps, or why it has none.
+
 ## Measuring remaining emission work
 
 `make arch-kpi-report` shows source counts, their ceilings and the files
@@ -513,6 +532,7 @@ the count it reports.
 | counted setters        | the tables `infer_type` reads are written only through their setters                                                                                                                                                                                                               | `make ty-setter-check`                                                                                                                                                 |
 | `SPINEL_ELAB_CHECK=1`  | the load record's order against `prog_order` and `prog_sort`, the map and the record the walk made against ones made after it, class headers, def owners, the class tables against the record's surface, and each call's version in the call plan's frame against the map as it is | set on any compile: `spinel-elab-check:` lines on stderr, each family's counts last                                                                                    |
 | `SPINEL_ELAB_MOVE=1`   | the call plan's frame moves its parent map at every node it places; a question may hold the map across a placement, so the ones it moved from must stay readable until the frame ends                                                                                              | `make elab-move-san-test`: its programs compiled by `build/spinel-san`, failing on a sanitizer report                                                                  |
+| `--check-lir`          | the checks a method written through steps passes before its C is printed, against methods built to pass and to fail each | `make lir-test` (part of `make gate`), which then compares the programs in `test/lir` with CRuby and with the list of methods that have steps |
 | load-graph test        | each test/load_graph program's output, and its `--dump-load-record` against its `.load-record`                                                                                                                                                                                    | `make load-graph-test` (part of `make test`)                                                                                                                           |
 | load-record oracle     | the load record's definitions, constant writes, class bodies and mixins against those CRuby's load phase runs, traced                                                                                                                                                              | `ruby tools/load_record_oracle.rb PROGRAM...`                                                                                                                          |
 | `SPINEL_TAG_CHECK=1`   | the tags names are made from (comp_node_tag): each parsed node's and each appended node's, after the C is made, against one another; two nodes with one tag would give two values one name                                                                                                 | set on any compile: a `spinel-tag-check:` line with the counts on stderr, and one per tag given twice                                                                 |
