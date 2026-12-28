@@ -13078,6 +13078,7 @@ static long long while_run_step(Compiler *c, int id) {
 static int while_in_region(Compiler *c, int id) {
   if (g_hc) return 1;
   HcRegion r; memset(&r, 0, sizeof r);
+  r.inl = hc_in_splice_or_expr();
   int ok = hc_node_ok(c, nt_ref(c->nt, id, "predicate"), 0, &r) && hc_node_ok(c, nt_ref(c->nt, id, "statements"), 1, &r);
   hc_region_free(&r);
   return ok;
@@ -13085,13 +13086,19 @@ static int while_in_region(Compiler *c, int id) {
 int while_pass_polls(Compiler *c, int id, int nest) {
   return loop_pass_polls(c, nt_ref(c->nt, id, "statements"), !while_counted(c, id), nest + 1);
 }
+/* Does an unproved loop id, were it in a region, take its polls once per run
+   of the passes its step tells (while_run_step)? Those of threads and of
+   finalizers, which no loop's place spares, as the signals'. */
+static int while_takes_steps(Compiler *c, int id, int nest) {
+  return (g_cgp.uses_threads || g_cgp.uses_finalizers || while_pass_polls(c, id, nest)) &&
+         !nt_loop_post(c->nt, id) && while_run_step(c, id);
+}
 WhilePolls while_polls(Compiler *c, int id, int nest) {
   if (poll_in_pure(c, id)) return WHILE_PASSES;
   int pure = poll_pure_loop(c, id), sees = pure && loop_rescue_sees_interrupt(c, id);
   if (pure && !sees) return WHILE_REGION;
   if (poll_chunk_loop(c, id) && (sees || nest == 0 || !while_counted(c, id))) return WHILE_RUNS;
-  return while_pass_polls(c, id, nest) &&
-         !nt_loop_post(c->nt, id) && while_run_step(c, id) && while_in_region(c, id) ? WHILE_STEPS : WHILE_PASSES;
+  return while_takes_steps(c, id, nest) && while_in_region(c, id) ? WHILE_STEPS : WHILE_PASSES;
 }
 static void emit_while(Compiler *c, int id, Buf *b, int indent, int is_until) {
   WhilePolls polls = while_polls(c, id, g_loop_poll.poll_nest);
@@ -13255,18 +13262,16 @@ static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_unti
     int chunkable = pr && (g_cgp.uses_threads || g_cgp.uses_finalizers || sig_polls()) && while_takes_runs(c, id);
     long long cstep = 0;
     Buf cv = {0}, cb = {0};
-    if (chunkable && !proved) {
+    if (pr && !proved && while_takes_steps(c, id, g_loop_poll.poll_nest)) {
       cstep = while_run_step(c, id);
-      if (cstep) {
-        Buf cpre2; memset(&cpre2, 0, sizeof cpre2);
-        CgPre sv_pre2 = cg_pre_enter(&cpre2, indent + 1);
-        int a = nt_ref(nt, pred, "arguments"), ac = 0; const int *av = nt_arr(nt, a, "arguments", &ac);
-        emit_expr(c, nt_ref(nt, pred, "receiver"), &cv);
-        emit_expr(c, av[0], &cb);
-        cg_pre_leave(sv_pre2);
-        if ((cpre2.p && cpre2.p[0]) || !cv.p || !cb.p) cstep = 0;
-        free(cpre2.p);
-      }
+      Buf cpre2; memset(&cpre2, 0, sizeof cpre2);
+      CgPre sv_pre2 = cg_pre_enter(&cpre2, indent + 1);
+      int a = nt_ref(nt, pred, "arguments"), ac = 0; const int *av = nt_arr(nt, a, "arguments", &ac);
+      emit_expr(c, nt_ref(nt, pred, "receiver"), &cv);
+      emit_expr(c, av[0], &cb);
+      cg_pre_leave(sv_pre2);
+      if ((cpre2.p && cpre2.p[0]) || !cv.p || !cb.p) cstep = 0;
+      free(cpre2.p);
     }
     /* (a quiet loop has none left there; its body takes none either) */
     int cond_polls = (polls_in_cond && !quiet) || cstep;
