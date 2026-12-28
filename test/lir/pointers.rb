@@ -1,0 +1,94 @@
+class Node
+  attr_accessor :v, :nxt
+  def initialize(v, nxt)
+    @v = v
+    @nxt = nxt
+  end
+end
+def mk(v, n)
+  Node.new(v, n)
+end
+def first(a, b) = a
+def flag(f, n) = f ? n : nil
+def nil_and_new(n) = flag(n.nil?, mk(1, nil))
+def keep(n, k)
+  a = mk(k, n)
+  b = mk(k + 1, a)
+  c = first(a, mk(k + 2, b))
+  k > 3 ? b : c
+end
+def held(n)
+  first(n, mk(3, nil))
+end
+def alt(n, k)
+  x = n
+  y = mk(k, nil)
+  while k > 0
+    t = x
+    x = y
+    y = t
+    mk(k, nil)
+    k -= 1
+  end
+  first(x, y)
+end
+def ornil(n, k) = n || mk(k, nil)
+def andnil(n, k) = n && mk(k, nil)
+def maybe(k)
+  if k > 2
+    mk(k, nil)
+  end
+end
+def early(n, k)
+  return n if k == 0
+  m = mk(k, n)
+  while k > 0
+    return m if k == 2
+    m = mk(k, m)
+    k -= 1
+  end
+  nil
+end
+def str(n)
+  s = "neg"
+  s = "pos" if n > 0
+  s
+end
+def pickstr(s, n)
+  t = s
+  while n > 0
+    mk(n, nil)
+    n -= 1
+  end
+  t
+end
+def rec(n, d)
+  return n if d == 0
+  a = rec(mk(d, n), d - 1)
+  b = rec(n, d - 1)
+  first(a, b)
+end
+def unused(n)
+  mk(n, nil)
+  x = mk(n, nil)
+  n
+end
+def sum(l)
+  s = 0
+  while l
+    s = s * 31 % 1000003 + l.v
+    l = l.nxt
+  end
+  s
+end
+i = 0
+r = 0
+while i < 3000
+  b = mk(i, nil)
+  r += sum(keep(b, i % 6)) + sum(held(b)) + sum(alt(b, i % 5)) + sum(ornil(nil, i)) + sum(ornil(b, i))
+  r += sum(andnil(b, i)) + sum(andnil(nil, i)) + sum(maybe(i % 5)) + sum(early(b, i % 4)) + unused(i)
+  r += sum(nil_and_new(b)) + sum(nil_and_new(nil)) + pickstr("ab" + i.to_s, i % 7).size + str(i % 2).size
+  r += sum(rec(b, 4))
+  i += 1
+end
+p r
