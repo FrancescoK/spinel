@@ -497,11 +497,15 @@ static void emit_numeric_match_nomethod(Compiler *c, int id, const char *name, i
 static void emit_str_re_matchdata(Compiler *c, int id, const char *pat, const Buf *pattern_setup,
                                   int recv, TyKind rt, int argc, const int *argv, Buf *b) {
   Buf mb; memset(&mb, 0, sizeof mb);
-  if (argc == 1 && !pattern_setup && rt != TY_POLY && rt != TY_NIL && rt != TY_BOOL &&
-      yield_site_type(c, recv) != TY_POLY && recv_never_nil(c, recv)) {
+  int plain = argc == 1 && !pattern_setup && yield_site_type(c, recv) != TY_POLY;
+  int never_nil = plain && recv_never_nil(c, recv);
+  if (plain && (rt == TY_STRING || (never_nil && rt != TY_POLY && rt != TY_NIL && rt != TY_BOOL))) {
     /* recv is the subject string; emit_match_recv_subject coerces a nilable
-       receiver (`@message.subject.match(/re/)`) to the const char* slot */
-    buf_printf(&mb, "sp_re_matchdata(%s, ", pat); emit_match_recv_subject(c, id, recv, &mb); buf_puts(&mb, ")");
+       receiver (`@message.subject.match(/re/)`) to the const char* slot,
+       where a nil raises as match?'s does */
+    buf_printf(&mb, "sp_re_matchdata(%s, %s", pat, never_nil ? "" : "sp_nil_recv_named(");
+    emit_match_recv_subject(c, id, recv, &mb);
+    buf_puts(&mb, never_nil ? ")" : ", \"match\"))");
   } else {
     emit_string_matchdata_multi(c, recv, rt, pat, pattern_setup, argc, argv, &mb);
   }
