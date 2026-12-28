@@ -34527,16 +34527,12 @@ static int emit_call_object_attr_reader(Compiler *c, int id, Buf *b) {
 /* Bare call resolving to a top-level `def` (Object's private instance method)
    ahead of Kernel builtin arms. */
 static int emit_call_bare_top_def(Compiler *c, int id, Buf *b) {
-  int ecls = -1;
-  const char *bn = nt_str(c->nt, id, "name");
-  if (cplan_bare_top_def(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id, &ecls) < 0 ||
-      (g_cg.self.ie_class_id < 0 && bn && is_class_name_name(bn) && call_is_cmethod_class_name(c, id)))
-    return 0;
+  CplanBareTop top;
+  if (!cplan_bare_top_def(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id, &top)) return 0;
   if (emit_or_take_back(c, id, b, emit_operands_in_order)) return 1;
-  CplanTopLive lv;
-  if (ecls >= 0 && cplan_top_def_live(c, id, bn, &lv)) {
+  if (top.run_time && top.ecls >= 0) {
     buf_puts(b, "((");
-    emit_top_def_live_test(c, &lv, b);
+    emit_top_def_live_test(c, &top.live, b);
     buf_puts(b, ") ? (");
     emit_method_call(c, id, b);
     buf_puts(b, ") : (");
