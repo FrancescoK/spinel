@@ -47770,20 +47770,21 @@ static int attr_can_make(const char *name) {
   unsigned char f = (unsigned char)name[0];
   return len > 0 && name[len - 1] != '?' && name[len - 1] != '!' && (f == '_' || f >= 0x80 || isalpha(f));
 }
-static int value_block_name_free_scan(Compiler *c, const char *name, unsigned how) {
+/* (skip: the nodes whose defs and receiverless binder calls do not count, or NULL) */
+static int value_block_name_free_scan(Compiler *c, const char *name, unsigned how, const unsigned char *skip) {
   NodeTable *nt = (NodeTable *)c->nt;
   static const char *const binders[] = { "define_method", "define_singleton_method", "alias_method", "attr",
                                          "attr_reader", "attr_accessor", "attr_writer", "new", "define", NULL };
   int attrs = attr_can_make(name);
   NT_FOREACH_KIND(nt, NK_DefNode, d) {
     const char *dn = nt_str(nt, d, "name");
-    if (dn && !nt_int(nt, d, "node_bi", 0) && ((!(how & NB_NO_DEFS) && sp_streq(dn, name)) || ((how & NB_MM) && is_method_missing_method(dn)))) return 0;
+    if (dn && !(skip && skip[d]) && !nt_int(nt, d, "node_bi", 0) && ((!(how & NB_NO_DEFS) && sp_streq(dn, name)) || ((how & NB_MM) && is_method_missing_method(dn)))) return 0;
   }
   NT_FOREACH_KIND(nt, NK_AliasMethodNode, a)
-    if (!nt_int(nt, a, "node_bi", 0) && value_block_lit_is(nt, nt_ref(nt, a, "new_name"), name)) return 0;
+    if (!(skip && skip[a]) && !nt_int(nt, a, "node_bi", 0) && value_block_lit_is(nt, nt_ref(nt, a, "new_name"), name)) return 0;
   NT_FOREACH_KIND(nt, NK_CallNode, k) {
     const char *cn = nt_str(nt, k, "name");
-    if (!cn || nt_int(nt, k, "node_bi", 0)) continue;
+    if (!cn || nt_int(nt, k, "node_bi", 0) || (skip && skip[k] && nt_ref(nt, k, "receiver") < 0)) continue;
     int w = 0;
     while (binders[w] && !sp_streq(binders[w], cn)) w++;
     if (!binders[w] || (w >= 3 && w <= 6 && !attrs)) continue;
@@ -47856,7 +47857,7 @@ static int value_block_name_free(Compiler *c, const char *name, unsigned how) {
   if (vbn_memo.nt != nt || vbn_memo.count != nt->count || vbn_memo.version != nt->version || vbn_memo.edits != nt->edits)
     vbn_memo_reset(nt);
   signed char *a = &vbn_memo_slot(name)[how & 3];
-  if (*a < 0) *a = (signed char)value_block_name_free_scan(c, name, how);
+  if (*a < 0) *a = (signed char)value_block_name_free_scan(c, name, how, NULL);
   return *a && !comp_name_reader_any(c, name);
 }
 int an_name_binder_free(Compiler *c, const char *name) { return value_block_name_free(c, name, NB_MM); }
@@ -78698,21 +78699,43 @@ int desugar_const_attr_op_assign_at(Compiler *c, LowerCtx *lc, int id) {
    are ordinary calls: this runs before desugar_builtin_scalar_defs, so they
    get the per-call-site copies a written `v + x` gets, and the call plan
    binds the rest the same way. The gate reads the program's text only,
-   since no class is registered yet: a class body of a builtin class's name
-   with a def of an operator that builtin class has (builtin_method_known).
+   since no class is registered yet: anything that may give a method the
+   operator's name (value_block_name_free_scan) outside the classes that are
+   the program's own, so in a builtin class, in a module, which may be mixed
+   into one, or at the top level.
    The rewrite is what Ruby means for a value of any class, so one of a
    class that did not reopen the operator still gets the builtin answer. */
-static int ow_reopened(const NodeTable *nt, const char *op) {
+/* The nodes in the classes of the program's own, whose methods no builtin value answers by. A class header of a
+   builtin's name is none, nor one of a constant assigned another's value (`N = Integer; class N`), nor what such a
+   header holds inside a class of the program's (`class ::Integer`). */
+static unsigned char *ow_own_classes(const NodeTable *nt) {
+  size_t n = (size_t)nt->count + 1;
+  unsigned char *own = sp_xcalloc(n, 1), *other = sp_xcalloc(n, 1);
+  const char **alias = NULL;
+  int na = 0, cap = 0;
+  NT_FOREACH_KIND(nt, NK_ConstantWriteNode, w) {
+    int v = nt_ref(nt, w, "value");
+    if (v < 0 || (nt_kind(nt, v) != NK_ConstantReadNode && nt_kind(nt, v) != NK_ConstantPathNode)) continue;
+    if (na == cap) alias = sp_xrealloc(alias, sizeof *alias * (size_t)(cap = cap ? cap * 2 : 16));
+    alias[na++] = nt_str(nt, w, "name");
+  }
   NT_FOREACH_KIND(nt, NK_ClassNode, k) {
     const char *cn = class_def_name(nt, k);
-    if (!cn || !builtin_method_known(cn, op)) continue;
-    int body = class_def_body(nt, k), bn = 0;
-    const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
-    for (int j = 0; j < bn; j++)
-      if (nt_kind(nt, bb[j]) == NK_DefNode && nt_ref(nt, bb[j], "receiver") < 0 &&
-          nt_str(nt, bb[j], "name") && sp_streq(nt_str(nt, bb[j], "name"), op)) return 1;
+    int mine = cn && !is_builtin_reopen(cn);
+    for (int i = 0; i < na && mine; i++) mine = !sp_streq(alias[i], cn);
+    nt_subtree_mark(nt, k, mine ? own : other);
   }
-  return 0;
+  for (size_t i = 0; i < n; i++) if (other[i]) own[i] = 0;
+  free(alias); free(other);
+  return own;
+}
+/* May a value of a builtin class answer operator op by a method of the program's? */
+static int ow_reopened(Compiler *c, const char *op) {
+  if (value_block_name_free_scan(c, op, 0, NULL)) return 0;
+  unsigned char *own = ow_own_classes(c->nt);
+  int hit = !value_block_name_free_scan(c, op, 0, own);
+  free(own);
+  return hit;
 }
 /* n read twice: n and a clone when it is pure, else two reads of a local
    `__ow<role>_N` that a write appended to pre[] assigns n to */
@@ -79525,7 +79548,7 @@ int desugar_reopened_op_write(Compiler *c) {
     if (m == nmemo) {
       if (nmemo == 24) continue;
       snprintf(memo_op[m], sizeof memo_op[0], "%s", bop);
-      memo_ans[m] = ow_reopened(nt, bop);
+      memo_ans[m] = ow_reopened(c, bop);
       nmemo++;
     }
     if (!memo_ans[m]) continue;
