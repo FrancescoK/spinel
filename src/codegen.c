@@ -24736,6 +24736,12 @@ static int object_reopen_class(Compiler *c) {
     if (c->classes[k].name && sp_streq(c->classes[k].name, "Object") && is_builtin_reopen(c->classes[k].name)) return k;
   return -1;
 }
+/* ...where it gives Object an == with an emitted method to call: the == of true, false and nil, whose classes have
+   none of their own. Or -1 */
+static int object_eq_class(Compiler *c) {
+  int ko = object_reopen_class(c);
+  return ko >= 0 && user_op_arm_scope(c, ko, "==", 1, 0, NULL) >= 0 ? ko : -1;
+}
 /* Does the Object reopening ko define one of those comparisons, with an
    emitted method to call? */
 static int class_has_kernel_cmp(Compiler *c, int ko) {
@@ -25054,6 +25060,22 @@ static void emit_user_op_dispatch(Compiler *c, Buf *b, const char *fname, const 
     }
     buf_puts(b, "      break;\n    }\n");
   }
+  /* true, false and nil have no == of their own: Object's, where the class of the value is not given one */
+  { static const struct { int core; const char *cid; } vals[] = {
+      { CORE_TRUECLASS, "SP_PRIM_CID_TRUE" }, { CORE_FALSECLASS, "SP_PRIM_CID_FALSE" }, { CORE_NILCLASS, "SP_PRIM_CID_NIL" } };
+    static const char *const eq[] = { "==", NULL };
+    int ko = derive_eq ? object_eq_class(c) : -1, any = 0;
+    for (int i = 0; ko >= 0 && i < 3; i++) {
+      int k = comp_core_class(c, vals[i].core);
+      if (k >= 0 && user_op_arm_scope(c, k, "==", 1, 0, NULL) >= 0) continue;
+      buf_printf(b, "    case %s:\n", vals[i].cid);
+      any = 1;
+    }
+    if (any) {
+      buf_puts(b, "    {\n      a.cls_id = 0;\n");
+      emit_class_op_arms(c, b, ko, eq, "SP_BUILTIN_OBJECT", "a", 0, 0);
+      buf_puts(b, "      break;\n    }\n");
+    } }
   /* A Rational, Complex or Regexp reopening's == is Object's guarded method
      (desugar_builtin_reopen_methods), which takes self boxed: the boxed
      value of each guard class reaches it under the builtin's own id */
@@ -34454,8 +34476,12 @@ static void emit_toplevel_fns(Compiler *c, Buf *body) {
 int prim_reopened_eq(Compiler *c, TyKind rt, int id) {
   mtab_enter(c);   /* (a survey of the program's reopenings, no call's own read) */
   int found = 0;
+  if (rt == TY_POLY || rt == TY_NIL || rt == TY_BOOL) {
+    int ko = object_eq_class(c);
+    if (ko >= 0 && (id < 0 || call_target(c, id, ko, "!=", 0, NULL) < 0)) found = 1;
+  }
   const char *want = rt == TY_INT ? "Integer" : rt == TY_FLOAT ? "Float" : rt == TY_SYMBOL ? "Symbol" : rt == TY_NIL ? "NilClass" : NULL;
-  for (int k = 0; k < c->nclasses; k++) {
+  for (int k = 0; k < c->nclasses && !found; k++) {
     const char *kn = c->classes[k].name;
     if (!kn || !is_builtin_reopen(kn)) continue;
     int prim = sp_streq(kn, "Integer") || sp_streq(kn, "Float") || sp_streq(kn, "Symbol") || sp_streq(kn, "NilClass") ||
@@ -34487,7 +34513,7 @@ static int class_has_user_binop(Compiler *c, int k) {
       (sp_streq(kn, "Integer") || sp_streq(kn, "Float") || sp_streq(kn, "Symbol") || sp_streq(kn, "NilClass") ||
        sp_streq(kn, "TrueClass") || sp_streq(kn, "FalseClass")))
     return user_op_arm_scope(c, k, "==", 1, 0, NULL) >= 0;
-  if (k == object_reopen_class(c)) return class_has_kernel_cmp(c, k) || root_guard_any_op(c);
+  if (k == object_reopen_class(c)) return class_has_kernel_cmp(c, k) || object_eq_class(c) == k || root_guard_any_op(c);
   if (class_is_exc_reopen(c, k)) return class_has_exc_reopen_ops(c, k, 0);
   int breopen = kn && is_builtin_reopen(kn) && (is_range_or_time_class(kn) || sp_streq(kn, "MatchData"));
   if (!c->classes[k].instantiated && !breopen) return 0;

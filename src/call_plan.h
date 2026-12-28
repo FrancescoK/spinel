@@ -1175,6 +1175,9 @@ CplanStringValue cplan_string_value(Compiler *c, int id);
 int cplan_object_default(Compiler *c, int id, const char *name);
 /* Does a builtin class with a row of its own, one a boxed value can be of, answer name ahead of Object? */
 int cplan_builtin_row_ahead(Compiler *c, int id, const char *name);
+/* Does call id's `name` on nil, or on a true or false whose class has none of its own (cplan_bool_sides), reach a
+   method the program gives NilClass or Object? */
+int cplan_immediate_method(Compiler *c, int id, TyKind rt, const char *name);
 /* Whether a reopening on Object or Kernel supplies a fallback for
    values outside the boxed builtin's domain. */
 int cplan_poly_root_override(Compiler *c, int id, const char *name);

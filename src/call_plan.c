@@ -897,6 +897,9 @@ int cplan_object_default(Compiler *c, int id, const char *name) {
   return cplan_builtin_call(c, id) ? -1 : cplan_core_method(c, id, CORE_OBJECT, name);
 }
 
+int cplan_immediate_method(Compiler *c, int id, TyKind rt, const char *name) {
+  return (rt == TY_NIL && cplan_core_method(c, id, CORE_NILCLASS, name) >= 0) || cplan_core_method(c, id, CORE_OBJECT, name) >= 0;
+}
 int cplan_poly_root_override(Compiler *c, int id, const char *name) {
   return cplan_core_method(c, id, CORE_OBJECT, name) >= 0 ||
          cplan_core_method(c, id, CORE_KERNEL, name) >= 0;

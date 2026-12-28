@@ -1,0 +1,25 @@
+false
+true
+true
+false
+true
+false
+false
+true
+true
+false
+true
+true
+false
+[:cmp, true, false]
+[:cmp, nil, nil]
+[:cmp, false, 1]
+-1
+1
+true
+true
+false
+[:cmp, true, false]
+[:cmp, nil, 1]
+:nil_eq
+true

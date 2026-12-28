@@ -1188,8 +1188,8 @@ static int emit_spaceship_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     emit_boxed_str_obj_spaceship(c, id, recv, argv[0], b);
     return 1;
   }
-  /* nil <=> nil is 0; nil <=> anything-else is nil (#2383), unless the program gives NilClass its own */
-  if (lrt == TY_NIL && cplan_core_method(c, id, CORE_NILCLASS, name) < 0) {
+  /* nil <=> nil is 0; nil <=> anything-else is nil (#2383), unless the program gives nil its own */
+  if (lrt == TY_NIL && !cplan_immediate_method(c, id, lrt, name)) {
     oint_unwrap_open(c, id, TY_INT, b);
     buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b);
     buf_puts(b, "), (void)("); emit_boxed(c, argv[0], b);
