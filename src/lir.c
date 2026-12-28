@@ -640,7 +640,10 @@ void lir_simplify(LirFunc *fn) {
     if (term->kind == LIR_BRANCH && last[term->other.target] >= 0) term->other = fn->blocks[last[term->other.target]].term.edge;
   }
   free(last);
-  for (int b = 0; b < fn->nblocks; b++) lir_fold_return(fn, &fn->blocks[b].term);
+  /* (from the last block back: a join whose own jump became a return is one its jumps fold into) */
+  int n, *order = lir_block_order(fn, &n);
+  while (n) lir_fold_return(fn, &fn->blocks[order[--n]].term);
+  free(order);
   lir_reorder(fn);
 }
 
