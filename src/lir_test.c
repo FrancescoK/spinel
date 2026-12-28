@@ -290,6 +290,40 @@ static void lir_test_threading(LirTally *t) {
     "    return v5\n");
   lir_func_free(fn);
 }
+/* A value handed from join to join and then returned is returned where it is made. */
+static void lir_test_nested_joins(LirTally *t) {
+  LirFunc *fn = lir_func_new("nested");
+  lir_set_ret_type(fn, LIR_INT);
+  int flag = lir_local(fn, LIR_BOOL, "lv_flag", 1);
+  for (int b = 0; b < 3; b++) lir_block(fn, NULL, 0);
+  int inner = lir_block(fn, (int[]){ LIR_INT }, 1), outer = lir_block(fn, (int[]){ LIR_INT }, 1);
+  int one = lir_const_int(fn, 0, 1, -1), two = lir_const_int(fn, 0, 2, -1);
+  lir_branch(fn, 0, lir_load(fn, 0, flag, -1), 1, 2, -1);
+  lir_poll(fn, 1, "sp_poll()", -1);
+  lir_jump(fn, 1, inner, &one, 1);
+  lir_poll(fn, 2, "sp_poll()", -1);
+  lir_jump(fn, 2, inner, &two, 1);
+  int joined = lir_block_param(fn, inner, 0);
+  lir_jump(fn, inner, outer, &joined, 1);
+  lir_return(fn, outer, lir_block_param(fn, outer, 0), -1);
+  lir_simplify(fn);
+  lir_expect(t, "nested joins", lir_verify(fn), NULL);
+  lir_expect_dump(t, "nested joins", fn, NULL,
+    "nested: sp_int\n"
+    "  param lv_flag: sp_bool\n"
+    "  b0:\n"
+    "    v2: sp_int = int 1\n"
+    "    v3: sp_int = int 2\n"
+    "    v4: sp_bool = load lv_flag\n"
+    "    branch v4 b1 else b2\n"
+    "  b1:\n"
+    "    poll collects\n"
+    "    return v2\n"
+    "  b2:\n"
+    "    poll collects\n"
+    "    return v3\n");
+  lir_func_free(fn);
+}
 /* An endless loop with nothing in it keeps one block to go round in. */
 static void lir_test_empty_ring(LirTally *t) {
   LirFunc *fn = lir_func_new("ring");
@@ -720,6 +754,7 @@ int lir_self_test(void) {
   lir_test_verify(&t);
   lir_test_two_entries(&t);
   lir_test_threading(&t);
+  lir_test_nested_joins(&t);
   lir_test_empty_ring(&t);
   lir_test_order(&t);
   lir_test_plans(&t);
