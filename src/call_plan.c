@@ -21823,6 +21823,62 @@ int cplan_bare_top_def(Compiler *c, int id, int iec, int emc, CplanBareTop *out)
   return 1;
 }
 /* See call_plan.h. */
+int cplan_call_unguarded(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (nt_str(nt, id, "vis_enforce") || nt_str(nt, id, "send_blind") || nt_int(nt, id, "dyn_arm", 0)) return 0;
+  char self[160];
+  if (cplan_missing(c, id, self, sizeof self, NULL) != CM_NONE || cplan_refuse(c, id).dispatch == CP_REFUSE) return 0;
+  CallPlan pl = cplan_user(c, id);
+  if (pl.vis_cell) return 0;
+  CplanVisRefusal vis;
+  cplan_call_vis(c, id, 0, &vis);
+  return vis.kind == CVR_NONE && vis.protected_guard < 0;
+}
+/* See call_plan.h. */
+int cplan_scalar_name_kept(Compiler *c, const char *name) {
+  static const int cores[] = { CORE_INTEGER, CORE_FLOAT, CORE_TRUECLASS, CORE_FALSECLASS, CORE_NILCLASS };
+  if (!an_name_binder_free(c, name) || (sp_streq(name, "!=") && !cplan_scalar_name_kept(c, "=="))) return 0;
+  for (size_t i = 0; i < sizeof cores / sizeof *cores; i++) {
+    int k = comp_core_class(c, cores[i]);
+    if (k >= 0 && cplan_undefined(c, k, 0, name)) return 0;
+  }
+  return 1;
+}
+/* Is call id one of a method of a builtin value's, with a receiver, whose name the program keeps? */
+static int cplan_kept_value_call(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  return name && nt_ref(nt, id, "receiver") >= 0 && nt_ref(nt, id, "block") < 0 && !nt_safe_nav(nt, id) &&
+         cplan_scalar_name_kept(c, name) && cplan_call_unguarded(c, id);
+}
+/* A value that holds no nil beside it, of the kinds the operators of a scalar take */
+static int cplan_plain_scalar(Compiler *c, int n) {
+  Repr r = repr_of(c, n);
+  return r.kind == RK_SCALAR && !r.big && (r.as_ty == TY_INT || r.as_ty == TY_FLOAT || r.as_ty == TY_BOOL);
+}
+/* See call_plan.h. */
+int cplan_scalar_operator(Compiler *c, int id) {
+  static const char *const ops[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", NULL };
+  const char *name = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
+  int recv = nt_ref(c->nt, id, "receiver"), argc = 0;
+  const int *argv = call_args(c->nt, id, &argc);
+  if (!name || recv < 0 || argc > 1 || !cplan_plain_scalar(c, recv)) return 0;
+  if (argc == 0) { if (!sp_streq(name, "-@")) return 0; }
+  else {
+    int i = 0;
+    while (ops[i] && !sp_streq(ops[i], name)) i++;
+    if (!ops[i] || nt_is_nonpos_arg_kind(nt_kind(c->nt, argv[0])) || !cplan_plain_scalar(c, argv[0])) return 0;
+  }
+  return cplan_kept_value_call(c, id);
+}
+/* See call_plan.h. */
+int cplan_object_test(Compiler *c, int id) {
+  const char *name = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
+  int argc = 0;
+  (void)call_args(c->nt, id, &argc);
+  return name && argc == 0 && (is_nil_query(name) || nt_name_is(c->nt, id, SYM_NOT_OP)) && cplan_kept_value_call(c, id);
+}
+/* See call_plan.h. */
 int cplan_sclass_body_reaches_user(Compiler *c, int sclass_node, const char *snm) {
   if (!snm) return 0;
   if (call_target(c, -1, -1, snm, CT_TOP, NULL) >= 0 || comp_object_include_method(c, snm) >= 0) return 1;
