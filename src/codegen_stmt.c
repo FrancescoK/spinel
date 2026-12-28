@@ -13057,11 +13057,42 @@ int while_counted(Compiler *c, int id) {
   return sig_polls() && nt_kind(c->nt, id) == NK_WhileNode &&
          poll_while_counted(c, nt_ref(c->nt, id, "predicate"), nt_ref(c->nt, id, "statements"));
 }
+/* May the while loop id, in a region that runs no code (hc_node_ok), take its
+   polls once per run of up to SP_SIG_CHUNK passes, not at each pass? A
+   `next` or a `redo` (which may skip the step, so the run would neither end
+   nor poll), a `break` (a C break would leave the run only), a loop in the
+   body and a yield (a loop of the block spliced in may leave its polls to
+   this one) keep the polls at each pass, and so does a body whose pass costs
+   what a String or a number holds (hc_subtree_slow): 1024 of them would hold
+   a collection or a signal for that long. */
+static int while_takes_runs(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int body = nt_ref(nt, id, "statements");
+  return nt_kind(nt, id) == NK_WhileNode && vp_first_jump(nt, body, VJ_LOOP) < 0 && !hc_subtree_loops(nt, body) &&
+         !proc_body_has_yield(c, body) && !hc_subtree_slow(c, body);
+}
+/* The step such a loop counts by to a bound its body leaves as it is, or 0:
+   the run's length follows from it. */
+static long long while_run_step(Compiler *c, int id) {
+  if (!while_takes_runs(c, id)) return 0;
+  long long step = chunk_counted_step(c, nt_ref(c->nt, id, "predicate"), nt_ref(c->nt, id, "statements"));
+  return step > (1 << 20) ? 0 : step;   /* the run's span stays an Integer of any width */
+}
+/* Is loop id in a region that runs no code, or would it open one? */
+static int while_in_region(Compiler *c, int id) {
+  if (g_hc) return 1;
+  HcRegion r; memset(&r, 0, sizeof r);
+  int ok = hc_node_ok(c, nt_ref(c->nt, id, "predicate"), 0, &r) && hc_node_ok(c, nt_ref(c->nt, id, "statements"), 1, &r);
+  hc_region_free(&r);
+  return ok;
+}
 WhilePolls while_polls(Compiler *c, int id, int nest) {
   if (poll_in_pure(c, id)) return WHILE_PASSES;
   int pure = poll_pure_loop(c, id), sees = pure && loop_rescue_sees_interrupt(c, id);
   if (pure && !sees) return WHILE_REGION;
-  return poll_chunk_loop(c, id) && (sees || nest == 0 || !while_counted(c, id)) ? WHILE_RUNS : WHILE_PASSES;
+  if (poll_chunk_loop(c, id) && (sees || nest == 0 || !while_counted(c, id))) return WHILE_RUNS;
+  return loop_pass_polls(c, nt_ref(c->nt, id, "statements"), !while_counted(c, id), nest + 1) &&
+         !nt_loop_post(c->nt, id) && while_run_step(c, id) && while_in_region(c, id) ? WHILE_STEPS : WHILE_PASSES;
 }
 static void emit_while(Compiler *c, int id, Buf *b, int indent, int is_until) {
   WhilePolls polls = while_polls(c, id, g_loop_poll.poll_nest);
@@ -13214,28 +13245,19 @@ static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_unti
        once per run of up to SP_SIG_CHUNK passes, not at each pass: a
        per-pass atomic load and branch kept the C compiler from vectorizing
        the pass. Such a loop is a proved one, or one counted to an Integer
-       bound the body leaves as it is (chunk_counted_step). The polls stay
+       bound the body leaves as it is (while_run_step). The polls stay
        ahead of the test, so whatever they ran (a collection, another green
        thread, a finalizer, a trap's proc) is behind a test of the refreshed
        length or bound, and the run that follows ends where the index may
        reach in SP_SIG_CHUNK passes, or at that length or bound when it is
        nearer. Nothing in the run shrinks an array or changes the bound,
-       and the index steps once a pass toward it, so the run ends there. A
-       `next` or a `redo` (which may skip the step, so the run would neither
-       end nor poll), a `break` (a C break would leave the run only), a loop
-       in the body and a yield (a loop of the block spliced in may leave its
-       polls to this one) keep the polls at each pass, and so does a body
-       whose pass costs what a String or a number holds (hc_subtree_slow):
-       1024 of them would hold a collection or a signal for that long. */
-    int chunkable = pr && !is_until && (g_cgp.uses_threads || g_cgp.uses_finalizers || sig_polls()) &&
-                    vp_first_jump(nt, body, VJ_LOOP) < 0 &&
-                    !hc_subtree_loops(nt, body) && !proc_body_has_yield(c, body) &&
-                    !hc_subtree_slow(c, body);
+       and the index steps once a pass toward it, so the run ends there.
+       Which bodies keep the polls at each pass: while_takes_runs. */
+    int chunkable = pr && (g_cgp.uses_threads || g_cgp.uses_finalizers || sig_polls()) && while_takes_runs(c, id);
     long long cstep = 0;
     Buf cv = {0}, cb = {0};
     if (chunkable && !proved) {
-      cstep = chunk_counted_step(c, pred, body);
-      if (cstep > (1 << 20)) cstep = 0;   /* the run's span stays an Integer of any width */
+      cstep = while_run_step(c, id);
       if (cstep) {
         Buf cpre2; memset(&cpre2, 0, sizeof cpre2);
         CgPre sv_pre2 = cg_pre_enter(&cpre2, indent + 1);

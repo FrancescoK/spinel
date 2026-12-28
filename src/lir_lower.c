@@ -16,7 +16,7 @@ typedef struct {
   int si;                    /* the method's scope */
   LirFunc *fn;
   int block;                 /* the one being filled */
-  int nloops;                /* the loops around the node being lowered */
+  int nloops;                /* the loops around the node being lowered, a loop's own test in it */
   int leave, next;           /* the innermost one's blocks for break and next */
   int *locals;               /* by the scope's local: the LirLocal, or -1 */
   int *callees, ncallees;    /* by LirCallee: the scope called */
@@ -359,15 +359,16 @@ static void lower_loop_jump(Lowering *l, int id) {
 static void lower_while(Lowering *l, int id) {
   Compiler *c = l->c;
   int body = nt_ref(c->nt, id, "statements"), is_until = nt_kind(c->nt, id) == NK_UntilNode;
-  /* (a region that is marked, or polls per run of passes, has no steps: with a poll at each pass it would be slower) */
+  /* (one that is marked, or polls once per run of passes, has no steps: with a poll at each pass it would be slower) */
   if (nt_loop_post(c->nt, id) || while_polls(c, id, l->nloops) != WHILE_PASSES) { lower_refuse(l, "a loop of another form"); return; }
   int polls = loop_pass_polls(c, body, !while_counted(c, id), l->nloops + 1);
   int sv_leave = l->leave, sv_next = l->next;
   int test = lower_new_block(l), pass = lower_new_block(l), latch = lower_new_block(l), after = lower_new_block(l);
   lir_jump(l->fn, l->block, test, NULL, 0);
+  /* (a jump in the test is this loop's too: a break leaves it, a next tests again) */
+  l->leave = after; l->next = latch; l->nloops++;
   l->block = test;
   lower_test(l, nt_ref(c->nt, id, "predicate"), is_until ? after : pass, is_until ? pass : after);
-  l->leave = after; l->next = latch; l->nloops++;
   l->block = pass;
   lower_body_effect(l, body);
   lir_jump(l->fn, l->block, latch, NULL, 0);

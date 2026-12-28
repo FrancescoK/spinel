@@ -1343,8 +1343,11 @@ static inline int poll_in_pure(Compiler *c, int n) {
                    (loop_rescue_sees_interrupt): it polls once per run of
                    passes. Not a counted loop another loop encloses, which
                    polls nowhere, but for the second kind (loop_body_polls_alone)
+     WHILE_STEPS   one that counts by a fixed step to a bound its body leaves
+                   as it is, in a region that runs no code (while_run_step): once
+                   per run of passes too, whose length the step tells
      WHILE_PASSES  any other: at each pass where loop_pass_polls */
-typedef enum { WHILE_PASSES, WHILE_RUNS, WHILE_REGION } WhilePolls;
+typedef enum { WHILE_PASSES, WHILE_RUNS, WHILE_STEPS, WHILE_REGION } WhilePolls;
 WhilePolls while_polls(Compiler *c, int id, int nest);
 /* Does loop id count to its bound, so that a loop around it can poll for it? */
 int while_counted(Compiler *c, int id);
