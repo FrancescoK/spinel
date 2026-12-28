@@ -16396,7 +16396,7 @@ static void emit_float_arith_call(Compiler *c, const char *name, int recv, int a
   }
   if (sp_streq(name, "%")) {
     Repr a0r = repr_of(c, arg0);
-    const char *fmodfn = a0r.as_ty == TY_INT ? "sp_fmod_intdiv" : "sp_fmod";
+    const char *fmodfn = bop_arith_c_fn(bop_arith_lookup(TY_FLOAT, a0r.as_ty, "%"));
     if (emit_float_op_nil_in_order(c, recv, arg0, rt, "%", fmodfn, "the receiver of a Float `%`", b)) return;
     buf_printf(b, "%s(", fmodfn);
     if (rt == TY_INT) { buf_puts(b, "(sp_float)("); emit_expr(c, recv, b); buf_puts(b, ")"); }
