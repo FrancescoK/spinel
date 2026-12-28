@@ -10674,6 +10674,10 @@ static void restore_function_handlers(EnsureCtx *saved) {
   free(saved);
 }
 
+/* See codegen_internal.h. */
+int method_entry_polls(Compiler *c, int si) {
+  return sig_polls() && poll_scope_on_cycle(c, si) && !poll_pure_method(c, si);
+}
 static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   { char grp[UNIT_TAG_MAX];
     /* the unit is named after the function, past its sp_ */
@@ -10876,8 +10880,7 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   /* a method's entry is a safe point for pending finalizers (sp_gc.h) */
   if (g_cgp.uses_finalizers) buf_puts(b, "    SP_FIN_POLL();\n");
   /* and for a delivered Signal.trap */
-  if (sig_polls() && poll_scope_on_cycle(c, (int)(s - c->scopes)) && !poll_pure_method(c, (int)(s - c->scopes)))
-    buf_printf(b, "    %s;\n", sig_poll_stmt());
+  if (method_entry_polls(c, si)) buf_printf(b, "    %s;\n", sig_poll_stmt());
   EnsureCtx *handlers = enter_function_handlers();
   g_cg.self.emitting_class_id = s->class_id;
   /* A proc form holds its block as a real parameter and lowers `yield` to a
