@@ -14659,11 +14659,11 @@ static int desugar_missing_method_obj(Compiler *c) {
 
 /* The conversions a run-time conversion makes through the bridge (sp_obj_conv_sw, emit_conv_bridge) that a
    method_missing of the program may answer, as CRuby's rb_check_funcall calls it */
-static const char *const conv_mm_names[] = { "to_int", "to_i", "to_f", "to_str", "to_hash", "to_r", "to_c", "to_sym", NULL };
+static const char *const conv_mm_names[] = { "to_int", "to_i", "to_f", "to_str", "to_hash", "to_proc", "to_r", "to_c", "to_sym", NULL };
 /* Is it the name of a conversion a builtin makes of an object, by a method's function and with no block? */
 static int name_is_implicit_conv(const char *nm) {
   for (int i = 0; conv_mm_names[i]; i++) if (sp_streq(nm, conv_mm_names[i])) return 1;
-  return sp_streq(nm, "to_proc") || sp_streq(nm, "to_regexp") || sp_streq(nm, "to_path");
+  return sp_streq(nm, "to_regexp") || sp_streq(nm, "to_path");
 }
 /* Does the program convert a value anywhere through the bridge, or call a conversion by its name? As the reachability
    pass reads the program for the bridge's rows (uses_kconv and the flags after it): without one no row calls a
@@ -14676,7 +14676,8 @@ static int conv_mm_wanted(Compiler *c) {
                                       "try_convert", "==", "!=", "eql?", NULL };
   for (int i = 0; kernel[i]; i++) if (an_calls_named_first(c, kernel[i]) >= 0) return 1;
   for (int i = 0; conv_mm_names[i]; i++)
-    if (!sp_streq(conv_mm_names[i], "to_sym") && an_calls_named_first(c, conv_mm_names[i]) >= 0) return 1;
+    if (!sp_streq(conv_mm_names[i], "to_sym") && !sp_streq(conv_mm_names[i], "to_proc") &&
+        an_calls_named_first(c, conv_mm_names[i]) >= 0) return 1;
   if (warn_category_may_convert(c)) return 1;
   if (an_prog_names_method("to_hash") || an_scopes_named_first(c, "to_hash") >= 0) {
     for (int i = 0; hash[i]; i++) if (an_calls_named_first(c, hash[i]) >= 0) return 1;
@@ -14699,6 +14700,40 @@ static int conv_mm_wanted(Compiler *c) {
       if (c->classes[p].name && sp_streq(c->classes[p].name, "Numeric")) return 1;
   return 0;
 }
+/* Is `&ex` the enclosing method's own `&block` parameter, neither written nor shadowed? */
+static int conv_mm_blk_arg_own_param(Compiler *c, int ex, int **parentp) {
+  const NodeTable *nt = c->nt;
+  if (nt_kind(nt, ex) != NK_LocalVariableReadNode) return 0;
+  const char *nm = nt_str(nt, ex, "name");
+  Scope *sc = nm ? comp_scope_of(c, ex) : NULL;
+  if (!sc || !sc->blk_param || !sc->blk_param[0] || !sp_streq(sc->blk_param, nm)) return 0;
+  LocalVar *lv = scope_local(sc, nm);
+  if (!lv || sc->has_env_child || lv->body_write != TY_UNKNOWN) return 0;
+  if (an_block_param_written(c, sc, nm)) return 0;
+  if (!*parentp) *parentp = an_parent_map(nt);
+  int *parent = *parentp;
+  for (int anc = parent ? parent[ex] : -1; anc >= 0 && anc != sc->def_node; anc = parent[anc]) {
+    if (nt_is_block_kind(nt_kind(nt, anc)) && nt_scope_has_local(nt, anc, nm)) return 0;
+  }
+  return 1;
+}
+/* Does the program convert a value through #to_proc: by its name, by an emitted `__blk_conv`, or for a `&expr` that is
+   no literal Symbol, lambda or nil and not the method's own block? */
+static int conv_mm_to_proc_wanted(Compiler *c) {
+  if (c->uses_blk_conv || an_calls_named_first(c, "to_proc") >= 0) return 1;
+  int *parent = NULL, wanted = 0;
+  NT_FOREACH_KIND(c->nt, NK_BlockArgumentNode, id) {
+    int ex = nt_ref(c->nt, id, "expression");
+    if (ex < 0) continue;
+    NodeKind ek = nt_kind(c->nt, ex);
+    if (ek == NK_SymbolNode || ek == NK_LambdaNode || ek == NK_NilNode) continue;
+    if (conv_mm_blk_arg_own_param(c, ex, &parent)) continue;
+    wanted = 1;
+    break;
+  }
+  free(parent);
+  return wanted;
+}
 /* An object of a program class k whose own method_missing stands where k has no method of a conversion's name
    (nor an attribute reader of it): CRuby's rb_check_funcall calls method_missing for the conversion, unless a
    respond_to_missing? of the program answers false (no conversion), and takes a NoMethodError out of it as no
@@ -14713,7 +14748,10 @@ static int conv_mm_wanted(Compiler *c) {
 static int desugar_conv_method_missing(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = 0, nsc = c->nscopes;
-  if (an_scopes_named_first(c, METHOD_MISSING_NAME) < 0 || !conv_mm_wanted(c)) return 0;
+  if (an_scopes_named_first(c, METHOD_MISSING_NAME) < 0) return 0;
+  int want_base = conv_mm_wanted(c);
+  int want_proc = conv_mm_to_proc_wanted(c);
+  if (!want_base && !want_proc) return 0;
   int sym = warn_category_may_convert(c);   /* (#to_sym's is warn's alone) */
   for (int s = 0; s < nsc; s++) {
     const Scope *mm = &c->scopes[s];
@@ -14733,6 +14771,8 @@ static int desugar_conv_method_missing(Compiler *c) {
     int rt = call_target(c, -1, k, "respond_to?", CT_METHODS | CT_SHARED, NULL) >= 0;
     for (int w = 0; conv_mm_names[w]; w++) {
       const char *x = conv_mm_names[w];
+      if (sp_streq(x, "to_proc")) { if (!want_proc) continue; }
+      else if (!want_base) continue;
       if (!sym && sp_streq(x, "to_sym")) continue;
       char hname[64];
       snprintf(hname, sizeof hname, "__mmc %s", x);
@@ -16374,7 +16414,6 @@ static int sym_to_proc_bind_recv(Compiler *c, int id, int ex) {
    Proc, a Method) for anything else. The boxed dispatch had arms for a Proc
    and a Method alone and raised NoMethodError for the Symbol (#12823). */
 static void proc_param_syms_intern(Compiler *c, int id);
-static int psb_may_be_symbol(Compiler *c, int node);
 static void sv_block_local(NodeTable *nt, const int *parent, int id, const char *vn);
 static int an_program_symbol_in_value(Compiler *c);
 static int sym_to_proc_poly_split(Compiler *c, int id, int ex) {
@@ -52404,6 +52443,8 @@ typedef struct {
   VoMemo memo;   /* visit/cycle/revisit dominance per (node/local/ivar/const/method/mut, elems, spec, spec_call) */
 } PsbSyms;
 
+/* The local that holds a block argument whose Symbols have their procs (desugar_poly_symbol_block_arg) */
+static const char psb_blk_prefix[] = "__psblk_";
 static void psb_syms_init(PsbSyms *s) {
   s->n = 0; s->dyn = 0; s->npv = 0; s->nguess = 0; s->spec = 0; s->spec_call = -1;
   s->nodone = 0; s->obusy = -1; s->nvguess = 0; s->hash = 0; s->op = 0; s->wide = 0; s->widened = 0; s->npath = 0; s->part = 0;
@@ -53423,6 +53464,14 @@ static void psb_collect(Compiler *c, int node, int elems, PsbSyms *s, int depth)
     return;
   case NK_CallNode: {
     const char *nm = nt_str(nt, node, "name");
+    /* `__blk_conv(v)`: leaves a Symbol untouched, converts Hash -> Proc */
+    if (!elems && nm && sp_streq(nm, "__blk_conv") && nt_ref(nt, node, "receiver") < 0) {
+      int ac = 0; const int *av = call_args(nt, node, &ac);
+      int saved_hash = s->hash;
+      if (ac == 1) psb_collect(c, av[0], 0, s, depth);
+      s->hash = saved_hash;
+      return;
+    }
     /* `str.to_sym` / `str.intern`: a Symbol no literal names (#12796) */
     if (!elems && nm && (is_symbol_conversion(nm))) { if (!s->spec) s->dyn = 1; return; }
     /* a send by a run-time name: whatever the method the name picks answers, a Symbol a Hash holds
@@ -53496,6 +53545,16 @@ static void psb_collect(Compiler *c, int node, int elems, PsbSyms *s, int depth)
     return;
   }
   case NK_LocalVariableReadNode:
+    /* (a Symbol has its proc there already: what else the value may be is all that is left to read) */
+    if (!elems && !strncmp(nt_str(nt, node, "name"), psb_blk_prefix, sizeof psb_blk_prefix - 1)) {
+      PsbSyms rest;
+      psb_syms_init(&rest);
+      rest.wide = s->wide;
+      psb_collect_local(c, node, elems, &rest, depth);
+      s->hash |= rest.hash;
+      psb_syms_free(&rest);
+      return;
+    }
     psb_collect_local(c, node, elems, s, depth);
     return;
   case NK_InstanceVariableReadNode: {
@@ -53540,7 +53599,7 @@ static void psb_collect(Compiler *c, int node, int elems, PsbSyms *s, int depth)
 /* Can `node` evaluate to a Symbol: a literal, or one made at run time? 2
    where only literals were found (no Symbol made at run time), 1 where one
    may be made at run time, 0 where none can be one. */
-static int psb_may_be_symbol(Compiler *c, int node) {
+int psb_may_be_symbol(Compiler *c, int node) {
   PsbSyms syms;
   psb_syms_init(&syms);
   psb_collect(c, node, 0, &syms, 0);
@@ -53728,7 +53787,9 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     if (mk && et == TY_SYMBOL) syms.dyn = 1;   /* (one none of the literals is, too) */
     /* a Symbol from nowhere this reads is still a Symbol: named by a local,
        desugar_symbol_var_block_arg sends it */
-    if (syms.n == 0 && !syms.dyn && et != TY_SYMBOL) { psb_syms_free(&syms); continue; }
+    int none = syms.n == 0 && !syms.dyn && et != TY_SYMBOL;
+    if (nt_int(nt, ba, "psb_none", 0) != none) nt_node_set_int(nt, ba, "psb_none", none);   /* (desugar_value_callable_forwards) */
+    if (none) { psb_syms_free(&syms); continue; }
     Scope *sc = comp_scope_of(c, id);
     if (!sc) { psb_syms_free(&syms); continue; }
     int first = nt->count;
@@ -53739,7 +53800,7 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     if (nv && et == TY_SYMBOL && !mk) syms.n = 0;
     char vn[128], bn[128];
     snprintf(vn, sizeof vn, "__psym_%s", comp_node_tag(c, id));
-    snprintf(bn, sizeof bn, "__psblk_%s", comp_node_tag(c, id));
+    snprintf(bn, sizeof bn, "%s%s", psb_blk_prefix, comp_node_tag(c, id));
     int stm[3 + 16], ns = 0;
     if (an > 0) {
       int rd[16];
