@@ -51,7 +51,7 @@ static LirFunc *lir_whole_method(void) {
   int i = lir_block_param(fn, 1, 0), kept = lir_block_param(fn, 1, 1);
 
   int zero = lir_const_int(fn, 0, 0, 1);
-  lir_jump(fn, 0, 1, (int[]){ zero, lir_load(fn, 0, node, 1) }, 2, 1);
+  lir_jump(fn, 0, 1, (int[]){ zero, lir_load(fn, 0, node, 1) }, 2);
   lir_branch(fn, 1, lir_binop(fn, 1, LIR_LT, i, lir_load(fn, 1, n, 2), 2), 2, 4, 2);
   lir_poll(fn, 2, "sp_poll()", 2);
   int next = lir_binop(fn, 2, LIR_ADD, i, lir_const_int(fn, 2, 1, 3), 3);
@@ -59,7 +59,7 @@ static LirFunc *lir_whole_method(void) {
   int text = lir_const_str(fn, 3, STRING, "a\n\"", 3, 5);
   int made = lir_call(fn, 3, make, (int[]){ kept, text }, 2, 5);
   lir_call(fn, 3, note, &made, 1, 6);
-  lir_jump(fn, 3, 1, (int[]){ next, made }, 2, 6);
+  lir_jump(fn, 3, 1, (int[]){ next, made }, 2);
   int real = lir_int_to_float(fn, 4, i, 7);
   lir_store(fn, 4, half, lir_binop(fn, 4, LIR_MUL, real, lir_const_float(fn, 4, 0.5, 7), 7), 7);
   lir_return(fn, 4, kept, 8);
@@ -112,7 +112,7 @@ static const char *lir_misuse_builder(LirFunc *fn, int which) {
     case 7: lir_load(fn, b, 0, -1); return "a step names a local that does not exist";
     case 8: lir_call(fn, b, 0, NULL, 0, -1); return "a call names a function that does not exist";
     case 9: lir_binop(fn, b, LIR_ADD, v, -1, -1); return "a step is given an operand that is no value";
-    case 10: lir_jump(fn, b, b, (int[]){ 99 }, 1, -1); return "a step is given an operand that is no value";
+    case 10: lir_jump(fn, b, b, (int[]){ 99 }, 1); return "a step is given an operand that is no value";
     default: return NULL;
   }
 }
@@ -241,7 +241,7 @@ static void lir_test_two_entries(LirTally *t) {
     int flag = lir_const_bool(fn, 0, 1, -1);
     lir_branch(fn, 0, flag, 1, 2, -1);
     int inside = lir_unop(fn, 1, LIR_NOT, flag, -1);
-    lir_jump(fn, 1, 2, NULL, 0, -1);
+    lir_jump(fn, 1, 2, NULL, 0);
     lir_branch(fn, 2, broken ? inside : flag, 1, 3, -1);
     lir_return_void(fn, 3, -1);
     lir_expect(t, "a loop with two entries", lir_verify(fn), broken ? "a value is read where it may not have been computed" : NULL);
@@ -266,13 +266,13 @@ static void lir_test_threading(LirTally *t) {
   int join = lir_block(fn, (int[]){ LIR_INT }, 1), out = lir_block(fn, (int[]){ LIR_INT }, 1);
   int one = lir_const_int(fn, 0, 1, -1), two = lir_const_int(fn, 0, 2, -1);
   lir_branch(fn, 0, lir_load(fn, 0, flag, -1), 1, 2, -1);
-  lir_jump(fn, 1, 3, NULL, 0, -1);
-  lir_jump(fn, 2, join, &two, 1, -1);
-  lir_jump(fn, 3, join, &one, 1, -1);
+  lir_jump(fn, 1, 3, NULL, 0);
+  lir_jump(fn, 2, join, &two, 1);
+  lir_jump(fn, 3, join, &one, 1);
   lir_return(fn, 4, one, -1);
   int joined = lir_block_param(fn, join, 0);
   int sum = lir_binop(fn, join, LIR_ADD, joined, joined, -1);
-  lir_jump(fn, join, out, &sum, 1, -1);
+  lir_jump(fn, join, out, &sum, 1);
   lir_return(fn, out, lir_block_param(fn, out, 0), -1);
   lir_simplify(fn);
   lir_expect(t, "a join simplified", lir_verify(fn), NULL);
@@ -294,7 +294,7 @@ static void lir_test_threading(LirTally *t) {
 static void lir_test_empty_ring(LirTally *t) {
   LirFunc *fn = lir_func_new("ring");
   for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
-  for (int b = 0; b < 4; b++) lir_jump(fn, b, b == 3 ? 1 : b + 1, NULL, 0, -1);
+  for (int b = 0; b < 4; b++) lir_jump(fn, b, b == 3 ? 1 : b + 1, NULL, 0);
   lir_simplify(fn);
   lir_expect(t, "an empty endless loop", lir_verify(fn), NULL);
   lir_expect_dump(t, "an empty endless loop", fn, NULL, "ring: void\n  b0:\n    jump b1\n  b1:\n    jump b1\n");
@@ -305,12 +305,12 @@ static void lir_test_order(LirTally *t) {
   LirFunc *fn = lir_func_new("order");
   for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
   int flag = lir_const_bool(fn, 0, 1, -1);
-  lir_jump(fn, 0, 1, NULL, 0, -1);
+  lir_jump(fn, 0, 1, NULL, 0);
   lir_branch(fn, 1, flag, 3, 2, -1);
   lir_poll(fn, 2, "sp_after()", -1);
   lir_return_void(fn, 2, -1);
   lir_poll(fn, 3, "sp_poll()", -1);
-  lir_jump(fn, 3, 1, NULL, 0, -1);
+  lir_jump(fn, 3, 1, NULL, 0);
   lir_simplify(fn);
   lir_expect(t, "a loop put in order", lir_verify(fn), NULL);
   lir_expect_dump(t, "a loop put in order", fn, NULL,
@@ -374,7 +374,7 @@ static void lir_test_plans(LirTally *t) {
     "walk: sp_Node *\n"
     "  param lv_n: sp_int\n"
     "  local lv_k: sp_int\n"
-    "  frame in b0: _lt0 _lt3\n"
+    "  frame: _lt0 _lt3\n"
     "  b0:\n"
     "    v0: sp_int = load lv_n inline\n"
     "    v1: sp_Node * = call sp_make v0 in _lt0 collects\n"
@@ -399,7 +399,7 @@ static void lir_test_plans(LirTally *t) {
     "  param lv_n: sp_int\n"
     "  param lv_node: sp_Node *\n"
     "  local lv_half: sp_float\n"
-    "  frame in b0: _lt2\n"
+    "  frame: _lt2\n"
     "  b0:\n"
     "    v2: sp_int = int 0 inline\n"
     "    v3: sp_Node * = load lv_node in _lt0\n"
@@ -440,11 +440,11 @@ static void lir_test_loop_root(LirTally *t) {
     int node = lir_local(fn, POINTER, "lv_node", 1), flag = lir_local(fn, LIR_BOOL, "lv_flag", 1);
     int spin = lir_callee(fn, "sp_spin", LIR_VOID, NULL, 0, 1);
     for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
-    lir_jump(fn, 0, 1, NULL, 0, -1);
+    lir_jump(fn, 0, 1, NULL, 0);
     lir_branch(fn, 1, lir_load(fn, 1, flag, -1), 2, 3, -1);
     if (polls) lir_poll(fn, 2, "sp_poll()", -1);
     else lir_call(fn, 2, spin, NULL, 0, -1);
-    lir_jump(fn, 2, 1, NULL, 0, -1);
+    lir_jump(fn, 2, 1, NULL, 0);
     lir_return(fn, 3, lir_load(fn, 3, node, -1), -1);
     Buf want = { NULL, 0, 0 };
     buf_printf(&want,
@@ -462,7 +462,7 @@ static void lir_test_loop_root(LirTally *t) {
       "    jump b1\n"
       "  b3:\n"
       "    v1: sp_Node * = load lv_node inline\n"
-      "    return v1\n", polls ? "  frame in b0: lv_node\n" : "", polls ? "poll collects" : "call sp_spin");
+      "    return v1\n", polls ? "  frame: lv_node\n" : "", polls ? "poll collects" : "call sp_spin");
     LirPlan *plan = lir_expect_plan(t, "a parameter read after a loop", fn, want.p);
     plan->nframe = 0;
     lir_expect(t, "a parameter read after a loop, without a frame", lir_check_plan(fn, plan),
@@ -493,7 +493,6 @@ static void lir_test_nesting(LirTally *t) {
 
 static const char *lir_break_loop_plan(LirPlan *plan, int which) {
   switch (which) {
-    case 0: plan->frame_block = 1; return "the frame is not set up in the first block";
     case 1: plan->frame[0] = 99; return "the frame names a C local that does not exist";
     case 2: plan->frame[0] = 0; return "the frame names a C local that holds no pointer";
     case 3: plan->nframe = 0; return "a pointer is read after a collection it was not in the frame for";
@@ -503,7 +502,7 @@ static const char *lir_break_loop_plan(LirPlan *plan, int which) {
     case 7: plan->home[V_MADE] = -1; return "a kept value has no C local";
     case 8: plan->home[V_MADE] = plan->home[V_NEXT]; return "a C local has another type than a value it holds";
     case 9: plan->place[V_NEXT] = LIR_UNREAD; return "a value is read that is kept nowhere";
-    case 10: plan->place[V_NODE] = LIR_INLINE; return "an edge's argument is computed while parameters are written";
+    case 0: plan->place[V_NODE] = LIR_INLINE; return "an edge's argument is computed while parameters are written";
     default: return NULL;
   }
 }
@@ -561,7 +560,7 @@ static void lir_test_print(LirTally *t) {
   free(got.p);
   lir_plan_free(plan);
   lir_set_texts(fn);
-  lir_expect_c(t, "the C of a loop", fn, lir_note_line, 
+  lir_expect_c(t, "the C of a loop", fn, lir_note_line,
     " {\n"
     "    SP_GC_SAVE();\n"
     "    struct { sp_gc_frame_hdr h; void **p[1]; } _gcf = {{0, 1}}; SP_GC_ROOT_FRAME(_gcf);\n"
@@ -593,7 +592,7 @@ static void lir_test_print(LirTally *t) {
     "    goto _lb1;\n"
     "  _lb4:;\n"
     "#7\n"
-    "    lv_half = (((sp_float)_lt1) * 0.5);\n"
+    "    lv_half = (((sp_float)_lt1) * SP_FLT(0.5));\n"
     "#8\n"
     "    return _lt2;\n"
     "  _lb5:;\n"
@@ -614,12 +613,12 @@ static void lir_test_swap(LirTally *t) {
   lir_block(fn, NULL, 0);
   int one = lir_const_int(fn, 0, 1, -1), two = lir_const_int(fn, 0, 2, -1);
   int a = lir_block_param(fn, 1, 0), b = lir_block_param(fn, 1, 1), c = lir_block_param(fn, 1, 2), d = lir_block_param(fn, 1, 3);
-  lir_jump(fn, 0, 1, (int[]){ one, two, one, two }, 4, -1);
+  lir_jump(fn, 0, 1, (int[]){ one, two, one, two }, 4);
   lir_branch(fn, 1, lir_call(fn, 1, again, &c, 1, -1), 2, 3, -1);
-  lir_jump(fn, 2, 1, (int[]){ b, a, a, d }, 4, -1);
+  lir_jump(fn, 2, 1, (int[]){ b, a, a, d }, 4);
   lir_return(fn, 3, lir_binop(fn, 3, LIR_SUB, a, d, -1), -1);
   lir_simplify(fn);
-  lir_expect_c(t, "two parameters swapped", fn, NULL, 
+  lir_expect_c(t, "two parameters swapped", fn, NULL,
     " {\n"
     "    sp_int _lt0 = 0;\n"
     "    sp_int _lt1 = 0;\n"
@@ -667,36 +666,36 @@ static void lir_test_spelling(LirTally *t) {
     lir_store(fn, 0, b, lir_binop(fn, 0, (LirBinop)op, lir_load(fn, 0, i, -1), lir_const_int(fn, 0, 0, -1), -1), -1);
   lir_store(fn, 0, b, lir_binop(fn, 0, LIR_NE, lir_load(fn, 0, b, -1), lir_const_bool(fn, 0, 0, -1), -1), -1);
   lir_unreachable(fn, 0, -1);
-  lir_expect_c(t, "how operators and constants are spelled", fn, NULL, 
+  lir_expect_c(t, "how operators and constants are spelled", fn, NULL,
     " {\n"
     "    sp_int _lt0 = 0;\n"
     "    sp_float _lt1 = 0.0;\n"
     "    lv_i = (-5LL);\n"
     "    lv_i = 9223372036854775807LL;\n"
     "    lv_i = (-9223372036854775807LL - 1);\n"
-    "    lv_f = 0.0;\n"
-    "    lv_f = (-0.0);\n"
-    "    lv_f = 0.10000000000000001;\n"
-    "    lv_f = 1e+100;\n"
-    "    lv_f = (-3.0);\n"
+    "    lv_f = SP_FLT(0.0);\n"
+    "    lv_f = (-SP_FLT(0.0));\n"
+    "    lv_f = SP_FLT(0.1);\n"
+    "    lv_f = SP_FLT(1e+100);\n"
+    "    lv_f = (-SP_FLT(3.0));\n"
     "    lv_f = ((double)INFINITY);\n"
     "    lv_f = (-(double)INFINITY);\n"
     "    lv_f = ((double)NAN);\n"
     "    _lt0 = sp_int_add(lv_i, 3LL);\n"
     "    lv_i = _lt0;\n"
-    "    lv_f = (lv_f + 3.0);\n"
+    "    lv_f = (lv_f + SP_FLT(3.0));\n"
     "    _lt0 = sp_int_sub(lv_i, 3LL);\n"
     "    lv_i = _lt0;\n"
-    "    lv_f = (lv_f - 3.0);\n"
+    "    lv_f = (lv_f - SP_FLT(3.0));\n"
     "    _lt0 = sp_int_mul(lv_i, 3LL);\n"
     "    lv_i = _lt0;\n"
-    "    lv_f = (lv_f * 3.0);\n"
+    "    lv_f = (lv_f * SP_FLT(3.0));\n"
     "    _lt0 = sp_idiv(lv_i, 3LL);\n"
     "    lv_i = _lt0;\n"
-    "    lv_f = (lv_f / 3.0);\n"
+    "    lv_f = (lv_f / SP_FLT(3.0));\n"
     "    _lt0 = sp_imod(lv_i, 3LL);\n"
     "    lv_i = _lt0;\n"
-    "    _lt1 = sp_fmod(lv_f, 3.0);\n"
+    "    _lt1 = sp_fmod(lv_f, SP_FLT(3.0));\n"
     "    lv_f = _lt1;\n"
     "    _lt0 = sp_idiv_at(&_site, lv_i, lv_i);\n"
     "    _lt0 = sp_int_neg(_lt0);\n"

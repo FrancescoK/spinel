@@ -63,7 +63,7 @@ void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out) {
   for (int i = 0; i < fn->nlocals; i++)
     buf_printf(out, "  %s %s: %s\n", fn->locals[i].is_param ? "param" : "local", fn->locals[i].c_name, lir_type_text(fn, fn->locals[i].type));
   if (plan && plan->nframe) {
-    buf_printf(out, "  frame in b%d:", plan->frame_block);
+    buf_puts(out, "  frame:");
     for (int i = 0; i < plan->nframe; i++) {
       if (plan->frame[i] < fn->nlocals) buf_printf(out, " %s", fn->locals[plan->frame[i]].c_name);
       else buf_printf(out, " _lt%d", plan->frame[i] - fn->nlocals);
@@ -117,13 +117,18 @@ static void lir_print_int(long long i, Buf *out) {
   if (i == LLONG_MIN) buf_puts(out, "(-9223372036854775807LL - 1)");   /* its digits alone are past the type */
   else buf_printf(out, i < 0 ? "(%lldLL)" : "%lldLL", i);
 }
+/* SP_FLT is the runtime's Float type, which a build may narrow: the fewest
+   digits that read back as the value are the ones the program wrote. */
 static void lir_print_float(double f, Buf *out) {
   char digits[40];
   if (isnan(f)) { buf_puts(out, "((double)NAN)"); return; }
   if (isinf(f)) { buf_puts(out, f < 0 ? "(-(double)INFINITY)" : "((double)INFINITY)"); return; }
-  snprintf(digits, sizeof digits, "%.17g", f);
+  for (int n = 15; n <= 17; n++) {
+    snprintf(digits, sizeof digits, "%.*g", n, fabs(f));
+    if (strtod(digits, NULL) == fabs(f)) break;
+  }
   const char *point = strpbrk(digits, ".e") ? "" : ".0";
-  buf_printf(out, signbit(f) ? "(%s%s)" : "%s%s", digits, point);
+  buf_printf(out, signbit(f) ? "(-SP_FLT(%s%s))" : "SP_FLT(%s%s)", digits, point);
 }
 static void lir_print_value(LirPrinter *pr, int v);
 static void lir_print_args(LirPrinter *pr, const LirStep *step) {
@@ -139,6 +144,7 @@ static void lir_print_expr(LirPrinter *pr, const LirStep *step) {
   Buf *out = pr->out;
   const int *operands = lir_operands(pr->fn, step);
   const char *runtime = lir_runtime_fn(pr->fn, step);
+  if (step->text && !lir_takes_text(pr->fn, step)) pr->err = "a step that takes no text has one";
   if (runtime) {
     /* a division told where it stands names itself in the backtrace */
     if (step->text) buf_printf(out, "%s_at(%s, ", runtime, step->text);
@@ -361,7 +367,7 @@ const char *lir_print(const LirFunc *fn, const LirPlan *plan, LirLineFn *line, v
   lir_print_declarations(&pr);
   for (int b = 0; b < fn->nblocks; b++) {
     if (pr.labelled[b]) buf_printf(out, "  _lb%d:;\n", b);
-    if (b == plan->frame_block) lir_print_frame(&pr);
+    if (b == 0) lir_print_frame(&pr);
     for (int i = 0; i < fn->blocks[b].nsteps; i++) lir_print_step(&pr, &fn->blocks[b].steps[i]);
     lir_print_end(&pr, b);
   }
