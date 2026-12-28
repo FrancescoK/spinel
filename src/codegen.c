@@ -3353,29 +3353,15 @@ static int proc_local_needs_volatile(Compiler *c, int create, LocalVar *lv) {
    registers `$~` / `$1`.. read? Such a method needs a frame of its own, since
    those registers are frame-local in Ruby (#3629). A block is part of the
    method it is spliced into, so this asks about the method scope as a whole. */
-/* Does this scope read `__callee__`? Only such a method needs the called-name
-   channel (#3729). */
-int scope_reads_callee(Compiler *c, int si) {
-  /* (each call of the scope's method asks: a scope's nodes are read once, and codegen only adds to them) */
-  static const NodeTable *of;
-  static int nscopes, *asked;
-  static unsigned char *reads;
-  const NodeTable *nt = c->nt;
-  if (of != nt || nscopes != c->nscopes) {
-    of = nt; nscopes = c->nscopes;
-    free(asked); free(reads);
-    asked = sp_xcalloc((size_t)nscopes + 1, sizeof *asked);
-    reads = sp_xcalloc((size_t)nscopes + 1, 1);
-  }
-  if (si < 0 || si >= nscopes) return 0;
-  int nids = 0; const int *ids = cg_scope_nodes(c, si, &nids);
-  for (; asked[si] < nids && !reads[si]; asked[si]++) {
-    int id = ids[asked[si]];
-    if (nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "receiver") >= 0) continue;
-    const char *nm = nt_str(nt, id, "name");
-    if (nm && sp_streq(nm, "__callee__")) reads[si] = 1;
-  }
-  return reads[si];
+/* A call `name` of method mi hands it the name for its __callee__, where the method goes by another: an alias
+   shares the definition's one function (#3729). */
+void emit_callee_name(Compiler *c, int mi, const char *name) {
+  const char *handed = cplan_callee_name(c, mi, name);
+  if (!handed) return;
+  emit_indent(g_pre, g_indent);
+  buf_puts(g_pre, "sp_callee_name = ");
+  emit_str_literal(g_pre, handed);
+  buf_puts(g_pre, ";\n");
 }
 
 /* Does pattern `id` (a `case/in` branch's, or a part of one) hold a Regexp,
@@ -4572,7 +4558,7 @@ void emit_scope_decls_ends(Compiler *c, Scope *s, Buf *b, size_t *ends) {
   }
   /* Take the name this call spelled, and clear the channel so a call that did
      not write it (or a later nested one) cannot be mistaken for ours (#3729). */
-  if (s->name && s->def_node >= 0 && scope_reads_callee(c, si))
+  if (s->name && s->def_node >= 0 && cplan_callee(c, si).takes_name)
     buf_puts(b, "    const char *_sp_cal = sp_callee_name; sp_callee_name = NULL; (void)_sp_cal;\n");
   /* A real (non-yield-inlined) &blk param is an sp_Proc * C parameter; root it
      so the proc box survives a GC fired by an allocation in the block body (or

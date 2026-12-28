@@ -2243,7 +2243,9 @@ ScopeParams repr_scope_params(const Compiler *c, int si) {
   if (!c || si < 0 || si >= c->nscopes) return sp;
   const Scope *s = &c->scopes[si];
   int has_block_node = 0, has_destruct = 0;
-  int pn = s->def_node >= 0 ? nt_ref(c->nt, s->def_node, "parameters") : -1;
+  int pn = scope_params_node((Compiler *)c, si);
+  /* (`_1`, or `it`, of a define_method's block: one parameter each, on no list) */
+  if (pn >= 0 && nt_kind(c->nt, pn) == NK_NumberedParametersNode) sp.nreq = s->nparams;
   if (pn >= 0 && nt_kind(c->nt, pn) == NK_ParametersNode) {
     const int *rq = nt_arr(c->nt, pn, "requireds", &sp.nreq);
     nt_arr(c->nt, pn, "optionals", &sp.nopt);

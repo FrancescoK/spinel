@@ -682,7 +682,7 @@ int emit_poly_object_methods_reflection(Compiler *c, int id, const char *name, i
                                         const int *argv, Buf *b);
 int emit_object_methods_reflection(Compiler *c, int id, int recv, int cid, const char *name, int all,
                                    int arg, Buf *b);
-int scope_reads_callee(Compiler *c, int si);
+void emit_callee_name(Compiler *c, int mi, const char *name);
 int sp_yield_site_type(const Compiler *c, int id, TyKind *out);
 int call_targets_yielding_method(Compiler *c, int id);   /* codegen_iter.c */
 /* Argument-hoist overrides (see emit_args_filled): node id -> rooted temp
@@ -4333,6 +4333,7 @@ int conv_reads_shared_storage(Compiler *c, int node);
 int emit_array_into_poly_slot(Compiler *c, TyKind slot, int v, Buf *b);
 void proc_collect_used(Compiler *c, int id, NameSet *out);
 int proc_params_node(Compiler *c, int create);
+int scope_params_node(Compiler *c, int mi);   /* the parameters node of method mi, a define_method's block's too, or -1 */
 const char *proc_param_name(Compiler *c, int create, int idx);
 int proc_numbered_params_node(Compiler *c, int create); /* -1 unless numbered */
 int proc_body_node(Compiler *c, int create);

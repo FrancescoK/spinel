@@ -115,6 +115,10 @@ struct CplanMemo {
   SpStrIdxSet root_names;
   struct RootNm { int e, ni, n, nc, nr; int *v, *cv; } *root_nm;
   int nroot_nm, croot_nm;
+  /* per scope, does it read __callee__, of the nodes below callee_read (scope_reads_callee) */
+  const NodeTable *callee_nt;
+  unsigned char *reads_callee;
+  int ncallee, callee_read;
 };
 
 static struct CplanMemo *cplan_memo(Compiler *c) {
@@ -262,7 +266,7 @@ void cplan_memo_free(Compiler *c) {
   root_memo_clear(m);
   free(m->root_sc); free(m->root_at); free(m->root_base); free(m->root_bi); free(m->root_cside); free(m->root_cscope);
   free(m->recv_ro);
-  free(m->root_plain); free(m->root_cstat); free(m->root_mark); free(m->root_nm); free(m->root_scr);
+  free(m->root_plain); free(m->root_cstat); free(m->root_mark); free(m->root_nm); free(m->root_scr); free(m->reads_callee);
   free(m);
   c->cplan_memo = NULL;
 }
@@ -18233,6 +18237,45 @@ int scope_is_emitted(Compiler *c, int s) {
   const Scope *sc = &c->scopes[s];
   return !(prog_is_top_scope(c, sc) || sc->yields || !scope_written(c, sc) ||
            scope_is_shadowed(c, s) || comp_scope_copied_away(c, s));
+}
+
+/* Does method mi read `__callee__` (#3729)? Each node is read once: codegen adds nodes, and changes none's scope. */
+static int scope_reads_callee(Compiler *c, int mi) {
+  struct CplanMemo *m = cplan_memo(c);
+  const NodeTable *nt = c->nt;
+  if (m->callee_nt != nt || m->ncallee != c->nscopes || m->callee_read > nt->count) {
+    free(m->reads_callee);
+    m->reads_callee = sp_xcalloc((size_t)c->nscopes + 1, 1);
+    m->callee_nt = nt; m->ncallee = c->nscopes; m->callee_read = 0;
+  }
+  for (; m->callee_read < nt->count; m->callee_read++) {
+    int id = m->callee_read, s = id < c->node_cap ? c->nscope[id] : -1;
+    if (s < 0 || s >= m->ncallee || nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "receiver") >= 0) continue;
+    const char *nm = nt_str(nt, id, "name");
+    if (nm && sp_streq(nm, "__callee__")) m->reads_callee[s] = 1;
+  }
+  return m->reads_callee[mi];
+}
+/* See call_plan.h. */
+CplanCallee cplan_callee(Compiler *c, int mi) {
+  CplanCallee k;
+  memset(&k, 0, sizeof k);
+  k.abi = repr_scope_abi(c, mi);
+  if (mi < 0 || mi >= c->nscopes) return k;
+  const Scope *s = &c->scopes[mi];
+  k.has_function = (unsigned)scope_is_emitted(c, mi);
+  k.yields_by_proc = (unsigned)scope_yields_by_proc(s);
+  k.forwards = s->fwd_target1 != 0;
+  k.by_entry = s->entry != ENTRY_NONE;
+  k.takes_name = (unsigned)scope_reads_callee(c, mi);
+  k.plain = k.has_function && k.abi.params.plain_positional && !k.abi.takes_self_cls && !k.abi.has_blk_param &&
+            !k.yields_by_proc && !k.forwards && !k.by_entry && !k.takes_name;
+  return k;
+}
+/* See call_plan.h. */
+const char *cplan_callee_name(Compiler *c, int mi, const char *name) {
+  const Scope *s = mi >= 0 && mi < c->nscopes ? &c->scopes[mi] : NULL;
+  return s && s->name && !sp_streq(s->name, name) && scope_reads_callee(c, mi) ? name : NULL;
 }
 
 static int singleton_bind_target(Compiler *c, int mn, int mi, const char *name, CplanHeldMethod *out);

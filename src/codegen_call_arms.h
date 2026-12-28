@@ -600,7 +600,6 @@ int method_legacy_int_abi(Compiler *c, int mi, int recv_bound, char *out_sig, si
 int method_node_recv_class(Compiler *c, int recv, int dflt);
 int method_poly_abi(Compiler *c, int mi, int recv_bound, int *out_fixed, int *out_ret);
 int method_scope_arity(Compiler *c, int target, int *out);
-int scope_params_node(Compiler *c, int mi);
 /* Is m's parameter i, which has a name, the compiler's own: `__...`, and not one the program's def or define_method wrote? */
 int scope_param_synthesized(Compiler *c, const Scope *m, int i);
 void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig);

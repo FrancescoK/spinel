@@ -240,15 +240,12 @@ static int lower_operator_call(Lowering *l, int id) {
 
 /* ---- calls ---- */
 
-/* Does the C function of method si take its positional parameters and nothing
-   else, and answer as its scope declares? */
+/* Is method si a def of the top level that a call reaches by its one function, with one argument per parameter? The
+   steps have no self, so a class's method is none, one whose function takes no self either. */
 static int lower_plain_function(Compiler *c, int si) {
   const Scope *s = &c->scopes[si];
-  ScopeAbi abi = repr_scope_abi(c, si);
-  return s->name && s->def_node >= 0 && s->body >= 0 && s->class_id < 0 && !s->is_cmethod && scope_is_emitted(c, si) &&
-         abi.params.plain_positional && !abi.takes_self && !abi.takes_self_cls && !abi.has_blk_param &&
-         !s->yields && !s->is_proc_form && !s->is_lowered_yield && !s->fwd_target1 && s->entry == ENTRY_NONE &&
-         !scope_reads_callee(c, si);
+  CplanCallee k = cplan_callee(c, si);
+  return k.plain && s->class_id < 0 && !s->is_cmethod && !k.abi.takes_self && s->name && s->def_node >= 0 && s->body >= 0;
 }
 /* A bare call of a top-level def, by its own function. Answers its value,
    -1 for a function without one; *ret is the type it answers. */
