@@ -83,9 +83,7 @@ const LirOpInfo *lir_op_info(LirOp op);
 
 typedef struct {
   const char *name;
-  const char *c_op;
-  const char *int_fn;        /* the runtime function an Integer pair goes through, or NULL */
-  const char *float_fn;      /* a Float pair's */
+  const char *c_op;          /* Ruby's operator and C's */
   unsigned char compares;    /* the value is true or false */
 } LirBinopInfo;
 const LirBinopInfo *lir_binop_info(LirBinop op);

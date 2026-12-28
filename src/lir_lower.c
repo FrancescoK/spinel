@@ -201,32 +201,24 @@ static void lower_test(Lowering *l, int id, int yes, int no) {
 /* `a op b` on two plain values, whose meaning is the builtin's: the Integer
    operation, or the Float one with an Integer operand converted. */
 static int lower_binary(Lowering *l, const char *op, int a, int atype, int b, int btype, int node) {
-  static const struct { BopArithOp arith; LirBinop step; } ariths[] = {
-    { BARITH_INT_ADD, LIR_ADD }, { BARITH_INT_SUB, LIR_SUB }, { BARITH_INT_MUL, LIR_MUL },
-    { BARITH_INT_DIV, LIR_DIV }, { BARITH_INT_MOD, LIR_MOD },
-    { BARITH_FLOAT_ADD, LIR_ADD }, { BARITH_FLOAT_SUB, LIR_SUB }, { BARITH_FLOAT_MUL, LIR_MUL },
-    { BARITH_FLOAT_DIV, LIR_DIV }, { BARITH_FLOAT_MOD, LIR_MOD },
-  };
-  static const struct { const char *op; LirBinop step; } compares[] = {
-    { "==", LIR_EQ }, { "!=", LIR_NE }, { "<", LIR_LT }, { "<=", LIR_LE }, { ">", LIR_GT }, { ">=", LIR_GE },
-  };
   if (l->refused) return -1;
-  /* (true and false have `==` and `!=` alone; numbers of two kinds compare by value, not as two Floats) */
-  for (size_t i = 0; i < sizeof compares / sizeof *compares; i++)
-    if (sp_streq(compares[i].op, op)) {
-      if (atype != btype || (atype == LIR_BOOL && !is_eq_or_ne(op))) return lower_refuse(l, "a comparison of two kinds");
-      return lir_binop(l->fn, l->block, compares[i].step, a, b, node);
-    }
+  int step = 0;
+  while (step < LIR_NBINOPS && !sp_streq(lir_binop_info((LirBinop)step)->c_op, op)) step++;
+  if (step == LIR_NBINOPS) return lower_refuse(l, "an operator the steps do not have");
+  if (lir_binop_info((LirBinop)step)->compares) {
+    /* (true and false have `==` and `!=` alone; numbers of two kinds compare by value, not as two Floats) */
+    if (atype != btype || (atype == LIR_BOOL && !is_eq_or_ne(op))) return lower_refuse(l, "a comparison of two kinds");
+    return lir_binop(l->fn, l->block, (LirBinop)step, a, b, node);
+  }
   if (atype > LIR_FLOAT || btype > LIR_FLOAT) return lower_refuse(l, "an operator the steps do not have");
-  int in_float = atype == LIR_FLOAT || btype == LIR_FLOAT;
-  BopArithOp arith = bop_arith_lookup(in_float ? TY_FLOAT : TY_INT, btype == LIR_FLOAT ? TY_FLOAT : TY_INT, op);
-  for (size_t i = 0; i < sizeof ariths / sizeof *ariths; i++)
-    if (ariths[i].arith == arith) {
-      if (in_float && atype == LIR_INT) a = lir_int_to_float(l->fn, l->block, a, node);
-      if (in_float && btype == LIR_INT) b = lir_int_to_float(l->fn, l->block, b, node);
-      return lir_binop(l->fn, l->block, ariths[i].step, a, b, node);
-    }
-  return lower_refuse(l, "an operator the steps do not have");
+  if (atype != btype) {
+    /* (a Float modulo an Integer is an operation of its own) */
+    if (bop_arith_lookup(TY_FLOAT, btype == LIR_INT ? TY_INT : TY_FLOAT, op) != bop_arith_lookup(TY_FLOAT, TY_FLOAT, op))
+      return lower_refuse(l, "an operator the steps do not have");
+    if (atype == LIR_INT) a = lir_int_to_float(l->fn, l->block, a, node);
+    else b = lir_int_to_float(l->fn, l->block, b, node);
+  }
+  return lir_binop(l->fn, l->block, (LirBinop)step, a, b, node);
 }
 static int lower_operator_call(Lowering *l, int id) {
   const NodeTable *nt = l->c->nt;
@@ -487,7 +479,7 @@ static const char *lower_program_unfit(Compiler *c) {
   if (g_promote_mode) return "a program whose Integers may become Bignums";
   if (g_debug || g_no_root_elision || g_no_root_frame) return "a build that keeps every value where a debugger looks";
   if (g_cgp.uses_threads || g_cgp.uses_finalizers) return "a program with threads or finalizers";
-  return dedit_on(c) ? "a program that asks where it was called from" : NULL;
+  return dedit_on(c) ? "a program that undefines methods as it runs" : NULL;
 }
 /* ...and what method si has beside its body and the collector's frame. What
    emit_method writes around a body for any other reason belongs here. */

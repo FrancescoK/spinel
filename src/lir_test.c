@@ -95,6 +95,9 @@ static const char *lir_break_structure(LirFunc *fn, int which) {
     case 16: bb[1].term.other.target = 0; return "an edge leads back to the first block";
     case 17: bb[3].term.edge.nargs = 1; return "an edge has not one argument for each parameter";
     case 18: fn->operands[bb[3].term.edge.first] = 99; return "an edge passes a value that does not exist";
+    case 19: bb[5].first_param = V_KEPT; bb[5].nparams = 1; return "a value is defined twice";
+    case 20: bb[1].first_param = fn->nvalues - 1; return "a block has a parameter that does not exist";
+    case 21: bb[2].steps[0].text = NULL; return "a safe point has no text";
     default: return NULL;
   }
 }

@@ -4,6 +4,7 @@
    Nothing here reads the program's source or the analysis: a method is
    built from answers its caller already has. */
 #include "lir.h"
+#include "builtin_ops.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -268,17 +269,17 @@ const LirOpInfo *lir_op_info(LirOp op) {
 }
 const LirBinopInfo *lir_binop_info(LirBinop op) {
   static const LirBinopInfo rows[LIR_NBINOPS] = {
-    [LIR_ADD] = { "add", "+",  "sp_int_add", NULL,      0 },
-    [LIR_SUB] = { "sub", "-",  "sp_int_sub", NULL,      0 },
-    [LIR_MUL] = { "mul", "*",  "sp_int_mul", NULL,      0 },
-    [LIR_DIV] = { "div", "/",  "sp_idiv",    NULL,      0 },
-    [LIR_MOD] = { "mod", "%",  "sp_imod",    "sp_fmod", 0 },
-    [LIR_EQ]  = { "eq",  "==", NULL,         NULL,      1 },
-    [LIR_NE]  = { "ne",  "!=", NULL,         NULL,      1 },
-    [LIR_LT]  = { "lt",  "<",  NULL,         NULL,      1 },
-    [LIR_LE]  = { "le",  "<=", NULL,         NULL,      1 },
-    [LIR_GT]  = { "gt",  ">",  NULL,         NULL,      1 },
-    [LIR_GE]  = { "ge",  ">=", NULL,         NULL,      1 },
+    [LIR_ADD] = { "add", "+",  0 },
+    [LIR_SUB] = { "sub", "-",  0 },
+    [LIR_MUL] = { "mul", "*",  0 },
+    [LIR_DIV] = { "div", "/",  0 },
+    [LIR_MOD] = { "mod", "%",  0 },
+    [LIR_EQ] = { "eq", "==", 1 },
+    [LIR_NE] = { "ne", "!=", 1 },
+    [LIR_LT] = { "lt", "<",  1 },
+    [LIR_LE] = { "le", "<=", 1 },
+    [LIR_GT] = { "gt", ">",  1 },
+    [LIR_GE] = { "ge", ">=", 1 },
   };
   return &rows[op];
 }
@@ -286,8 +287,9 @@ const char *lir_runtime_fn(const LirFunc *fn, const LirStep *step) {
   if (step->op != LIR_BINOP && step->op != LIR_UNOP) return NULL;
   int type = fn->value_types[lir_operands(fn, step)[0]];
   if (step->op == LIR_UNOP) return step->u.unop == LIR_NEG && type == LIR_INT ? "sp_int_neg" : NULL;
-  const LirBinopInfo *op = lir_binop_info(step->u.binop);
-  return type == LIR_INT ? op->int_fn : type == LIR_FLOAT ? op->float_fn : NULL;
+  if (type != LIR_INT && type != LIR_FLOAT) return NULL;
+  TyKind kind = type == LIR_INT ? TY_INT : TY_FLOAT;
+  return bop_arith_c_fn(bop_arith_lookup(kind, kind, lir_binop_info(step->u.binop)->c_op));
 }
 /* An operation the runtime does may raise (an overflow, a zero divisor), so
    it keeps its place among the steps with an effect. */
@@ -329,6 +331,7 @@ static const char *lir_verify_step_structure(const LirFunc *fn, const LirStep *s
   if ((step->value != -1) != has_value)
     return has_value ? "a step with a value defines none" : "a step without a value defines one";
   if (step->value < -1 || step->value >= fn->nvalues) return "a step defines a value that does not exist";
+  if (step->op == LIR_POLL && !step->text) return "a safe point has no text";
   return NULL;
 }
 static const char *lir_verify_term_structure(const LirFunc *fn, const LirTerm *term) {
@@ -352,8 +355,12 @@ const char *lir_verify_structure(const LirFunc *fn) {
   if (fn->blocks[0].nparams != 0) return "the first block has parameters";
   unsigned char *defined = sp_xcalloc((size_t)fn->nvalues + 1, 1);
   const char *err = NULL;
-  for (int b = 0; b < fn->nblocks; b++)
-    for (int i = 0; i < fn->blocks[b].nparams; i++) defined[fn->blocks[b].first_param + i] = 1;
+  for (int b = 0; b < fn->nblocks && !err; b++) {
+    int first = fn->blocks[b].first_param, n = fn->blocks[b].nparams;
+    if (n < 0 || (n && (first < 0 || first > fn->nvalues || n > fn->nvalues - first)))
+      err = "a block has a parameter that does not exist";
+    for (int i = 0; i < n && !err; i++) if (defined[first + i]++) err = "a value is defined twice";
+  }
   for (int b = 0; b < fn->nblocks && !err; b++) {
     const LirBlock *bb = &fn->blocks[b];
     for (int i = 0; i < bb->nsteps && !err; i++) {
