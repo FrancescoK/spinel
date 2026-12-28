@@ -2757,6 +2757,7 @@ int comp_def_older(const Compiler *c, int s);
 int comp_def_oldest(const Compiler *c, int d);
 int comp_def_newer(const Compiler *c, int s);
 Scope *comp_scope_of(Compiler *c, int node_id);        /* owning scope */
+int scope_params_node(const Compiler *c, int mi);   /* the parameters node of method mi, a define_method's block's among them; -1 for none */
 
 /* Walk the local-variable writes that bind `name`, newest id first: plain
    writes, multiple-assignment/for/rescue/pattern targets, and ||= &&= op=

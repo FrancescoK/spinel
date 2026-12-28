@@ -1540,9 +1540,8 @@ static int emit_struct_mixed_splat_new(Compiler *c, ClassInfo *cls, const int *a
    layout checks the rest when the call runs. */
 int init_accepts_kw_call(Compiler *c, int initm, const int *argv, int argc) {
   const NodeTable *nt = c->nt;
-  Scope *sc = &c->scopes[initm];
   ScopeParams sp = repr_scope_params(c, initm);
-  int pn = sc->def_node >= 0 ? nt_ref(nt, sc->def_node, "parameters") : -1;
+  int pn = scope_params_node(c, initm);
   int nreq = sp.nreq, nopt = sp.nopt, npost = sp.npost, nkw = sp.nkw;
   const int *kws = pn >= 0 ? nt_arr(nt, pn, "keywords", NULL) : NULL;
   int has_rest = sp.has_rest, has_kwrest = sp.has_kwrest;

@@ -4333,7 +4333,6 @@ int conv_reads_shared_storage(Compiler *c, int node);
 int emit_array_into_poly_slot(Compiler *c, TyKind slot, int v, Buf *b);
 void proc_collect_used(Compiler *c, int id, NameSet *out);
 int proc_params_node(Compiler *c, int create);
-int scope_params_node(Compiler *c, int mi);   /* the parameters node of method mi, a define_method's block's too, or -1 */
 const char *proc_param_name(Compiler *c, int create, int idx);
 int proc_numbered_params_node(Compiler *c, int create); /* -1 unless numbered */
 int proc_body_node(Compiler *c, int create);

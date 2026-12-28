@@ -108,16 +108,6 @@ static int method_params_of(Compiler *c, int pn4, MethodParam **out) {
   return m.n;
 }
 
-/* The parameters node of method mi: its def's, or a define_method's
-   block's (inside its BlockParametersNode); -1 for none */
-int scope_params_node(Compiler *c, int mi) {
-  const NodeTable *nt = c->nt;
-  int dn = mi >= 0 ? c->scopes[mi].def_node : -1;
-  if (dn >= 0 && nt_kind(nt, dn) == NK_CallNode) dn = nt_ref(nt, dn, "block");
-  int pn = dn >= 0 ? nt_ref(nt, dn, "parameters") : -1;
-  return pn >= 0 && nt_kind(nt, pn) == NK_BlockParametersNode ? nt_ref(nt, pn, "parameters") : pn;
-}
-
 /* The entries of a list as sp_BoundMethod.params carries it, "kind[:name]"
    separated by spaces (builtin_method_params), onto v */
 static void method_params_parse(const char *p, MethodParam **v, int *n, int *cap) {

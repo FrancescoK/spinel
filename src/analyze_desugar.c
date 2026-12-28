@@ -32434,10 +32434,11 @@ int desugar_value_callable_forwards(Compiler *c) {
    Give the list a trailing parameter nobody names, which is what the rest is,
    and every multi-parameter path destructures it from there. A method
    definition's trailing comma means nothing and is left alone. */
-/* Is the BlockParametersNode bp, hanging from owner, a lambda's? A lambda is
-   strict about its parameter list, and there the trailing comma changes
-   nothing: `lambda { |a,| }` takes exactly one argument and raises on two.
-   Only a block (or a proc, which is lenient) destructures. */
+/* Is the BlockParametersNode bp, hanging from owner, a lambda's, or that of
+   a block define_method makes a method of? Both are strict about their
+   parameter list, and there the trailing comma changes nothing:
+   `lambda { |a,| }` takes exactly one argument and raises on two. Only a
+   block (or a proc, which is lenient) destructures. */
 static int lambda_params(Compiler *c, LowerCtx *lc, int bp) {
   const NodeTable *nt = c->nt;
   const int *par = lower_parents(c, lc);
@@ -32446,7 +32447,8 @@ static int lambda_params(Compiler *c, LowerCtx *lc, int bp) {
   if (nt_kind(nt, owner) == NK_LambdaNode) return nt_ref(nt, owner, "parameters") == bp;
   int call = par[owner];
   const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
-  return cn && sp_streq(cn, "lambda") && nt_ref(nt, call, "block") == owner && nt_ref(nt, owner, "parameters") == bp;
+  return cn && (sp_streq(cn, "lambda") || sp_streq(cn, "define_method") || sp_streq(cn, "define_singleton_method")) &&
+         nt_ref(nt, call, "block") == owner && nt_ref(nt, owner, "parameters") == bp;
 }
 /* the required parameters of the `|x,|` block parameter list at id that need a
    rest parameter of their own, else -1 */

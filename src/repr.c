@@ -2243,7 +2243,7 @@ ScopeParams repr_scope_params(const Compiler *c, int si) {
   if (!c || si < 0 || si >= c->nscopes) return sp;
   const Scope *s = &c->scopes[si];
   int has_block_node = 0, has_destruct = 0;
-  int pn = scope_params_node((Compiler *)c, si);
+  int pn = scope_params_node(c, si);
   /* (`_1`, or `it`, of a define_method's block: one parameter each, on no list) */
   if (pn >= 0 && nt_kind(c->nt, pn) == NK_NumberedParametersNode) sp.nreq = s->nparams;
   if (pn >= 0 && nt_kind(c->nt, pn) == NK_ParametersNode) {
@@ -2251,7 +2251,9 @@ ScopeParams repr_scope_params(const Compiler *c, int si) {
     nt_arr(c->nt, pn, "optionals", &sp.nopt);
     nt_arr(c->nt, pn, "posts", &sp.npost);
     nt_arr(c->nt, pn, "keywords", &sp.nkw);
-    sp.has_rest = nt_ref(c->nt, pn, "rest") >= 0;
+    /* (the comma of a define_method's `|a, |` takes no argument) */
+    int rest = nt_ref(c->nt, pn, "rest");
+    sp.has_rest = rest >= 0 && nt_kind(c->nt, rest) != NK_ImplicitRestNode;
     sp.has_kwrest = nt_ref(c->nt, pn, "keyword_rest") >= 0;
     has_block_node = nt_ref(c->nt, pn, "block") >= 0;
     if (sp.nopt == 0 && sp.npost == 0 && sp.nkw == 0 &&

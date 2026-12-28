@@ -10113,6 +10113,12 @@ static int node_from_source(Compiler *c, int id) {
   for (int hop = 0; id >= c->parsed_nodes && hop < 64; hop++) id = nt_clone_source(c->nt, id);
   return id >= 0 && id < c->parsed_nodes;
 }
+/* ...or one a desugar made for a parameter the program wrote (its "desugared_param" mark): `|(a, b)|` is one
+   argument, which has no name to report */
+static int param_of_program(Compiler *c, int id) {
+  int how = (int)nt_int(c->nt, id, "desugared_param", DPN_NONE);
+  return node_from_source(c, id) || how == DPN_WRITTEN || how == DPN_NAMELESS;
+}
 int scope_param_synthesized(Compiler *c, const Scope *m, int i) {
   static const char *const lists[] = { "requireds", "optionals", "posts", "keywords" };
   if (!param_synthesized(m->pnames[i])) return 0;
@@ -10122,7 +10128,7 @@ int scope_param_synthesized(Compiler *c, const Scope *m, int i) {
     const int *ps = nt_arr(c->nt, pn, lists[l], &n);
     for (int k = 0; k < n; k++) {
       const char *nm = nt_str(c->nt, ps[k], "name");
-      if (nm && sp_streq(nm, m->pnames[i])) return !node_from_source(c, ps[k]);
+      if (nm && sp_streq(nm, m->pnames[i])) return !param_of_program(c, ps[k]);
     }
   }
   for (int l = 0; pn >= 0 && l < 2; l++) {

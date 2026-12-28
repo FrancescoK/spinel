@@ -7553,6 +7553,15 @@ Scope *comp_scope_of(Compiler *c, int node_id) {
   IMEMO_DEP_SCOPE(idx);
   return &c->scopes[idx];
 }
+/* The parameters node of method mi: its def's, or a define_method's
+   block's (inside its BlockParametersNode); -1 for none */
+int scope_params_node(const Compiler *c, int mi) {
+  const NodeTable *nt = c->nt;
+  int dn = mi >= 0 ? c->scopes[mi].def_node : -1;
+  if (dn >= 0 && nt_kind(nt, dn) == NK_CallNode) dn = nt_ref(nt, dn, "block");
+  int pn = dn >= 0 ? nt_ref(nt, dn, "parameters") : -1;
+  return pn >= 0 && nt_kind(nt, pn) == NK_BlockParametersNode ? nt_ref(nt, pn, "parameters") : pn;
+}
 
 int comp_is_local_write(NodeKind k) {
   return nt_is_lvar_write_kind(k);
