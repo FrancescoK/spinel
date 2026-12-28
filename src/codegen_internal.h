@@ -3640,6 +3640,7 @@ int emit_op_method_original_name(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_method_source_location(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_method_parameters(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_method_owner(Compiler *c, const BopCtx *x, Buf *b);
+void emit_builtin_value_test(const char *cls, int tv, Buf *b);   /* the run-time test (a C condition) that boxed _t<tv> is a value of builtin class or module cls, of a subclass too; no object of the program's is */
 int emit_op_method_receiver(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_method_arity(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_proc_parameters(Compiler *c, const BopCtx *x, Buf *b);

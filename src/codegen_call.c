@@ -11882,6 +11882,13 @@ static void bi_generic_arity_raise(Compiler *c, const char *name, int rep, int t
    answers (File's rows stand for IO's methods too). */
 #define BI_GENERIC_OWNERS 64
 static void bi_generic_owner_test(const char *cls, const char *name, int tv, Buf *b) {
+  if (sp_streq(cls, "File") || sp_streq(cls, "IO"))
+    buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO && sp_poly_responds_builtin(_t%d, \"%s\"))",
+               tv, tv, tv, name);
+  else emit_builtin_value_test(cls, tv, b);
+}
+/* See codegen_internal.h. */
+void emit_builtin_value_test(const char *cls, int tv, Buf *b) {
   if (sp_streq(cls, "String")) buf_printf(b, "sp_rbval_is_string(_t%d)", tv);
   else if (sp_streq(cls, "Integer")) buf_printf(b, "_t%d.tag == SP_TAG_INT || _t%d.tag == SP_TAG_BIGINT", tv, tv);
   else if (sp_streq(cls, "Float")) buf_printf(b, "_t%d.tag == SP_TAG_FLT", tv);
@@ -11889,9 +11896,9 @@ static void bi_generic_owner_test(const char *cls, const char *name, int tv, Buf
   else if (sp_streq(cls, "NilClass")) buf_printf(b, "_t%d.tag == SP_TAG_NIL", tv);
   else if (sp_streq(cls, "Array")) buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_t%d.cls_id))", tv, tv);
   else if (sp_streq(cls, "Hash")) buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(_t%d.cls_id))", tv, tv);
-  else if (sp_streq(cls, "File") || sp_streq(cls, "IO"))
-    buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO && sp_poly_responds_builtin(_t%d, \"%s\"))",
-               tv, tv, tv, name);
+  else if (sp_streq(cls, "Range")) buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && sp_poly_is_range_kind(_t%d.cls_id))", tv, tv);
+  else if (sp_streq(cls, "TrueClass")) buf_printf(b, "(_t%d.tag == SP_TAG_BOOL && _t%d.v.b)", tv, tv);
+  else if (sp_streq(cls, "FalseClass")) buf_printf(b, "(_t%d.tag == SP_TAG_BOOL && !_t%d.v.b)", tv, tv);
   else buf_printf(b, "((_t%d.tag != SP_TAG_OBJ || _t%d.cls_id < 0) && sp_poly_kind_of_builtin(_t%d, \"%s\"))",
                   tv, tv, tv, cls);
 }

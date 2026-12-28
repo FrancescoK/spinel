@@ -1,0 +1,60 @@
+Integer
+Numeric
+Numeric
+Comparable
+Enumerable
+Enumerable
+Enumerable
+Module
+Object
+Object
+Object
+Object
+Object
+-1
+-2
+-2
+1
+2
+2
+2
+-2
+0
+0
+0
+0
+0
+[[:rest, :a]]
+[[:req, :a], [:opt, :b]]
+[[:req, :a], [:opt, :b]]
+[[:req, :a]]
+[[:req, :a], [:req, :b]]
+[[:req, :a], [:req, :b]]
+[[:req, :a], [:req, :b]]
+[[:req, :a], [:key, :k]]
+[]
+[]
+[]
+[]
+[]
+Proc
+[NameError, "undefined method 'only_proc' for class 'ArgumentError'"]
+[NameError, "undefined method 'only_proc' for class 'Integer'"]
+[NameError, "undefined method 'only_proc' for class 'String'"]
+[NameError, "undefined method 'only_proc' for class 'NilClass'"]
+[NameError, "undefined method 'only_proc' for class 'Plain'"]
+Exception
+[NameError, "undefined method 'only_exc' for class 'Integer'"]
+[NameError, "undefined method 'only_exc' for class 'String'"]
+[NameError, "undefined method 'only_exc' for class 'NilClass'"]
+[NameError, "undefined method 'only_exc' for class 'Plain'"]
+NilClass
+"none"
+TrueClass
+"true"
+FalseClass
+"false"
+Integer
+"7"
+[:gone, 1]
+[NameError, "undefined method 'gone' for class 'TrueClass'"]

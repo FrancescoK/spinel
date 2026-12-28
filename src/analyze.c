@@ -11185,6 +11185,8 @@ static int bam_module_may_reach_builtin(Compiler *c, int m) {
   return 0;
 }
 static int bam_def_may_reach_builtin(Compiler *c, const char *sym, int classes) {
+  const char *gs[6];
+  int guarded = !classes && root_guard_classes(c, sym, gs) > 0;   /* (Object's def is a guard class's, Proc's, alone) */
   for (int s = an_scopes_named_first(c, sym); s >= 0; s = an_scopes_named_next(c, sym, s)) {
     const Scope *sc = &c->scopes[s];
     if (!sc->name || !sp_streq(sc->name, sym)) continue;
@@ -11197,7 +11199,8 @@ static int bam_def_may_reach_builtin(Compiler *c, const char *sym, int classes) 
     }
     if (!classes && (k == comp_core_class(c, CORE_CLASS_REOPEN) || k == module_reopen_class(c))) continue;
     /* (a reopened builtin's is its own values', which the capture plan knows: CplanCaptureGuard.core_has) */
-    if (!classes && bam_recv_cls_of(c, k) >= 0) continue;
+    if (guarded && k == comp_core_class(c, CORE_OBJECT)) continue;
+    if (!classes && cplan_capture_arm_builtin(c, k) && !is_object_root(c->classes[k].name) && !comp_class_is_module(c, &c->classes[k])) continue;
     /* (with `classes`, a module's def is a method some object has, whoever mixes it in) */
     if (!classes && comp_class_is_module(c, &c->classes[k]) ? bam_module_may_reach_builtin(c, k) : !bam_plain_class(c, k))
       return 1;
@@ -13542,6 +13545,20 @@ static int bam_capture_introspected(Compiler *c, int id) {
   for (int i = 0; nm && looks[i]; i++) if (sp_streq(nm, looks[i])) return 1;
   return 0;
 }
+/* Does a method of the program's named sym take another count of arguments than the n of the builtin's? */
+static int bam_user_def_counts_apart(Compiler *c, const char *sym, int n) {
+  if (!an_user_defines_method(c, sym)) return 0;
+  int defs = 0;
+  for (int s = an_scopes_named_first(c, sym); s >= 0; s = an_scopes_named_next(c, sym, s)) {
+    const Scope *m = &c->scopes[s];
+    if (m->is_cmethod) continue;
+    int pn = m->def_node >= 0 ? nt_ref(c->nt, m->def_node, "parameters") : -1, kn = 0;
+    if (pn >= 0) nt_arr(c->nt, pn, "keywords", &kn);
+    if (m->rest_idx >= 0 || m->kwrest_idx >= 0 || kn || m->nrequired != m->nparams || m->nparams != n) return 1;
+    defs++;
+  }
+  return !defs;   /* (an accessor's, or one no scope tells) */
+}
 static int bam_compute_arity(Compiler *c, int id, int reader_id, BamPlan *p) {
   const NodeTable *nt = c->nt;
   const char *sym = p->sym;
@@ -13564,7 +13581,7 @@ static int bam_compute_arity(Compiler *c, int id, int reader_id, BamPlan *p) {
     nfwd = p->sites;
   if (p->passed && !p->binop) {
     /* (a builtin's count sizes no wrapper that may call a method of the name the program defines) */
-    int users = (p->rt == TY_POLY || p->rt == TY_EXCEPTION) && an_user_defines_method(c, sym);
+    int users = (p->rt == TY_POLY || p->rt == TY_EXCEPTION) && bam_user_def_counts_apart(c, sym, p->sym_arity);
     int f = p->have_arity && p->sym_arity >= 0 && !users ? p->sym_arity : reader_id ? 0 : BAM_VARIADIC;
     nfwd = nfwd == -1 || nfwd == f ? f : BAM_VARIADIC;
   }

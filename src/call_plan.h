@@ -423,8 +423,9 @@ int cplan_reopen_def_public(Compiler *c, int site, int mi, const char *sym);
    lookup path at the capture, or -1 for no known override. */
 int cplan_capture_builtin_vis(Compiler *c, int site, const char *cls, const char *sym);
 /* How a Method of `sym` that node mn makes stands for each class of the
-   program a boxed receiver may be of at run time, in ascending class order,
-   Object, whose def answers for any class with no arm, last:
+   program a boxed receiver may be of at run time, a class ahead of those its
+   objects are instances of too, and Object, whose def answers for any class
+   with no arm, behind them:
    CP_CARM_METHOD the def's scope the capture meets there (call_target's
    capture on the class); CP_CARM_ENTRY the scope of a version entry, where
    the capture finds one a run-time test of its cells picks (the arms of
@@ -436,6 +437,9 @@ typedef enum { CP_CARM_METHOD, CP_CARM_READER, CP_CARM_WRITER, CP_CARM_ENTRY } C
 typedef struct { int cls, mi; CplanClassArmKind kind; } CplanClassArm;
 CplanClassArm *cplan_poly_capture_classes(Compiler *c, int mi, int *n);
 CplanClassArm *cplan_capture_class_arms(Compiler *c, int mn, const char *sym, int *n);
+/* Is class k of an arm a builtin the program reopens, whose values carry no class id of the program's? Method, Module and
+   Proc are ones too, which class_is_builtin_reopen leaves out. */
+int cplan_capture_arm_builtin(Compiler *c, int k);
 int cplan_alias_original(Compiler *c, int mi);
 /* out has room for 2 * (VER_MAX_ARMS + 1) scopes, as for cplan_method_held. */
 int cplan_capture_arm_bodies(Compiler *c, CplanClassArm arm, int capture, int *out);

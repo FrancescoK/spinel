@@ -796,38 +796,53 @@ static void method_params_fact(Compiler *c, int mi, Buf *b, void *ud) {
 }
 static void emit_method_params_literal(Compiler *c, int mi, Buf *b) { emit_def_fact(c, mi, method_params_fact, NULL, b); }
 
-/* The test of each builtin of BAM_RECV_CLS on the receiver _t<n> (twice) */
-static const char *const BAM_RECV_TST[] = {
-  "sp_rbval_is_string(_t%d)",
-  "_t%d.tag == SP_TAG_OBJ && sp_poly_is_array_kind(_t%d.cls_id)",
-  "_t%d.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(_t%d.cls_id)",
-  "_t%d.tag == SP_TAG_INT && _t%d.tag == SP_TAG_INT",
-  "_t%d.tag == SP_TAG_FLT && _t%d.tag == SP_TAG_FLT",
-  "_t%d.tag == SP_TAG_SYM && _t%d.tag == SP_TAG_SYM",
-  "_t%d.tag == SP_TAG_OBJ && sp_poly_is_range_kind(_t%d.cls_id)",
-  "_t%d.tag == SP_TAG_BOOL && _t%d.v.b",
-  "_t%d.tag == SP_TAG_BOOL && !_t%d.v.b",
-  "_t%d.tag == SP_TAG_NIL" };
-/* BAM_RECV_TST[q] on _t<tv>, for a Method of sym: a builtin subclass instance whose class has its own sym
-   (comp_bsub_own_classes) is boxed as its builtin, and passes the builtin's test; it is left to its class's arm */
-static void emit_bam_recv_tst(Compiler *c, int q, int tv, const char *sym, Buf *b) {
-  int n = 0;
-  const int *ks = q <= 2 || q == 6 ? comp_bsub_own_classes(c, sym, &n) : NULL;
-  if (!n) { buf_printf(b, BAM_RECV_TST[q], tv, tv); return; }
-  buf_puts(b, "("); buf_printf(b, BAM_RECV_TST[q], tv, tv);
+/* The test that _t<tv> is a value of builtin class cls, for a Method of sym: a builtin subclass instance whose class has
+   its own sym (comp_bsub_own_classes) is boxed as its builtin, and passes the builtin's test; it is left to its class's
+   arm */
+static void emit_bam_recv_tst(Compiler *c, const char *cls, int tv, const char *sym, Buf *b) {
+  static const char *const with_subs[] = { "String", "Array", "Hash", "Range", NULL };
+  int n = 0, subs = 0;
+  for (int i = 0; with_subs[i] && !subs; i++) subs = sp_streq(with_subs[i], cls);
+  const int *ks = subs ? comp_bsub_own_classes(c, sym, &n) : NULL;
+  if (!n) { emit_builtin_value_test(cls, tv, b); return; }
+  buf_puts(b, "("); emit_builtin_value_test(cls, tv, b);
   buf_printf(b, ") && !({ int _bk = sp_bsub_cls_of(_t%d); ", tv);
   for (int i = 0; i < n; i++) buf_printf(b, "%s_bk == %d", i ? " || " : "", ks[i]);
   buf_puts(b, "; })");
 }
-/* The test that _t<tv>, asked for its Method of sym, is an instance of class k: a builtin the program reopens by
-   the builtin's own test, a builtin subclass's instance, boxed as its builtin, by its class the scan's. Object's
-   arm is the last (cplan_capture_class_arms), of every value no arm ahead of it takes */
+/* The test that _t<tv>, asked for its Method of sym, takes the arm of class k (cplan_capture_class_arms): a builtin the
+   program reopens by the builtin's own test, Object by none, a builtin subclass's instance, boxed as its builtin, by
+   its class the scan's, and an exception of the program's, boxed as the builtin's, by the class it was raised as. An
+   arm of Object's a guard class's reopening gave is of that class's values alone. */
 static void emit_bam_cls_test(Compiler *c, int tv, int k, const char *sym, Buf *b) {
-  int q = bam_recv_cls_of(c, k);
-  if (k >= 0 && k == comp_core_class(c, CORE_OBJECT)) buf_puts(b, "1");
-  else if (q >= 0) { buf_puts(b, "("); emit_bam_recv_tst(c, q, tv, sym, b); buf_puts(b, ")"); }
+  if (k >= 0 && k == comp_core_class(c, CORE_OBJECT)) {
+    const char *gs[6];
+    int n = sym ? root_guard_classes(c, sym, gs) : 0;
+    if (!n) { buf_puts(b, "1"); return; }
+    buf_puts(b, "(");
+    for (int i = 0; i < n; i++) { if (i) buf_puts(b, " || "); emit_builtin_value_test(gs[i], tv, b); }
+    buf_puts(b, ")");
+  }
+  else if (cplan_capture_arm_builtin(c, k)) {
+    buf_puts(b, "("); emit_bam_recv_tst(c, c->classes[k].name, tv, sym, b); buf_puts(b, ")");
+  }
   else if (k >= 0 && k < c->nclasses && c->classes[k].ary_root > 0) buf_printf(b, "(sp_bsub_cls_of(_t%d) == %d)", tv, k);
+  else if (class_is_exc_subclass(c, k))
+    buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && (_t%d.cls_id == SP_BUILTIN_EXCEPTION ? sp_exc_user_cls_id(_t%d) : _t%d.cls_id) == %d)",
+               tv, tv, tv, tv, k);
   else buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d)", tv, tv, k);
+}
+/* Has class k an arm among the n? */
+static int bam_arm_of(const CplanClassArm *arms, int n, int k) {
+  for (int i = 0; i < n; i++) if (arms[i].cls == k) return 1;
+  return 0;
+}
+/* May an arm that says what the table's fallback says be left out? Not where a later arm takes values of more classes
+   than its own (Object's, a module's, a superclass's): it would answer for them. */
+static int bam_arm_droppable(Compiler *c, const CplanClassArm *arms, int n) {
+  for (int i = 0; i < n; i++)
+    if (cplan_capture_arm_builtin(c, arms[i].cls) && bam_recv_cls_of(c, arms[i].cls) < 0) return 0;
+  return 1;
 }
 /* What emit_priv_recv_arms answers of a private builtin's Method */
 enum { PRA_ARITY, PRA_PARAMS, PRA_DESC, PRA_OWNER };
@@ -905,12 +920,17 @@ static void emit_wrapper_cmethod_desc(Compiler *c, int site, const char *sym, in
   }
 }
 
+/* The arity CRuby's C method sym of class cls has by the counts it takes: a fixed one, or -1; -2 where the facts have
+   none */
+static int builtin_count_arity(const char *cls, const char *sym) {
+  const SpAritySpec *r = builtin_arity_spec_find(cls, sym, 0, 0);
+  return !r ? -2 : r->min == r->max && r->min >= 0 ? r->min : -1;
+}
 /* Class's or Module's own method sym as its Method answers: the arity, -2 for none the facts have, and the parameter
    list into ps. CRuby writes each in C, so its accepted counts tell both: unnamed ones, or a rest. */
 static int class_own_builtin_arity(int mod, const char *sym, Buf *ps) {
-  const SpAritySpec *r = builtin_arity_spec_find(mod ? "Module" : "Class", sym, 0, 0);
-  if (!r) return -2;
-  int n = r->min == r->max && r->min >= 0 ? r->min : -1;
+  int n = builtin_count_arity(mod ? "Module" : "Class", sym);
+  if (n < -1) return -2;
   buf_puts(ps, n < 0 ? "rest" : "");
   for (int i = 0; i < n; i++) buf_puts(ps, i ? " req" : "req");
   return n;
@@ -950,6 +970,64 @@ static void emit_class_recv_arms(Compiler *c, int site, const char *sym, int tbr
   free(ps[0].p); free(ps[1].p);
 }
 static const char *poly_owner_of(const char *cls, const char *sym);
+/* A walk of the builtin classes whose values a boxed receiver's Method of sym made at site may hold: the ones of
+   BAM_RECV_CLS and, with all, every other but the roots. Every table of a Method's facts asks here. bam_builtin_any
+   gives the next (NULL past the last), and in other the program's def that answers for it instead of the builtin's
+   (cplan_builtin_reopen_def; -1: the builtin's does); bam_builtin_next, the next whose own answers. */
+typedef struct { int q, all, site; const char *sym; int other; } BamBuiltins;
+static const char *bam_builtin_any(Compiler *c, BamBuiltins *w) {
+  int nr = 0;
+  while (BAM_RECV_CLS[nr]) nr++;
+  for (;;) {
+    const char *cls;
+    int q = w->q++;
+    if (q < nr) cls = BAM_RECV_CLS[q];
+    else {
+      const BuiltinClass *r = w->all ? builtin_class_at(q - nr) : NULL;
+      /* (Exception, whose test takes its subclasses' values too, is the last) */
+      if (!r && (!w->all || w->all == 2)) return NULL;
+      if (!r) w->all = 2;
+      int listed = r && r->name && sp_streq(r->name, "Exception");
+      for (int i = 0; r && r->name && i < nr && !listed; i++) listed = sp_streq(BAM_RECV_CLS[i], r->name);
+      if (r && (listed || !r->name || !(r->flags & BC_CLASS) || sp_streq(r->name, "Object") || sp_streq(r->name, "BasicObject"))) continue;
+      cls = r ? r->name : "Exception";
+    }
+    w->other = cplan_builtin_reopen_def(c, w->site, cls, w->sym, poly_owner_of(cls, w->sym));
+    return cls;
+  }
+}
+static const char *bam_builtin_next(Compiler *c, BamBuiltins *w) {
+  const char *cls;
+  while ((cls = bam_builtin_any(c, w)) != NULL && w->other != -1) {}
+  return cls;
+}
+/* The arity of the builtin sym a value of class cls answers with: the facts', which list a true's and a false's methods
+   under TrueClass; 0 where they have none */
+static int bam_builtin_arity(const char *cls, const char *sym, int *out) {
+  const char *f = is_boolean_class_name(cls) ? "TrueClass" : cls, *own = poly_owner_of(cls, sym);
+  if (builtin_method_arity(f, sym, out)) return 1;
+  int n = builtin_count_arity(f, sym);
+  if (n >= -1) { *out = n; return 1; }
+  return own && !sp_streq(own, cls) && builtin_method_arity(own, sym, out);
+}
+/* ...and its parameter list (own: poly_owner_of), NULL where they have none */
+static const char *bam_builtin_params(const char *cls, const char *own, const char *sym) {
+  const char *bp = builtin_method_params(own ? own : cls, sym, NULL), *by = bp ? NULL : builtin_method_owner(cls, sym);
+  return by ? builtin_method_params(by, sym, NULL) : bp;
+}
+/* `(test) ? ` that _t<tv> is of that class: the common ones by their test, any other by the name of its class */
+static void emit_bam_builtin_test(Compiler *c, const char *cls, int tv, const char *sym, Buf *b) {
+  buf_puts(b, "(");
+  int k = 0;
+  while (BAM_RECV_CLS[k] && !sp_streq(BAM_RECV_CLS[k], cls)) k++;
+  if (BAM_RECV_CLS[k] || sp_streq(cls, "Exception")) emit_bam_recv_tst(c, cls, tv, sym, b);
+  else {
+    buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id < 0 && !strcmp(sp_poly_class_name(_t%d), ", tv, tv, tv);
+    emit_str_literal(b, cls);
+    buf_puts(b, ")");
+  }
+  buf_puts(b, ") ? ");
+}
 /* Does wrapper mi take an Integer that may be nil (bam_int_nil), and is its method on nil the builtin's? Then nil's
    facts of it: the owner, the arity and the parameter list. Every other fact of the wrapper is Integer's. */
 static int int_nil_wrapper(Compiler *c, int mi) {
@@ -1009,27 +1087,27 @@ static void method_params_table(Compiler *c, const void *ud, int tbr, Buf *b) {
     buf_puts(b, " : ");
   }
   free(nps.p);
-  for (int q = 0; BAM_RECV_CLS[q]; q++) {
-    /* (a program's reopening the class reaches answers for it, as the plan
-       tells where the Method is made: its list is the wrapper's, fb) */
-    const char *own = builtin_method_owner(BAM_RECV_CLS[q], sym);
-    if (cplan_builtin_reopen_def(c, site, BAM_RECV_CLS[q], sym, own) != -1) continue;
-    const char *bp = builtin_method_params(own ? own : BAM_RECV_CLS[q], sym, NULL);
-    if (!bp || sp_streq(bp, fb)) continue;
-    buf_puts(b, "("); emit_bam_recv_tst(c, q, tbr, sym, b); buf_puts(b, ") ? ");
+  int na;
+  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
+  int drop = bam_arm_droppable(c, arms, na);
+  /* (a program's reopening the class reaches answers for it, as the plan
+     tells where the Method is made: its list is the wrapper's, fb) */
+  BamBuiltins w = { 0, !drop, site, sym };
+  for (const char *cls; (cls = bam_builtin_next(c, &w)) != NULL; ) {
+    const char *own = poly_owner_of(cls, sym), *bp = bam_builtin_params(cls, own, sym);
+    if (!bp || (drop && sp_streq(bp, fb))) continue;
+    emit_bam_builtin_test(c, cls, tbr, sym, b);
     emit_str_literal(b, bp);
     buf_puts(b, " : ");
   }
   emit_priv_recv_arms(c, site, sym, PRA_PARAMS, tbr, b);
   emit_class_recv_arms(c, site, sym, tbr, 1, (void *)fb, b);
-  int na;
-  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
   for (int i = 0; i < na; i++) {
     /* (an arm that is the wrapper's own list says nothing: the fallback) */
     if (arms[i].kind != CP_CARM_ENTRY && !(arms[i].kind == CP_CARM_METHOD && method_def_chosen(c, arms[i].mi))) {
       char *kp = arms[i].kind == CP_CARM_METHOD ? method_params_str(c, arms[i].mi) : NULL;
       const char *p = arms[i].kind == CP_CARM_METHOD ? (kp ? kp : "") : arms[i].kind == CP_CARM_READER ? "" : "req";
-      if (!sp_streq(p, fb)) {
+      if (!drop || !sp_streq(p, fb)) {
         emit_bam_cls_test(c, tbr, arms[i].cls, sym, b); buf_puts(b, " ? ");
         emit_str_literal(b, p);
         buf_puts(b, " : ");
@@ -1262,7 +1340,7 @@ static void emit_capture_source(Compiler *c, int site, const char *sym, int tv, 
     const char *cls = BAM_RECV_CLS[i], *own = builtin_method_owner(cls, sym);
     int target = cplan_builtin_reopen_def(c, site, cls, sym, own);
     if (target == root || (target < 0 && !own)) continue;
-    buf_puts(b, "if ("); buf_printf(b, BAM_RECV_TST[i], tv, tv); buf_puts(b, ") ");
+    buf_puts(b, "if ("); emit_builtin_value_test(BAM_RECV_CLS[i], tv, b); buf_puts(b, ") ");
     emit_source_target(c, &src, target, b);
     buf_puts(b, "; else ");
   }
@@ -1415,14 +1493,14 @@ static int emit_priv_recv_arms(Compiler *c, int site, const char *sym, int what,
   int nrecv = 0;
   while (BAM_RECV_CLS[nrecv]) nrecv++;
   static const char *const extra_cls[] = { "Time", "Object" };
-  static const char *const extra_tst[] = { "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_TIME",
-                                           "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_OBJECT" };
   for (int q = 0; q < nrecv + 2; q++) {
     const char *k = q < nrecv ? BAM_RECV_CLS[q] : extra_cls[q - nrecv];
-    const char *tst = q < nrecv ? BAM_RECV_TST[q] : extra_tst[q - nrecv];
     if (cplan_builtin_reopen_def(c, site, k, sym, NULL) != -1) continue;
     const BuiltinPrivMethod *pv = builtin_private_method(k, sym);
-    buf_puts(b, "("); buf_printf(b, tst, tbr, tbr); buf_puts(b, ") ? ");
+    buf_puts(b, "(");
+    if (sp_streq(k, "Object")) buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_OBJECT", tbr, tbr);
+    else emit_builtin_value_test(k, tbr, b);
+    buf_puts(b, ") ? ");
     emit_priv_value(c, pv, k, sym, what, b);
     buf_puts(b, " : ");
   }
@@ -1487,7 +1565,9 @@ static const char *class_value_builtin_owner(Compiler *c, int mi, const char *sy
   const char *own = dn >= 0 && !nt_str(c->nt, dn, "bam_classes") ? class_value_method_owner(sym) : NULL;
   int recv = site >= 0 ? nt_ref(c->nt, site, "receiver") : -1;
   int named = recv >= 0 && nt_is_const_ref_kind(nt_kind(c->nt, recv));   /* (a class with one of its own took no wrapper) */
-  return own && (named || !cplan_any_cmethod_at(c, -1, sym)) && !class_value_reopened(c, sym) && cplan_root_method(c, site, "Object", sym, NULL) < 0 ? own : NULL;
+  if (!own || (!named && cplan_any_cmethod_at(c, -1, sym)) || class_value_reopened(c, sym)) return NULL;
+  /* (Class's and Module's own stand ahead of the program's def in Object) */
+  return sp_streq(own, "Class") || sp_streq(own, "Module") || cplan_root_method(c, site, "Object", sym, NULL) < 0 ? own : NULL;
 }
 /* The rendering (#inspect) of a boxed receiver's wrapper mi (bam_poly_wrapper)
    for method sym, by the class the receiver _t<tbr> has at run time, as its
@@ -1516,13 +1596,15 @@ static void method_desc_table(Compiler *c, const void *ud, int tbr, Buf *b) {
     buf_puts(b, " : ");
   }
   free(nps.p);
-  for (int q = 0; BAM_RECV_CLS[q]; q++) {
-    const char *own = builtin_method_owner(BAM_RECV_CLS[q], sym);
-    if (cplan_builtin_reopen_def(c, site, BAM_RECV_CLS[q], sym, own) != -1) continue;
-    const char *bp = builtin_method_params(own ? own : BAM_RECV_CLS[q], sym, NULL);
-    if (!bp || sp_streq(bp, fb)) continue;
-    char *ds = builtin_method_desc_at(BAM_RECV_CLS[q], own, sym, bp, unbound);
-    buf_puts(b, "("); emit_bam_recv_tst(c, q, tbr, sym, b); buf_puts(b, ") ? ");
+  int na;
+  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
+  int drop = bam_arm_droppable(c, arms, na);
+  BamBuiltins w = { 0, !drop, site, sym };
+  for (const char *cls; (cls = bam_builtin_next(c, &w)) != NULL; ) {
+    const char *own = poly_owner_of(cls, sym), *bp = bam_builtin_params(cls, own, sym);
+    if (!bp || (drop && sp_streq(bp, fb))) continue;
+    char *ds = builtin_method_desc_at(cls, own, sym, bp, unbound);
+    emit_bam_builtin_test(c, cls, tbr, sym, b);
     emit_str_literal(b, ds);
     buf_puts(b, " : ");
     free(ds);
@@ -1553,8 +1635,6 @@ static void method_desc_table(Compiler *c, const void *ud, int tbr, Buf *b) {
     free(dm);
     free(ps.p);
   }
-  int na;
-  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
   /* (an arm no def tells, an entry's arm of none, renders as the wrapper does: fbb, a C literal already) */
   DescArmCtx x = { sym, unbound, fbb.p ? fbb.p : "\"\"" };
   for (int i = 0; i < na; i++) {
@@ -1604,12 +1684,13 @@ static int hold_method_desc(Compiler *c, int id, int mi, const char *sym, int tb
 
 /* Method#owner of a boxed receiver's wrapper mi (bam_poly_wrapper) for builtin method sym, where no fact names the
    class or module that defines it: by the class the receiver _t<tbr> has at run time, the owner the builtin's
-   table gives that class's sym (builtin_method_owner): a builtin class's by its test (BAM_RECV_TST) or its name,
+   table gives that class's sym (builtin_method_owner): a builtin class's by its test (emit_builtin_value_test) or its name,
    a program class's by its builtin root (Data's, Struct's or Object's) where it has no sym of its own. A class a
    program's reopening answers for, or one the table gives no owner, takes Object's, or none (nil). */
 static const char *poly_owner_of(const char *cls, const char *sym) {
   /* (a true's or false's: the facts list the two classes' own methods under TrueClass) */
   if (is_boolean_class_name(cls)) return builtin_bool_method_owner(cls, sym);
+  if (builtin_owns_instance_method(cls, sym)) return cls;
   /* (a class's own by the arity facts, then the module's it takes it from (Array#each_slice is Enumerable's), then
      one the instance facts list as the class's own (NilClass#inspect), then Kernel's or BasicObject's) */
   const char *own = builtin_method_owner(cls, sym);
@@ -1633,6 +1714,10 @@ static void method_owner_table(Compiler *c, const void *ud, int tbr, Buf *b) {
   const char *sym = x->sym;
   /* (an Object's owner is the last arm's, and an arm of the same owner is left to it) */
   const char *fb = poly_owner_of("Object", sym);
+  int na;
+  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
+  int drop = bam_arm_droppable(c, arms, na);
+  int oarm = bam_arm_of(arms, na, comp_core_class(c, CORE_OBJECT)) && !root_guard_marked(c, sym);
   buf_puts(b, "(");
   /* (a Class value's own class method is its class's, as emit_wrapper_cmethod_desc names it) */
   int nk = 0;
@@ -1645,50 +1730,66 @@ static void method_owner_table(Compiler *c, const void *ud, int tbr, Buf *b) {
     buf_puts(b, " : ");
   }
   const char *cown = class_value_builtin_owner(c, mi, sym);
-  if (cown && !(fb && sp_streq(cown, fb))) {
+  if (cown && !(drop && fb && sp_streq(cown, fb))) {
     buf_printf(b, "_t%d.tag == SP_TAG_CLASS ? ", tbr);
     emit_builtin_class_value(c, cown, b);
     buf_puts(b, " : ");
   }
-  for (int q = 0; BAM_RECV_CLS[q]; q++) {
-    const char *own = poly_owner_of(BAM_RECV_CLS[q], sym);
-    if (!own || (fb && sp_streq(own, fb)) || cplan_builtin_reopen_def(c, site, BAM_RECV_CLS[q], sym, own) != -1) continue;
-    buf_puts(b, "("); emit_bam_recv_tst(c, q, tbr, sym, b); buf_puts(b, ") ? ");
-    emit_builtin_class_value(c, own, b);
-    buf_puts(b, " : ");
-  }
-  const BuiltinClass *r;
-  for (int i = 0; (r = builtin_class_at(i)) != NULL; i++) {
-    if (!(r->flags & BC_CLASS) || !r->name) continue;
-    int listed = 0;
-    for (int q = 0; BAM_RECV_CLS[q] && !listed; q++) listed = sp_streq(BAM_RECV_CLS[q], r->name);
-    const char *own = listed ? NULL : poly_owner_of(r->name, sym);
-    if (!own || (fb && sp_streq(own, fb)) || sp_streq(r->name, "Object") || sp_streq(r->name, "BasicObject") ||
-        cplan_builtin_reopen_def(c, site, r->name, sym, own) != -1) continue;
-    buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id < 0 && !strcmp(sp_poly_class_name(_t%d), ", tbr, tbr, tbr);
-    emit_str_literal(b, r->name);
-    buf_puts(b, ")) ? ");
+  BamBuiltins w = { 0, 1, site, sym };
+  for (const char *cls; (cls = bam_builtin_any(c, &w)) != NULL; ) {
+    const char *own = poly_owner_of(cls, sym);
+    if (w.other != -1) {
+      /* (the program's answers for the class: the arm of that def tells the owner, its own class's and Object's below, a
+         module's or a superclass's here; the wrapper's where the def has no arm; none where the lookup cannot tell) */
+      int at = -1, own_arm = 0;
+      for (int i = 0; i < na; i++) {
+        own_arm |= sp_streq(c->classes[arms[i].cls].name, cls);
+        if (at < 0 && w.other >= 0 && arms[i].mi == w.other) at = i;
+      }
+      if (own_arm || (at >= 0 && arms[at].cls == comp_core_class(c, CORE_OBJECT)) || (at < 0 && w.other >= 0 && drop)) continue;
+      emit_bam_builtin_test(c, cls, tbr, sym, b);
+      if (at >= 0) emit_arm_value(c, site, &arms[at], arm_owner_fn, (void *)ud, b);
+      else buf_puts(b, "SP_CLASS_NIL");
+      buf_puts(b, " : ");
+      continue;
+    }
+    if (!own || (drop && fb && sp_streq(own, fb))) continue;
+    emit_bam_builtin_test(c, cls, tbr, sym, b);
     emit_builtin_class_value(c, own, b);
     buf_puts(b, " : ");
   }
   for (int k = 0; k < c->nclasses; k++) {
     const ClassInfo *ki = &c->classes[k];
-    if (!ki->instantiated || comp_class_is_module(c, ki) || cplan_has_method(c, -1, k, sym, 0)) continue;
+    if (!ki->instantiated || comp_class_is_module(c, ki) || bam_arm_of(arms, na, k)) continue;
+    /* (one that undefines the name has none) */
+    if (oarm && cplan_undefined(c, k, 0, sym)) {
+      emit_bam_cls_test(c, tbr, k, sym, b); buf_puts(b, " ? SP_CLASS_NIL : ");
+      continue;
+    }
     int dat = 0, sct = 0;
     for (int a = k; a >= 0 && a < c->nclasses; a = c->classes[a].parent) {
       dat = dat || c->classes[a].is_data;
       sct = sct || c->classes[a].is_struct;
     }
     const char *own = builtin_method_owner(dat ? "Data" : sct ? "Struct" : "Object", sym);
-    if (!own || (fb && sp_streq(own, fb))) continue;
+    if (!own || (drop && fb && sp_streq(own, fb))) continue;
+    /* (Object's own def of the program's stands ahead of Object's, Kernel's and BasicObject's builtin ones) */
+    if (oarm && (sp_streq(own, "Object") || sp_streq(own, "Kernel") || sp_streq(own, "BasicObject"))) continue;
     emit_bam_cls_test(c, tbr, k, sym, b); buf_puts(b, " ? ");
     emit_builtin_class_value(c, own, b);
     buf_puts(b, " : ");
   }
   /* (a class of the program's, a reopened builtin too, whose own def, accessor or inherited one answers) */
-  int na;
-  CplanClassArm *arms = cplan_capture_class_arms(c, site, sym, &na);
+  /* (Object's a guard class's reopening gave is that class's) */
+  const char *gs[6];
+  int ng = root_guard_classes(c, sym, gs);
+  for (int i = 0; i < ng; i++) {
+    emit_bam_builtin_test(c, gs[i], tbr, sym, b);
+    emit_builtin_class_value(c, gs[i], b);
+    buf_puts(b, " : ");
+  }
   for (int i = 0; i < na; i++) {
+    if (ng && arms[i].cls == comp_core_class(c, CORE_OBJECT)) continue;
     emit_bam_cls_test(c, tbr, arms[i].cls, sym, b); buf_puts(b, " ? ");
     emit_arm_value(c, site, &arms[i], arm_owner_fn, (void *)ud, b);
     buf_puts(b, " : ");
@@ -4521,10 +4622,10 @@ static void emit_boxed_public_capture_closed(Compiler *c, int id, const char *sy
   for (int i = 0; i < n; i++) {
     int k = arms[i].cls;
     if (arms[i].mi < 0 || c->scopes[arms[i].mi].is_cmethod) continue;
-    int vis = cplan_method_vis(c, id, k, sym, 0, NULL);
+    int builtin = cplan_capture_arm_builtin(c, k), vis = cplan_method_vis(c, id, k, sym, builtin ? CPV_ROOT : 0, NULL);
     if (vis != SP_VIS_PRIVATE && vis != SP_VIS_PROTECTED) continue;
     /* (a builtin's value the program reopens the class of: no object, whose class id the switch reads) */
-    if (bam_recv_cls_of(c, k) >= 0) {
+    if (builtin) {
       buf_puts(&core, "if (");
       emit_bam_cls_test(c, tv, k, sym, &core);
       buf_puts(&core, ") { ");
@@ -4785,9 +4886,11 @@ static void emit_capture_miss(Compiler *c, int id, CplanCaptureGuard g, const ch
   }
   if (g.builtin) {
     int exc_cells = 0;
-    for (int i = 0; i < g.ncells; i++) exc_cells |= class_is_exc_subclass(c, g.cell_cls[i]);
+    for (int i = 0; i < g.ncells; i++) exc_cells |= class_is_exc_subclass(c, g.cell_cls[i]) || cplan_capture_arm_builtin(c, g.cell_cls[i]);
     int but = g.nexc_has || exc_cells || g.ncore_has;
     if (but) buf_puts(b, "(");
+    /* (a value of a builtin class the program gives the name has it: a test of its tag, ahead of the runtime's search) */
+    for (int i = 0; i < g.ncore_has; i++) { buf_puts(b, "!"); emit_bam_cls_test(c, tv, g.core_has[i], sym, b); buf_puts(b, " && "); }
     buf_printf(b, "%s(_t%d, ", g.builtin == CP_BAM_NEVER ? "sp_poly_lacks_never_made" : "sp_poly_lacks_builtin_method", tv);
     emit_str_literal(b, sym);
     buf_puts(b, ")");
@@ -4796,13 +4899,13 @@ static void emit_capture_miss(Compiler *c, int id, CplanCaptureGuard g, const ch
       buf_puts(b, " && !");
       emit_exc_of_classes(c, g.exc_has, g.nexc_has, tv, b);
     }
-    /* (nor a value of a builtin class the program gives the name) */
-    for (int i = 0; i < g.ncore_has; i++) { buf_puts(b, " && !"); emit_bam_cls_test(c, tv, g.core_has[i], sym, b); }
     /* (nor on one whose def of it sits under a condition that ran) */
     for (int i = 0; i < g.ncells; i++) {
-      if (!class_is_exc_subclass(c, g.cell_cls[i])) continue;
+      int exc = class_is_exc_subclass(c, g.cell_cls[i]);
+      if (!exc && !cplan_capture_arm_builtin(c, g.cell_cls[i])) continue;
       buf_puts(b, " && !(");
-      emit_exc_of_classes(c, &g.cell_cls[i], 1, tv, b);
+      if (exc) emit_exc_of_classes(c, &g.cell_cls[i], 1, tv, b);
+      else emit_bam_cls_test(c, tv, g.cell_cls[i], sym, b);
       buf_puts(b, " && (");
       emit_cells_answer(c, &g.cells[i], b);
       buf_puts(b, "))");
@@ -4856,7 +4959,7 @@ static void emit_capture_guard(Compiler *c, int id, int mi, const char *sym, int
     for (int i = 0; BAM_RECV_CLS[i]; i++) {
       int vis = cplan_capture_builtin_vis(c, id, BAM_RECV_CLS[i], sym);
       if (vis < 0) continue;
-      buf_puts(b, "("); emit_bam_recv_tst(c, i, tv, sym, b); buf_printf(b, ") ? %d : ", vis);
+      buf_puts(b, "("); emit_bam_recv_tst(c, BAM_RECV_CLS[i], tv, sym, b); buf_printf(b, ") ? %d : ", vis);
     }
     buf_printf(b, "sp_poly_responds_builtin(_t%d, ", tv);
     emit_str_literal(b, sym);
@@ -5528,19 +5631,18 @@ static void emit_method_arity_arg(Compiler *c, int id, const NodeTable *nt, int 
     const char *nown;
     int nar;
     if (int_nil_facts(c, mi, disp, &nown, &nar, NULL)) buf_printf(b, "_t%d.tag == SP_TAG_NIL ? %d : ", tbr, nar);
-    for (int q = 0; BAM_RECV_CLS[q]; q++) {
+    int na;
+    CplanClassArm *arms = cplan_capture_class_arms(c, id, disp, &na);
+    int drop = bam_arm_droppable(c, arms, na);
+    BamBuiltins w = { 0, !drop, site, disp };
+    for (const char *cls; (cls = bam_builtin_next(c, &w)) != NULL; ) {
       int ba;
-      if (!builtin_method_arity(BAM_RECV_CLS[q], disp, &ba)) continue;
-      if (cplan_builtin_reopen_def(c, site, BAM_RECV_CLS[q], disp, builtin_method_owner(BAM_RECV_CLS[q], disp)) != -1)
-        continue;
-      buf_puts(b, "("); emit_bam_recv_tst(c, q, tbr, disp, b); buf_printf(b, ") ? %d : ", ba);
+      if (!bam_builtin_arity(cls, disp, &ba)) continue;
+      emit_bam_builtin_test(c, cls, tbr, disp, b);
+      buf_printf(b, "%d : ", ba);
     }
     emit_priv_recv_arms(c, site, disp, PRA_ARITY, tbr, b);
     emit_class_recv_arms(c, site, disp, tbr, 0, (void *)(intptr_t)fallback, b);
-    int na;
-    CplanClassArm *arms = cplan_capture_class_arms(c, id, disp, &na);
-    /* (Object's arm, the last, takes any value: an arm ahead of it stays though it answers the fallback) */
-    int rest = na && arms[na - 1].cls == comp_core_class(c, CORE_OBJECT);
     for (int i = 0; i < na; i++) {
       if (arms[i].kind == CP_CARM_ENTRY || (arms[i].kind == CP_CARM_METHOD && method_def_chosen(c, arms[i].mi))) {
         emit_bam_cls_test(c, tbr, arms[i].cls, sym, b); buf_puts(b, " ? ");
@@ -5550,7 +5652,7 @@ static void emit_method_arity_arg(Compiler *c, int id, const NodeTable *nt, int 
       }
       int ka = arms[i].kind == CP_CARM_METHOD ? (method_scope_arity(c, arms[i].mi, &ar) ? ar : fallback)
              : arms[i].kind == CP_CARM_READER ? 0 : 1;
-      if (ka != fallback || rest)
+      if (ka != fallback || !drop)
         { emit_bam_cls_test(c, tbr, arms[i].cls, sym, b); buf_printf(b, " ? %d : ", ka); }
     }
     free(arms);

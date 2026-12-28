@@ -7916,6 +7916,22 @@ int cplan_reopen_def_public(Compiler *c, int site, int mi, const char *sym) {
 }
 static void ct_accessor_met(Compiler *c, int id, int cls, const char *name, CplanAccessor *a);
 /* See call_plan.h. */
+int cplan_capture_arm_builtin(Compiler *c, int k) {
+  return class_is_builtin_reopen(c, k) || (k >= 0 && k < c->nclasses && c->classes[k].is_builtin_const && !comp_class_in_namespace(c, k));
+}
+/* Where the arm of class k stands among a boxed capture's: the program's own classes, each the test of its own objects,
+   then the builtin ones it reopens, whose test takes their subclasses' values too: each behind its subclasses, a module
+   behind the classes, and Object, Kernel and BasicObject last. */
+static int capture_arm_rank(Compiler *c, int k) {
+  if (!cplan_capture_arm_builtin(c, k)) return 0;
+  static const int roots[] = { CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT };
+  for (int i = 0; i < 3; i++) if (k == comp_core_class(c, roots[i])) return 1002 + i;
+  if (comp_class_is_module(c, &c->classes[k])) return 1001;
+  int depth = 0;
+  while (depth < 1000 && builtin_ancestor_at(c->classes[k].name, depth)) depth++;
+  return 1000 - depth;
+}
+/* See call_plan.h. */
 CplanClassArm *cplan_capture_class_arms(Compiler *c, int mn, const char *sym, int *n) {
   int cap = 8;
   CplanClassArm *r = sp_xmalloc(sizeof *r * (size_t)cap);
@@ -7950,10 +7966,13 @@ CplanClassArm *cplan_capture_class_arms(Compiler *c, int mn, const char *sym, in
   }
   free(base);
   if (framed) elab_plan_leave(c);
-  /* (Object's def answers for each value of a class no other arm names: the last arm) */
-  int oc = comp_core_class(c, CORE_OBJECT);
-  for (int i = 0; oc >= 0 && i < *n - 1; i++)
-    if (r[i].cls == oc) { CplanClassArm o = r[i]; r[i] = r[i + 1]; r[i + 1] = o; }
+  /* (stable: the arms of one rank stay in class order) */
+  for (int i = 1; i < *n; i++) {
+    CplanClassArm a = r[i];
+    int j = i, rank = capture_arm_rank(c, a.cls);
+    for (; j > 0 && capture_arm_rank(c, r[j - 1].cls) > rank; j--) r[j] = r[j - 1];
+    r[j] = a;
+  }
   return r;
 }
 /* (the class whose accessor lists answer cls's `name` on its chain, a
@@ -19415,8 +19434,10 @@ CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const ch
   else if (!nt_int(c->nt, def, "bam_obj_may_lack", 0)) return g;
   if (builtin_object_method_known(sym) || object_instance_method_name(sym)) return g;
 
-  int n, cap = 0, mcap = 0, hcap = 0, ccap = 0, at = 0;
+  int n, cap = 0, mcap = 0, hcap = 0, ccap = 0;
   CplanClassArm *arms = cplan_capture_class_arms(c, id, sym, &n);
+  const char *gs[6];
+  int guarded = root_guard_classes(c, sym, gs) > 0;   /* (Object's def is of a guard class's values alone) */
   for (int k = 0; k < c->nclasses; k++) {
     int has = 0;
     if (g.builtin && class_is_exc_subclass(c, k)) {
@@ -19430,9 +19451,18 @@ CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const ch
         g.exc_has[g.nexc_has++] = k;
       }
     }
-    if (at < n && arms[at].cls == k) {
-      at++;
-      if (g.builtin && bam_recv_cls_of(c, k) >= 0) {
+    int at = 0;
+    while (at < n && arms[at].cls != k) at++;
+    if (at < n) {
+      /* (one whose version of the name is gone where the capture runs has it not, and one with cells by them) */
+      CplanPresence pr;
+      PresenceKind pk = PR_TABLE;
+      if (g.builtin && cplan_capture_arm_builtin(c, k) && (guarded || k != comp_core_class(c, CORE_OBJECT)))
+        pk = presence_at(c, id, k, CT_REACH, sym, &pr);
+      else continue;
+      int cells = 0;
+      while (cells < g.ncells && g.cell_cls[cells] != k) cells++;
+      if (pk != PR_ABSENT && cells == g.ncells) {
         SP_VEC_ENSURE(g.core_has, ccap, g.ncore_has + 1, 4);
         g.core_has[g.ncore_has++] = k;
       }
