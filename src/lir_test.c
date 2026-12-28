@@ -248,9 +248,9 @@ static void lir_test_two_entries(LirTally *t) {
 }
 
 /* ---- simplification ---- */
-static void lir_expect_dump(LirTally *t, const char *what, const LirFunc *fn, const char *want) {
+static void lir_expect_dump(LirTally *t, const char *what, const LirFunc *fn, const LirPlan *plan, const char *want) {
   Buf got = { NULL, 0, 0 };
-  lir_dump(fn, &got);
+  lir_dump(fn, plan, &got);
   lir_expect(t, what, got.p, want);
   free(got.p);
 }
@@ -274,7 +274,7 @@ static void lir_test_threading(LirTally *t) {
   lir_return(fn, out, lir_block_param(fn, out, 0), -1);
   lir_simplify(fn);
   lir_expect(t, "a join simplified", lir_verify(fn), NULL);
-  lir_expect_dump(t, "a join simplified", fn,
+  lir_expect_dump(t, "a join simplified", fn, NULL,
     "join: sp_int\n"
     "  param lv_flag: sp_bool\n"
     "  b0:\n"
@@ -295,7 +295,7 @@ static void lir_test_empty_ring(LirTally *t) {
   for (int b = 0; b < 4; b++) lir_jump(fn, b, b == 3 ? 1 : b + 1, NULL, 0, -1);
   lir_simplify(fn);
   lir_expect(t, "an empty endless loop", lir_verify(fn), NULL);
-  lir_expect_dump(t, "an empty endless loop", fn, "ring: void\n  b0:\n    jump b1\n  b1:\n    jump b1\n");
+  lir_expect_dump(t, "an empty endless loop", fn, NULL, "ring: void\n  b0:\n    jump b1\n  b1:\n    jump b1\n");
   lir_func_free(fn);
 }
 /* A loop's body is put before what follows the loop, however they were built. */
@@ -311,7 +311,7 @@ static void lir_test_order(LirTally *t) {
   lir_jump(fn, 3, 1, NULL, 0, -1);
   lir_simplify(fn);
   lir_expect(t, "a loop put in order", lir_verify(fn), NULL);
-  lir_expect_dump(t, "a loop put in order", fn,
+  lir_expect_dump(t, "a loop put in order", fn, NULL,
     "order: void\n"
     "  b0:\n"
     "    v0: sp_bool = bool true\n"
@@ -327,6 +327,211 @@ static void lir_test_order(LirTally *t) {
   lir_func_free(fn);
 }
 
+/* ---- plans ----
+     b0  a = make(n)
+         x = k, then k = n + 1 as m
+         b = make(m), r = pick(a, b)
+         x < m ? b1 : b2
+     b1  return r
+     b2  mark(x < m, m), return a
+   lv_k is written between the read of it and that value's reader. */
+static LirFunc *lir_pair_method(void) {
+  LirFunc *fn = lir_new_method();
+  int n = lir_local(fn, LIR_INT, "lv_n", 1), k = lir_local(fn, LIR_INT, "lv_k", 0);
+  int make = lir_callee(fn, "sp_make", POINTER, (int[]){ LIR_INT }, 1, 0);
+  int pick = lir_callee(fn, "sp_pick", POINTER, (int[]){ POINTER, POINTER }, 2, 0);
+  int mark = lir_callee(fn, "sp_mark", LIR_VOID, (int[]){ LIR_BOOL, LIR_INT }, 2, 1);
+  for (int b = 0; b < 3; b++) lir_block(fn, NULL, 0);
+  int first = lir_load(fn, 0, n, -1), a = lir_call(fn, 0, make, &first, 1, -1);
+  int x = lir_load(fn, 0, k, -1), again = lir_load(fn, 0, n, -1);
+  int m = lir_binop(fn, 0, LIR_ADD, again, lir_const_int(fn, 0, 1, -1), -1);
+  lir_store(fn, 0, k, m, -1);
+  int b = lir_call(fn, 0, make, &m, 1, -1), r = lir_call(fn, 0, pick, (int[]){ a, b }, 2, -1);
+  int less = lir_binop(fn, 0, LIR_LT, x, m, -1);
+  lir_branch(fn, 0, less, 1, 2, -1);
+  lir_return(fn, 1, r, -1);
+  lir_call(fn, 2, mark, (int[]){ less, m }, 2, -1);
+  lir_return(fn, 2, a, -1);
+  return fn;
+}
+enum { P_FIRST, P_A, P_X, P_AGAIN, P_ONE, P_M, P_B, P_R, P_LESS };
+
+static LirPlan *lir_expect_plan(LirTally *t, const char *what, const LirFunc *fn, const char *want) {
+  lir_expect(t, what, lir_verify(fn), NULL);
+  LirPlan *plan = lir_plan(fn);
+  lir_expect(t, what, lir_check_plan(fn, plan), NULL);
+  lir_expect_dump(t, what, fn, plan, want);
+  return plan;
+}
+/* What a call that may collect is handed is in the frame, and so is what is
+   read after a collection; what is only made and returned is not. v2 is read
+   after the store that follows it, so it is kept apart from lv_k. */
+static void lir_test_plans(LirTally *t) {
+  LirFunc *fn = lir_pair_method();
+  lir_plan_free(lir_expect_plan(t, "the plan of a pair", fn,
+    "walk: sp_Node *\n"
+    "  param lv_n: sp_int\n"
+    "  local lv_k: sp_int\n"
+    "  frame in b0: _lt0 _lt3\n"
+    "  b0:\n"
+    "    v0: sp_int = load lv_n inline\n"
+    "    v1: sp_Node * = call sp_make v0 in _lt0 collects\n"
+    "    v2: sp_int = load lv_k in _lt1\n"
+    "    v3: sp_int = load lv_n inline\n"
+    "    v4: sp_int = int 1 inline\n"
+    "    v5: sp_int = binop add v3, v4 in _lt2\n"
+    "    store lv_k v5\n"
+    "    v6: sp_Node * = call sp_make v5 in _lt3 collects\n"
+    "    v7: sp_Node * = call sp_pick v1, v6 in _lt4 collects\n"
+    "    v8: sp_bool = binop lt v2, v5 in _lt5\n"
+    "    branch v8 b1 else b2\n"
+    "  b1:\n"
+    "    return v7\n"
+    "  b2:\n"
+    "    call sp_mark v8, v5\n"
+    "    return v1\n"));
+  lir_func_free(fn);
+  fn = lir_whole_method();
+  lir_plan_free(lir_expect_plan(t, "the plan of a loop", fn,
+    "walk: sp_Node *\n"
+    "  param lv_n: sp_int\n"
+    "  param lv_node: sp_Node *\n"
+    "  local lv_half: sp_float\n"
+    "  frame in b0: _lt2\n"
+    "  b0:\n"
+    "    v2: sp_int = int 0 inline\n"
+    "    v3: sp_Node * = load lv_node in _lt0\n"
+    "    jump b1 with v2, v3\n"
+    "  b1:\n"
+    "    v0: sp_int = param in _lt1\n"
+    "    v1: sp_Node * = param in _lt2\n"
+    "    v4: sp_int = load lv_n inline\n"
+    "    v5: sp_bool = binop lt v0, v4 inline\n"
+    "    branch v5 b2 else b4\n"
+    "  b2:\n"
+    "    poll collects\n"
+    "    v6: sp_int = int 1 inline\n"
+    "    v7: sp_int = binop add v0, v6 in _lt3\n"
+    "    v8: sp_bool = is_nil v1 inline\n"
+    "    v9: sp_bool = unop not v8 inline\n"
+    "    branch v9 b3 else b5\n"
+    "  b3:\n"
+    "    v10: sp_String * = str \"a\\x0a\\x22\" inline\n"
+    "    v11: sp_Node * = call sp_make v1, v10 in _lt0 collects\n"
+    "    call sp_note v11\n"
+    "    jump b1 with v7, v11\n"
+    "  b4:\n"
+    "    v12: sp_float = int_to_float v0 inline\n"
+    "    v13: sp_float = float 0.5 inline\n"
+    "    v14: sp_float = binop mul v12, v13 inline\n"
+    "    store lv_half v14\n"
+    "    return v1\n"
+    "  b5:\n"
+    "    v15: sp_Node * = nil inline\n"
+    "    return v15\n"));
+  lir_func_free(fn);
+}
+/* A parameter read after a loop has to be in the frame if the loop collects. */
+static void lir_test_loop_root(LirTally *t) {
+  for (int polls = 0; polls < 2; polls++) {
+    LirFunc *fn = lir_new_method();
+    int node = lir_local(fn, POINTER, "lv_node", 1), flag = lir_local(fn, LIR_BOOL, "lv_flag", 1);
+    int spin = lir_callee(fn, "sp_spin", LIR_VOID, NULL, 0, 1);
+    for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
+    lir_jump(fn, 0, 1, NULL, 0, -1);
+    lir_branch(fn, 1, lir_load(fn, 1, flag, -1), 2, 3, -1);
+    if (polls) lir_poll(fn, 2, "sp_poll()", -1);
+    else lir_call(fn, 2, spin, NULL, 0, -1);
+    lir_jump(fn, 2, 1, NULL, 0, -1);
+    lir_return(fn, 3, lir_load(fn, 3, node, -1), -1);
+    Buf want = { NULL, 0, 0 };
+    buf_printf(&want,
+      "walk: sp_Node *\n"
+      "  param lv_node: sp_Node *\n"
+      "  param lv_flag: sp_bool\n"
+      "%s"
+      "  b0:\n"
+      "    jump b1\n"
+      "  b1:\n"
+      "    v0: sp_bool = load lv_flag inline\n"
+      "    branch v0 b2 else b3\n"
+      "  b2:\n"
+      "    %s\n"
+      "    jump b1\n"
+      "  b3:\n"
+      "    v1: sp_Node * = load lv_node inline\n"
+      "    return v1\n", polls ? "  frame in b0: lv_node\n" : "", polls ? "poll collects" : "call sp_spin");
+    LirPlan *plan = lir_expect_plan(t, "a parameter read after a loop", fn, want.p);
+    plan->nframe = 0;
+    lir_expect(t, "a parameter read after a loop, without a frame", lir_check_plan(fn, plan),
+               polls ? "a pointer is read after a collection it was not in the frame for" : NULL);
+    free(want.p);
+    lir_plan_free(plan);
+    lir_func_free(fn);
+  }
+}
+/* An expression is cut where it would nest too deep. */
+static void lir_test_nesting(LirTally *t) {
+  LirFunc *fn = lir_func_new("deep");
+  lir_set_ret_type(fn, LIR_BOOL);
+  int flag = lir_local(fn, LIR_BOOL, "lv_flag", 1), held = -1, nheld = 0;
+  lir_block(fn, NULL, 0);
+  int v = lir_load(fn, 0, flag, -1);
+  for (int i = 0; i < LIR_MAX_NESTING + 8; i++) v = lir_unop(fn, 0, LIR_NOT, v, -1);
+  lir_return(fn, 0, v, -1);
+  LirPlan *plan = lir_plan(fn);
+  lir_expect(t, "a deep expression", lir_check_plan(fn, plan), NULL);
+  for (int i = 0; i < fn->nvalues; i++) if (plan->place[i] == LIR_HELD) { held = i; nheld++; }
+  lir_expect(t, "a deep expression is cut once", nheld == 1 ? "once" : "not once", "once");
+  if (held >= 0) plan->place[held] = LIR_INLINE;
+  lir_expect(t, "a deep expression left whole", lir_check_plan(fn, plan), "an expression is nested too deep");
+  lir_plan_free(plan);
+  lir_func_free(fn);
+}
+
+static const char *lir_break_loop_plan(LirPlan *plan, int which) {
+  switch (which) {
+    case 0: plan->frame_block = 1; return "the frame is not set up in the first block";
+    case 1: plan->frame[0] = 99; return "the frame names a C local that does not exist";
+    case 2: plan->frame[0] = 0; return "the frame names a C local that holds no pointer";
+    case 3: plan->nframe = 0; return "a pointer is read after a collection it was not in the frame for";
+    case 4: plan->place[V_MADE] = LIR_INLINE; return "a step with an effect is moved into its reader";
+    case 5: plan->place[V_KEPT] = LIR_INLINE; return "a block's parameter has no place of its own";
+    case 6: plan->home[V_KEPT] = plan->home[V_NODE]; return "a block's parameter shares its C local";
+    case 7: plan->home[V_MADE] = -1; return "a kept value has no C local";
+    case 8: plan->home[V_MADE] = plan->home[V_NEXT]; return "a C local has another type than a value it holds";
+    case 9: plan->place[V_NEXT] = LIR_UNREAD; return "a value is read that is kept nowhere";
+    case 10: plan->place[V_NODE] = LIR_INLINE; return "an edge's argument is computed while parameters are written";
+    default: return NULL;
+  }
+}
+static const char *lir_break_pair_plan(LirFunc *fn, LirPlan *plan, int which) {
+  switch (which) {
+    case 0: plan->frame[1] = plan->frame[0]; return "the frame names a C local twice";
+    case 1: plan->nframe = 1; return "a pointer handed to a call that may collect is not in the frame";
+    case 2: plan->frame[0] = plan->frame[1]; plan->nframe = 1; return "a pointer is read after a collection it was not in the frame for";
+    case 3: plan->home[P_B] = plan->home[P_A]; return "a C local is written again before its value is read";
+    case 4: plan->home[P_R] = plan->home[P_A]; return "a value read in another block shares its C local";
+    case 5: plan->place[P_X] = LIR_INLINE; return "a local is read after a store its step came before";
+    case 6: plan->place[P_LESS] = LIR_INLINE; return "a value is computed in another block than its step's";
+    case 7: lir_change_operand(fn, 0, 5, 1, P_AGAIN); return "a value is computed twice";
+    default: return NULL;
+  }
+}
+static void lir_test_broken_plans(LirTally *t) {
+  for (int pair = 0; pair < 2; pair++) {
+    const char *want = "";
+    for (int which = 0; want; which++) {
+      LirFunc *fn = pair ? lir_pair_method() : lir_whole_method();
+      LirPlan *plan = lir_plan(fn);
+      want = pair ? lir_break_pair_plan(fn, plan, which) : lir_break_loop_plan(plan, which);
+      if (want) lir_expect(t, "a change to a plan", lir_check_plan(fn, plan), want);
+      lir_plan_free(plan);
+      lir_func_free(fn);
+    }
+  }
+}
+
 int lir_self_test(void) {
   LirTally t = { 0, 0 };
   lir_test_structure(&t);
@@ -336,6 +541,10 @@ int lir_self_test(void) {
   lir_test_threading(&t);
   lir_test_empty_ring(&t);
   lir_test_order(&t);
+  lir_test_plans(&t);
+  lir_test_loop_root(&t);
+  lir_test_nesting(&t);
+  lir_test_broken_plans(&t);
   printf("lir: %d checks, %d failed\n", t.nchecks, t.nfailed);
   return t.nfailed;
 }
