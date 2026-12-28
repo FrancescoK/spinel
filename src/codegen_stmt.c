@@ -13048,27 +13048,23 @@ int loop_body_polls_alone(Compiler *c, int body) {
   int pure = nt_is_while_or_until_kind(k) ? poll_pure_loop(c, own) : k == NK_CallNode && poll_pure_iter(c, own);
   return pure && loop_rescue_sees_interrupt(c, own);
 }
-/* A pure loop (poll_pure_loop) outside a pure region is marked around: a
-   signal while it runs is raised where it lands, and it carries no poll
-   (#9222). One that also stores where a rescue can read it, or whose
-   method reads its locals after an Interrupt (loop_rescue_sees_interrupt),
-   is chunked instead, where it would poll at each pass (a counted loop
-   another loop of its function encloses polls nowhere, but for the second
-   kind: loop_body_polls_alone). */
+/* See codegen_internal.h. */
+int while_counted(Compiler *c, int id) {
+  return sig_polls() && nt_kind(c->nt, id) == NK_WhileNode &&
+         poll_while_counted(c, nt_ref(c->nt, id, "predicate"), nt_ref(c->nt, id, "statements"));
+}
+WhilePolls while_polls(Compiler *c, int id, int nest) {
+  if (poll_in_pure(c, id)) return WHILE_PASSES;
+  int pure = poll_pure_loop(c, id), sees = pure && loop_rescue_sees_interrupt(c, id);
+  if (pure && !sees) return WHILE_REGION;
+  return poll_chunk_loop(c, id) && (sees || nest == 0 || !while_counted(c, id)) ? WHILE_RUNS : WHILE_PASSES;
+}
 static void emit_while(Compiler *c, int id, Buf *b, int indent, int is_until) {
-  Scope *sc = comp_scope_of(c, id);
-  int si = sc ? (int)(sc - c->scopes) : -1;
-  int in_pure = g_loop_poll.pure_region > 0 || (si >= 0 && poll_pure_method(c, si));
-  int pure = !in_pure && poll_pure_loop(c, id), sees = pure && loop_rescue_sees_interrupt(c, id);
-  int wrap = pure && !sees;
-  if (!wrap && !in_pure && poll_chunk_loop(c, id) &&
-      (sees || g_loop_poll.poll_nest == 0 || is_until ||
-       !poll_while_counted(c, nt_ref(c->nt, id, "predicate"), nt_ref(c->nt, id, "statements"))) &&
-      emit_while_chunked(c, id, b, indent, is_until))
-    return;
-  if (wrap) { emit_indent(b, indent); buf_puts(b, "sp_sig_async_ok++;\n"); g_loop_poll.pure_region++; }
+  WhilePolls polls = while_polls(c, id, g_loop_poll.poll_nest);
+  if (polls == WHILE_RUNS && emit_while_chunked(c, id, b, indent, is_until)) return;
+  if (polls == WHILE_REGION) { emit_indent(b, indent); buf_puts(b, "sp_sig_async_ok++;\n"); g_loop_poll.pure_region++; }
   emit_while_loop(c, id, b, indent, is_until);
-  if (wrap) { g_loop_poll.pure_region--; emit_indent(b, indent); buf_puts(b, "sp_sig_async_ok--;\n"); }
+  if (polls == WHILE_REGION) { g_loop_poll.pure_region--; emit_indent(b, indent); buf_puts(b, "sp_sig_async_ok--;\n"); }
 }
 static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_until) {
   const NodeTable *nt = c->nt;
@@ -13303,7 +13299,7 @@ static void emit_while_loop(Compiler *c, int id, Buf *b, int indent, int is_unti
       emit_indent(b, indent + 1); buf_puts(b, "do {\n");
     }
     g_loop_poll.polls_in_cond = polls_in_cond || chunk;
-    g_loop_poll.uncounted = !proved && !(sig_polls() && !is_until && poll_while_counted(c, pred, body));
+    g_loop_poll.uncounted = !proved && !while_counted(c, id);
     emit_loop_body(c, body, b, indent + 1 + (chunk != 0));
     /* (a loop the run finished leaves without polling again) */
     if (chunk) {
