@@ -188,7 +188,7 @@ int lir_call(LirFunc *fn, int block, int callee, const int *args, int nargs, int
 void lir_poll(LirFunc *fn, int block, const char *c_stmt, int node);
 
 /* Each ends a block. */
-void lir_jump(LirFunc *fn, int block, int target, const int *args, int nargs, int node);
+void lir_jump(LirFunc *fn, int block, int target, const int *args, int nargs);
 void lir_branch(LirFunc *fn, int block, int cond, int target, int other, int node);
 void lir_return(LirFunc *fn, int block, int value, int node);
 void lir_return_void(LirFunc *fn, int block, int node);
@@ -198,11 +198,14 @@ void lir_unreachable(LirFunc *fn, int block, int node);
    handle, which has to be there when the method is printed, or the raise
    site of an Integer division whose divisor may be zero. Writing either may
    change the compiler's tables, so it is asked for once the method is sure
-   to be printed. */
+   to be printed. A text for a step that takes none is not printed: lir_print
+   says so. */
+int lir_takes_text(const LirFunc *fn, const LirStep *step);
 void lir_set_text(LirFunc *fn, LirStep *step, const char *text);
 
 /* ---- reading ---- */
 static inline int lir_is_pointer(int type) { return type >= LIR_FIRST_POINTER; }
+/* (a list lies in fn->operands, which a builder may move: none takes one of these) */
 static inline const int *lir_operands(const LirFunc *fn, const LirStep *step) { return fn->operands + step->first; }
 static inline const int *lir_edge_args(const LirFunc *fn, const LirEdge *edge) { return fn->operands + edge->first; }
 /* A terminator's edges, 0 to 2 of them. */
@@ -230,7 +233,7 @@ const char *lir_verify(const LirFunc *fn);
    another are skipped, a jump to a bare return becomes the return, blocks
    nothing reaches are dropped, and the rest are put in the order they are
    printed in: a branch's block for a true condition follows it, so a loop's
-   body comes before what is after the loop. Block numbers change. */
+   body comes before what is after the loop where it is on that side. Block numbers change. */
 void lir_simplify(LirFunc *fn);
 
 /* ---- planning ---- */
@@ -247,9 +250,8 @@ typedef struct {
   int *home;                 /* by value: the C local a LIR_HELD one is kept in, else -1 */
   int *home_types;           /* by C local */
   int nhomes;
-  int *frame;                /* what the root frame names: a local by its number, a C local past the locals' */
+  int *frame;                /* what the root frame, set up at the method's start, names: a local by its number, a C local past the locals' */
   int nframe;
-  int frame_block;           /* the block that sets the frame up */
 } LirPlan;
 /* Where the values of a method lir_verify passed are kept, and which locals
    and values the collector has to be told of. */
