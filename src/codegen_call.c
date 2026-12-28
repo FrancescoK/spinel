@@ -23743,6 +23743,10 @@ static int emit_enum_proc_call(Compiler *c, int id, int recv, TyKind rt, const c
                !user_defines_or_reads(c, name) && !cls_value_owns_name(c, id, name);
   const char *op = window ? NULL : poly_enum_op_for(name);
   if (!window && (!op || (rt != TY_POLY && !fwd_typed_ary_to_driver(c, id)))) return 0;
+  /* (sp_poly_enum_proc takes none of the arguments: the dispatch by the receiver's class counts them. A block that may
+     be nil still loses sum's initial value) */
+  if (!literal && argc && !window && !sp_streq(name, "sum") &&
+      !(g_spread_blk_arm && argc == 1 && sp_streq(name, "transform_keys"))) return 0;
 
   Buf expr = {0}, rb = {0};
   int proc = literal ? hoist_call_block_proc(c, id) : -1;

@@ -32172,6 +32172,12 @@ static int fwd_yield_arity_and_types(Compiler *c, NodeTable *nt, int id, int blk
     arity = 1;
     pty[0] = TY_UNKNOWN;
   }
+  /* (sp_poly_enum_proc, which walks a boxed value for a block argument, takes no arguments of the call's) */
+  if (arity < 1 && rt == TY_POLY && poly_enum_op_for(name) && nt_ref(nt, id, "arguments") >= 0 &&
+      !recv_may_reach_program_method(c, id, rt, name)) {
+    arity = 1;
+    pty[0] = TY_POLY;
+  }
   if (arity < 1) {
     const char *exn = nt_kind(nt, ex) == NK_LocalVariableReadNode ? nt_str(nt, ex, "name") : NULL;
     int tproc = exn && (strncmp(exn, "__tproc_", 8) == 0 || strncmp(exn, "__tpconv_", 9) == 0);
