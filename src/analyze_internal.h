@@ -1297,6 +1297,7 @@ int desugar_ostruct_delete_field_block(Compiler *c);
 int desugar_super_method_missing(Compiler *c);
 int desugar_missing_cmethod_calls(Compiler *c);
 int desugar_missing_method_calls(Compiler *c);
+int desugar_missing_send_calls(Compiler *c);
 int desugar_missing_cvalue_calls(Compiler *c);
 int desugar_nilable_object_nil_methods(Compiler *c);
 int desugar_method_missing_why(Compiler *c);

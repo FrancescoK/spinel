@@ -64160,6 +64160,7 @@ static const AnFixpointPass an_fp_passes[] = {
   FP_MUT(desugar_bare_kernel_split, ANPF_NONE),  /* format(a) only subclasses define -> (self.is_a?(D) ? self.format(a) : format(a)) */
   FP_MUT(desugar_fork_hook, ANPF_NONE),
   FP_MUT(desugar_dynamic_send, ANPF_NONE),  /* recv.send(var, a) -> static name dispatch */
+  FP_MUT(desugar_missing_send_calls, ANPF_MM_MARK),  /* ...and method_missing for a class that misses the name */
   FP_MUT(desugar_kind_query_nonclass, ANPF_NONE),  /* x.is_a?(1) -> (x; raise TypeError) */
   FP_MUT(desugar_ostruct_delete_field_block, ANPF_NONE),  /* os.delete_field(k) { b } -> member ? os.delete_field(k) : proc { b }.call */
   FP_MUT(desugar_dynamic_method, ANPF_NONE),

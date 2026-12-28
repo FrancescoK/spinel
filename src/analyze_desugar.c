@@ -72967,15 +72967,14 @@ static int mm_emit_split(Compiler *c, MmPass *mp, MmSite *s) {
   return 1;
 }
 
-int desugar_missing_method_calls(Compiler *c) {
-  int renamed = enum_name_alias_checks(c);   /* (method_missing is given the name the program called) */
+static int mm_split_calls(Compiler *c, int from) {
   NodeTable *nt = (NodeTable *)c->nt;
-  if (!c->cls_fact) return renamed;
   MmPass mp;
-  if (!mm_pass_init(c, &mp)) return renamed;
+  if (!c->cls_fact || !mm_pass_init(c, &mp)) return 0;
+  c->an.mm_seen_n = mp.n0;
   unsigned long long work = nt_work_now();
   int changed = 0;
-  for (int id = 0; id < mp.n0; id++) {
+  for (int id = from; id < mp.n0; id++) {
     /* (a dynamic send's arm is split as the call it stands for is: a class the receiver may be that misses
        the name, `size` another class answers, or whose method a public_send cannot reach, takes it to
        method_missing, as CRuby's dispatch does whatever spelled the name) */
@@ -73130,7 +73129,17 @@ int desugar_missing_method_calls(Compiler *c) {
   }
   mm_pass_fini(c, &mp);
   nt_work_step("desugar_missing_method_calls", work);
-  return changed | renamed;
+  return changed;
+}
+int desugar_missing_method_calls(Compiler *c) {
+  c->an.mm_seen_n = c->nt->count;
+  int renamed = enum_name_alias_checks(c);   /* (method_missing is given the name the program called) */
+  return mm_split_calls(c, 0) | renamed;
+}
+/* ...and for the calls a send may make, built after that pass (desugar_dynamic_send): a class that misses the name
+   is taken out of them before any later pass, which may hand the call to a builtin by its receiver's type */
+int desugar_missing_send_calls(Compiler *c) {
+  return c->nt->count > c->an.mm_seen_n ? mm_split_calls(c, c->an.mm_seen_n) : 0;
 }
 
 /* `v.m(a)` on a Class value (held in a variable, answered by a call) that
