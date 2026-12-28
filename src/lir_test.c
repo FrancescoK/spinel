@@ -1,0 +1,175 @@
+/* lir_test.c -- what src/lir.c promises, tested without a
+   Ruby program (--check-lir). A check is worth what it refuses, so every
+   message has a method that is right but for one change. */
+#include "lir.h"
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { int nchecks, nfailed; } LirTally;
+
+static void lir_expect(LirTally *t, const char *what, const char *got, const char *want) {
+  t->nchecks++;
+  if (!got) got = "(nothing)";
+  if (!want) want = "(nothing)";
+  if (!strcmp(got, want)) return;
+  t->nfailed++;
+  fprintf(stderr, "lir: %s\n--- expected\n%s\n--- got\n%s\n", what, want, got);
+}
+
+/* ---- a method that has every kind of step ----
+     b0                    -> b1 with 0, node
+     b1 (v0: i, v1: kept)  i < n ? b2 : b4
+     b2  poll              !(kept == nil) ? b3 : b5
+     b3  note(make(kept))  -> b1 with i + 1, the new one
+     b4  half = i * 0.5    return kept
+     b5                    return nil */
+enum { POINTER = LIR_FIRST_POINTER, STRING };
+static Repr lir_object_repr(int class_id) {
+  return (Repr){ .kind = RK_PTR, .ty = ty_object(class_id), .as_ty = ty_object(class_id) };
+}
+static Repr lir_string_repr(int handle) {
+  return (Repr){ .kind = RK_PTR, .ty = TY_STRING, .as_ty = TY_STRING, .handle = handle != 0 };
+}
+static LirFunc *lir_new_method(void) {
+  LirFunc *fn = lir_func_new("walk");
+  lir_type(fn, lir_object_repr(0), "sp_Node *");
+  lir_type(fn, lir_string_repr(1), "sp_String *");
+  lir_set_ret_type(fn, POINTER);
+  return fn;
+}
+static LirFunc *lir_whole_method(void) {
+  LirFunc *fn = lir_new_method();
+  int n = lir_local(fn, LIR_INT, "lv_n", 1), node = lir_local(fn, POINTER, "lv_node", 1);
+  int half = lir_local(fn, LIR_FLOAT, "lv_half", 0);
+  int make = lir_callee(fn, "sp_make", POINTER, (int[]){ POINTER, STRING }, 2, 0);
+  int note = lir_callee(fn, "sp_note", LIR_VOID, (int[]){ POINTER }, 1, 1);
+  lir_block(fn, NULL, 0);
+  lir_block(fn, (int[]){ LIR_INT, POINTER }, 2);
+  for (int b = 2; b < 6; b++) lir_block(fn, NULL, 0);
+  int i = lir_block_param(fn, 1, 0), kept = lir_block_param(fn, 1, 1);
+
+  int zero = lir_const_int(fn, 0, 0, 1);
+  lir_jump(fn, 0, 1, (int[]){ zero, lir_load(fn, 0, node, 1) }, 2, 1);
+  lir_branch(fn, 1, lir_binop(fn, 1, LIR_LT, i, lir_load(fn, 1, n, 2), 2), 2, 4, 2);
+  lir_poll(fn, 2, "sp_poll()", 2);
+  int next = lir_binop(fn, 2, LIR_ADD, i, lir_const_int(fn, 2, 1, 3), 3);
+  lir_branch(fn, 2, lir_unop(fn, 2, LIR_NOT, lir_is_nil(fn, 2, kept, 4), 4), 3, 5, 4);
+  int text = lir_const_str(fn, 3, STRING, "a\n\"", 3, 5);
+  int made = lir_call(fn, 3, make, (int[]){ kept, text }, 2, 5);
+  lir_call(fn, 3, note, &made, 1, 6);
+  lir_jump(fn, 3, 1, (int[]){ next, made }, 2, 6);
+  int real = lir_int_to_float(fn, 4, i, 7);
+  lir_store(fn, 4, half, lir_binop(fn, 4, LIR_MUL, real, lir_const_float(fn, 4, 0.5, 7), 7), 7);
+  lir_return(fn, 4, kept, 8);
+  lir_return(fn, 5, lir_const_nil(fn, 5, POINTER, 9), 9);
+  return fn;
+}
+/* (the steps by block and place, as laid out above) */
+static void lir_change_operand(LirFunc *fn, int block, int at, int i, int value) {
+  fn->operands[fn->blocks[block].steps[at].first + i] = value;
+}
+enum { V_I, V_KEPT, V_ZERO, V_NODE, V_N, V_LESS, V_ONE, V_NEXT, V_ISNIL, V_NOTNIL, V_TEXT, V_MADE, V_REAL, V_HALF, V_PRODUCT, V_NIL };
+
+/* Make the which'th change; answers the message it is due, NULL past the last. */
+static const char *lir_break_structure(LirFunc *fn, int which) {
+  LirBlock *bb = fn->blocks;
+  switch (which) {
+    case 0: fn->nblocks = 0; return "a method has no block";
+    case 1: bb[0].nparams = 1; return "the first block has parameters";
+    case 2: bb[4].term.kind = LIR_OPEN; return "a block has no end";
+    case 3: bb[3].steps[2].u.callee = 2; return "a call names a function that does not exist";
+    case 4: bb[4].steps[3].u.local = 3; return "a step names a local that does not exist";
+    case 5: bb[3].steps[1].noperands = 1; return "a call has not one argument for each parameter";
+    case 6: bb[2].steps[2].noperands = 1; return "a step has the wrong number of operands";
+    case 7: bb[2].steps[2].first = fn->noperands - 1; return "a step has the wrong number of operands";
+    case 8: lir_change_operand(fn, 2, 2, 1, 99); return "a step reads a value that does not exist";
+    case 9: bb[2].steps[2].value = -1; return "a step with a value defines none";
+    case 10: bb[4].steps[3].value = V_PRODUCT; return "a step without a value defines one";
+    case 11: bb[2].steps[2].value = 99; return "a step defines a value that does not exist";
+    case 12: bb[2].steps[2].value = V_ONE; return "a value is defined twice";
+    case 13: bb[2].steps[2].value = V_KEPT; return "a value is defined twice";
+    case 14: bb[4].term.value = -1; return "a block's end reads a value that does not exist";
+    case 15: bb[1].term.other.target = 6; return "an edge leads to a block that does not exist";
+    case 16: bb[1].term.other.target = 0; return "an edge leads back to the first block";
+    case 17: bb[3].term.edge.nargs = 1; return "an edge has not one argument for each parameter";
+    case 18: fn->operands[bb[3].term.edge.first] = 99; return "an edge passes a value that does not exist";
+    default: return NULL;
+  }
+}
+/* Ask a builder for the which'th thing it cannot do. */
+static const char *lir_misuse_builder(LirFunc *fn, int which) {
+  int b = lir_block(fn, NULL, 0), v = lir_const_int(fn, b, 1, -1);
+  switch (which) {
+    case 0: lir_return_void(fn, b, -1); lir_poll(fn, b, "sp_poll()", -1); return "a step is put after the end of its block";
+    case 1: lir_return_void(fn, b, -1); lir_unreachable(fn, b, -1); return "a step is put after the end of its block";
+    case 2: lir_poll(fn, b + 1, "sp_poll()", -1); return "a step is put in a block that does not exist";
+    case 3: lir_local(fn, LIR_VOID, "lv_x", 0); return "a type is not one of the method's";
+    case 4: lir_set_ret_type(fn, LIR_NO_TYPE); return "a type is not one of the method's";
+    case 5: lir_block(fn, (int[]){ 99 }, 1); return "a type is not one of the method's";
+    case 6: lir_callee(fn, "sp_f", LIR_INT, (int[]){ LIR_NO_TYPE }, 1, 0); return "a type is not one of the method's";
+    case 7: lir_load(fn, b, 0, -1); return "a step names a local that does not exist";
+    case 8: lir_call(fn, b, 0, NULL, 0, -1); return "a call names a function that does not exist";
+    case 9: lir_binop(fn, b, LIR_ADD, v, -1, -1); return "a step is given an operand that is no value";
+    case 10: lir_jump(fn, b, b, (int[]){ 99 }, 1, -1); return "a step is given an operand that is no value";
+    default: return NULL;
+  }
+}
+static void lir_test_structure(LirTally *t) {
+  LirFunc *fn = lir_whole_method();
+  lir_expect(t, "a method with every kind of step", lir_verify_structure(fn), NULL);
+  lir_func_free(fn);
+  const char *want = "";
+  for (int which = 0; want; which++) {
+    fn = lir_whole_method();
+    want = lir_break_structure(fn, which);
+    if (want) lir_expect(t, "a change to the structure", lir_verify_structure(fn), want);
+    lir_func_free(fn);
+  }
+  want = "";
+  for (int which = 0; want; which++) {
+    fn = lir_func_new("misuse");
+    want = lir_misuse_builder(fn, which);
+    if (want) lir_expect(t, "a builder misused", lir_verify_structure(fn), want);
+    lir_func_free(fn);
+  }
+}
+
+static void lir_expect_type(LirTally *t, const char *what, int got, int want) {
+  char g[16], w[16];
+  snprintf(g, sizeof g, "%d", got);
+  snprintf(w, sizeof w, "%d", want);
+  lir_expect(t, what, g, w);
+}
+static void lir_test_types(LirTally *t) {
+  LirFunc *fn = lir_new_method();
+  Repr flag = { .kind = RK_SCALAR, .as_ty = TY_BOOL }, real = { .kind = RK_SCALAR, .as_ty = TY_FLOAT };
+  Repr word = { .kind = RK_SCALAR, .as_ty = TY_INT }, may_be_nil = { .kind = RK_OPT, .as_ty = TY_INT, .may_nil = 1 };
+  Repr symbol = { .kind = RK_SCALAR, .as_ty = TY_SYMBOL }, boxed = { .kind = RK_BOXED, .as_ty = TY_POLY };
+  Repr big = { .kind = RK_PTR, .as_ty = TY_INT, .big = 1 }, array = { .kind = RK_PTR, .as_ty = TY_INT_ARRAY };
+  Repr error = lir_object_repr(1), captured = word;
+  error.exc = 1;
+  captured.cell = RC_HEAP;
+  lir_expect_type(t, "an Integer", lir_type(fn, word, "sp_int"), LIR_INT);
+  lir_expect_type(t, "a Float", lir_type(fn, real, "sp_float"), LIR_FLOAT);
+  lir_expect_type(t, "true or false", lir_type(fn, flag, "sp_bool"), LIR_BOOL);
+  lir_expect_type(t, "an object of a class seen before", lir_type(fn, lir_object_repr(0), "sp_Node *"), POINTER);
+  lir_expect_type(t, "a String's handle", lir_type(fn, lir_string_repr(1), "sp_String *"), STRING);
+  lir_expect_type(t, "an object of another class", lir_type(fn, lir_object_repr(1), "sp_Leaf *"), STRING + 1);
+  lir_expect_type(t, "a String's bytes", lir_type(fn, lir_string_repr(0), "const char *"), LIR_NO_TYPE);
+  lir_expect_type(t, "an Integer that may be nil", lir_type(fn, may_be_nil, "sp_oint"), LIR_NO_TYPE);
+  lir_expect_type(t, "an Integer past the word", lir_type(fn, big, "sp_Bigint *"), LIR_NO_TYPE);
+  lir_expect_type(t, "an Integer a proc shares", lir_type(fn, captured, "sp_int"), LIR_NO_TYPE);
+  lir_expect_type(t, "a Symbol", lir_type(fn, symbol, "sp_sym"), LIR_NO_TYPE);
+  lir_expect_type(t, "a boxed value", lir_type(fn, boxed, "sp_RbVal"), LIR_NO_TYPE);
+  lir_expect_type(t, "an Array", lir_type(fn, array, "sp_IntArray *"), LIR_NO_TYPE);
+  lir_expect_type(t, "an exception", lir_type(fn, error, "sp_MyError *"), LIR_NO_TYPE);
+  lir_func_free(fn);
+}
+
+int lir_self_test(void) {
+  LirTally t = { 0, 0 };
+  lir_test_structure(&t);
+  lir_test_types(&t);
+  printf("lir: %d checks, %d failed\n", t.nchecks, t.nfailed);
+  return t.nfailed;
+}

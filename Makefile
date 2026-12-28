@@ -423,6 +423,9 @@ SPINEL_OBJ  += build/csrc/order_plan.o
 # Call-graph cycle, pure-region, chunked-loop, and no-collection plans.
 SPINEL_HDRS += src/poll_plan.h
 SPINEL_OBJ  += build/csrc/poll_plan.o
+# A method as typed steps in basic blocks, and its self-tests (--check-lir).
+SPINEL_HDRS += src/lir.h
+SPINEL_OBJ  += build/csrc/lir.o build/csrc/lir_test.o
 # FFI callback emission.
 SPINEL_OBJ  += build/csrc/codegen_call_ffi.o
 # --incremental: the hashes that name a unit and key its cached object.
@@ -3418,6 +3421,12 @@ ty-setter-check: $(SPINEL)
 # Method#arity table against the same counts, and no stale keyword exemption.
 bop-arity-check-test: $(SPINEL)
 	@$(SPINEL) --check-bop-arity
+
+# What src/lir.h promises, on methods built to keep and to break it.
+.PHONY: lir-test
+lir-test: $(SPINEL)
+	@$(SPINEL) --check-lir
+gate-props: lir-test
 
 # A row of a method CRuby has only with a library names that library (CRuby's method tables).
 bop-features-check-test: $(SPINEL)

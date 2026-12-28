@@ -31,6 +31,7 @@
 #include "decide.h"
 #include "method_table_check.h"
 #include "order_plan.h"
+#include "lir.h"
 #include "pre_const.h"
 
 #include <stdio.h>
@@ -706,6 +707,8 @@ static void usage(void) {
     "              the program, and exit (debug)\n"
     "  --check-value-pos  Check the value-position iterator's limits and exit (debug)\n"
     "  --check-value-origin  Check the value-origin memoization and DAG invariants and exit (debug)\n"
+    "  --check-lir  Run the self-tests of the typed steps a method is printed from (src/lir.h)\n"
+    "              and exit (debug)\n"
     "  --dump-implied-calls  Print the methods CRuby calls for each node of the program\n"
     "              that its text does not name, and exit (debug)\n"
     "  --method-table-check  Print the reads of the static method tables made outside\n"
@@ -1795,6 +1798,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--check-bop-share")) { *exit_code = builtin_ops_share_check() ? 1 : 0; return 1; }
 #endif
     else if (sp_streq(a, "--check-bop-arity")) { *exit_code = builtin_ops_arity_check() ? 1 : 0; return 1; }
+    else if (sp_streq(a, "--check-lir")) { *exit_code = lir_self_test() ? 1 : 0; return 1; }
     else if (sp_streq(a, "--check-bop-callbacks")) { *exit_code = builtin_ops_callbacks_check() ? 1 : 0; return 1; }
     else if (sp_streq(a, "--check-bop-features")) { *exit_code = builtin_ops_features_check() ? 1 : 0; return 1; }
     else if (sp_streq(a, "--dump-traits"))  { g_dump_traits = 1; i++; }
