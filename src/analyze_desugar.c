@@ -47319,15 +47319,7 @@ int desugar_boxed_splat_arity_raise(Compiler *c) {
       else cls[ncls++] = own[k];
     }
     if (many) continue;
-    /* (a method_missing of a class the value may be takes the call whole) */
-    int frecv = nt_int(nt, recv, "fact_like", 0) ? (int)nt_int(nt, recv, "fact_like", 0) - 1 : recv;
-    const ClsSet *set = cls_fact_node(c, frecv);
-    int mm = 0;
-    for (int k = 0; k < c->nclasses && !mm; k++) {
-      if (set && !set->all && !cls_set_has(set, k) && c->classes[k].core_slot < 0) continue;
-      mm = cplan_has_method_missing(c, first, k, 0);
-    }
-    if (mm) continue;
+    if (call_may_be_method_missings(c, first)) continue;
     int base = nt->count;
     /* the count given: the splat's length past the fixed arguments */
     int cnt = nt_clone_subtree(nt, size);

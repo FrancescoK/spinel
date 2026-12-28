@@ -19350,16 +19350,11 @@ static int poly_arity_plan(Compiler *c, int id, int non_nil, int mm_aside, int p
   if (with_block < 0 || (kwh && cplan_hash_positionals(c, id, 1) != 1)) return 0;
   if ((cplan_recv_user_defines(c, name) && !(argc > 0 && !kwh && only_paramless_cmethods(c, name))) ||
       call_target(c, id, -1, name, CT_TOP, NULL) >= 0) return 0;
-  /* a method_missing anywhere: the classes whose chain answers it, or every
-     class while the chain memo cannot be trusted */
-  int nmm = 0;
-  if (!mm_aside) comp_name_responders(c, "method_missing", 0, &nmm);
-  if (nmm > 0) return 0;
+  /* a method_missing takes the call with any count */
+  if (!mm_aside && call_may_be_method_missings(c, id)) return 0;
   /* (an accessor of the name anywhere, from the set of every class's;
      the classes were walked at every boxed dispatch, #10546) */
   if (comp_any_class_accessor(c, name)) return 0;
-  for (int k = 0; nmm < 0 && k < c->nclasses; k++)
-    if (call_target(c, id, k, METHOD_MISSING_NAME, CT_METHODS, NULL) >= 0) return 0;
   return poly_arity_rows(c, id, name, with_block, argc, kwh, partial, tests, exps);
 }
 

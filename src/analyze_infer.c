@@ -684,26 +684,34 @@ int call_ignored_block_drops(Compiler *c, int id) {
   if (comp_name_answered_any_side(c, name)) return 0;
   return call_block_reaches_no_method_missing(c, id);
 }
+/* May call id, on a receiver, be a method_missing's: may the receiver be of a class that has one (where its classes are
+   not known, any class), and is that class not taken out of the call by the missing-method split (mm_split)? */
+int call_may_be_method_missings(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (nt_int(nt, id, "mm_split", 0)) return 0;
+  int recv = nt_ref(nt, id, "receiver");
+  /* (the classes that answer it, or every class while the memo of them cannot be trusted) */
+  int n;
+  const int *list = comp_name_responders(c, METHOD_MISSING_NAME, 0, &n);
+  if (!n) return 0;
+  const ClsSet *set = cls_fact_node(c, nt_int(nt, recv, "fact_like", 0) ? (int)nt_int(nt, recv, "fact_like", 0) - 1 : recv);
+  for (int i = 0, m = n > 0 ? n : c->nclasses; i < m; i++) {
+    int k = n > 0 ? list[2 * i] : i;   /* (pairs: the class, its method) */
+    if (set && !set->all && !cls_set_has(set, k) && c->classes[k].core_slot < 0) continue;
+    if (cplan_has_method_missing(c, id, k, 0)) return 1;
+  }
+  return 0;
+}
 /* Does the block of call id, a builtin's name no class of the program answers, reach no method_missing of the
    program's? */
 int call_block_reaches_no_method_missing(Compiler *c, int id) {
-  const NodeTable *nt = c->nt;
-  int recv = nt_ref(nt, id, "receiver");
   /* (the call the missing-method split leaves, mm_split, is no method_missing's: the split sent every class
      that misses the name to its own, with the block, and the classes left answer the name. It is the builtin
      reader's, which leaves the block unused, where the block kept it: no row of the reader takes one, and the
-     call answered an always-raise beside the method_missing's value) */
-  if (nt_int(nt, id, "mm_split", 0)) return 1;
-  /* (a method_missing of a class the receiver may be, or of a builtin's reopening, may take the block: where
-     the receiver's classes are not known, any class's. Not a block that is nil at each call: none goes to a
+     call answered an always-raise beside the method_missing's value. Nor a block that is nil at each call: none goes to a
      method_missing either, as `def s(o, m, *a, &b) = o.__send__(m, *a, &b)` called without one hands on; asked
      last, for it reads every call and super that enters the method) */
-  const ClsSet *set = cls_fact_node(c, nt_int(nt, recv, "fact_like", 0) ? (int)nt_int(nt, recv, "fact_like", 0) - 1 : recv);
-  for (int k = 0; k < c->nclasses; k++) {
-    if (set && !set->all && !cls_set_has(set, k) && c->classes[k].core_slot < 0) continue;
-    if (cplan_has_method_missing(c, id, k, 0)) return an_fwd_block_always_nil(c, id);
-  }
-  return 1;
+  return !call_may_be_method_missings(c, id) || an_fwd_block_always_nil(c, id);
 }
 /* The node edits of the probes that took a call's block off and put it back
    with nothing else edited between: the tree after one is the tree before
