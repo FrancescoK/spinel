@@ -17,8 +17,9 @@
      lir_verify_structure
      lir_simplify
      lir_verify
+     lir_set_text, where text is due
      lir_plan, lir_check_plan
-     lir_dump prints it             src/lir_emit.c */
+     lir_print                      src/lir_emit.c */
 #ifndef SPINEL_LIR_H
 #define SPINEL_LIR_H
 
@@ -259,6 +260,12 @@ void lir_plan_free(LirPlan *plan);
 const char *lir_check_plan(const LirFunc *fn, const LirPlan *plan);
 
 /* ---- printing (src/lir_emit.c) ---- */
+/* Write a C function's body, from ` {` to its closing brace, by a plan
+   lir_check_plan passed. line, where given, is called ahead of each printed
+   step and end that has a source node, to write the line it is from. Answers
+   NULL, or what the method lacks; the text is of no use then. */
+typedef void LirLineFn(void *context, int node, Buf *out);
+const char *lir_print(const LirFunc *fn, const LirPlan *plan, LirLineFn *line, void *context, Buf *out);
 /* The method for a reader, with where each value is kept if there is a plan. */
 void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out);
 
