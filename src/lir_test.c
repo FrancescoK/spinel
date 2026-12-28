@@ -2,6 +2,8 @@
    Ruby program (--check-lir). A check is worth what it refuses, so every
    message has a method that is right but for one change. */
 #include "lir.h"
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -532,6 +534,186 @@ static void lir_test_broken_plans(LirTally *t) {
   }
 }
 
+/* ---- the C ---- */
+static void lir_set_texts(LirFunc *fn) {
+  for (int b = 0; b < fn->nblocks; b++)
+    for (int i = 0; i < fn->blocks[b].nsteps; i++)
+      if (fn->blocks[b].steps[i].op == LIR_CONST_STR) lir_set_text(fn, &fn->blocks[b].steps[i], "(&_lit)");
+}
+static void lir_note_line(void *context, int node, Buf *out) {
+  buf_printf(out, "%s%d\n", (const char *)context, node);
+}
+static void lir_expect_c(LirTally *t, const char *what, LirFunc *fn, LirLineFn *line, const char *want) {
+  lir_expect(t, what, lir_verify(fn), NULL);
+  LirPlan *plan = lir_plan(fn);
+  lir_expect(t, what, lir_check_plan(fn, plan), NULL);
+  Buf got = { NULL, 0, 0 };
+  lir_expect(t, what, lir_print(fn, plan, line, "#", &got), NULL);
+  lir_expect(t, what, got.p, want);
+  free(got.p);
+  lir_plan_free(plan);
+}
+static void lir_test_print(LirTally *t) {
+  LirFunc *fn = lir_whole_method();
+  LirPlan *plan = lir_plan(fn);
+  Buf got = { NULL, 0, 0 };
+  lir_expect(t, "a literal without a text", lir_print(fn, plan, NULL, NULL, &got), "a String literal has no text");
+  free(got.p);
+  lir_plan_free(plan);
+  lir_set_texts(fn);
+  lir_expect_c(t, "the C of a loop", fn, lir_note_line, 
+    " {\n"
+    "    SP_GC_SAVE();\n"
+    "    struct { sp_gc_frame_hdr h; void **p[1]; } _gcf = {{0, 1}}; SP_GC_ROOT_FRAME(_gcf);\n"
+    "    sp_float lv_half = 0.0;\n"
+    "    sp_Node * _lt0 = NULL;\n"
+    "    sp_int _lt1 = 0;\n"
+    "    sp_Node * _lt2 = NULL;\n"
+    "    sp_int _lt3 = 0;\n"
+    "    _gcf.p[0] = SP_GC_ENTRY_PTR(_lt2);\n"
+    "#1\n"
+    "    _lt0 = lv_node;\n"
+    "    _lt2 = _lt0;\n"
+    "    _lt1 = 0LL;\n"
+    "  _lb1:;\n"
+    "#2\n"
+    "    if (!((_lt1 < lv_n))) goto _lb4;\n"
+    "#2\n"
+    "    sp_poll();\n"
+    "#3\n"
+    "    _lt3 = sp_int_add(_lt1, 1LL);\n"
+    "#4\n"
+    "    if (!((!(_lt2 == NULL)))) goto _lb5;\n"
+    "#5\n"
+    "    _lt0 = sp_make(_lt2, (&_lit));\n"
+    "#6\n"
+    "    sp_note(_lt0);\n"
+    "    _lt2 = _lt0;\n"
+    "    _lt1 = _lt3;\n"
+    "    goto _lb1;\n"
+    "  _lb4:;\n"
+    "#7\n"
+    "    lv_half = (((sp_float)_lt1) * 0.5);\n"
+    "#8\n"
+    "    return _lt2;\n"
+    "  _lb5:;\n"
+    "#9\n"
+    "    return NULL;\n"
+    "}\n");
+  lir_func_free(fn);
+}
+/* Two parameters that change places at each pass, and a third that takes
+   the first one's old value: a ring, with a read from outside it. */
+static void lir_test_swap(LirTally *t) {
+  LirFunc *fn = lir_func_new("swap");
+  lir_set_ret_type(fn, LIR_INT);
+  int again = lir_callee(fn, "sp_again", LIR_BOOL, (int[]){ LIR_INT }, 1, 1);
+  lir_block(fn, NULL, 0);
+  lir_block(fn, (int[]){ LIR_INT, LIR_INT, LIR_INT, LIR_INT }, 4);
+  lir_block(fn, NULL, 0);
+  lir_block(fn, NULL, 0);
+  int one = lir_const_int(fn, 0, 1, -1), two = lir_const_int(fn, 0, 2, -1);
+  int a = lir_block_param(fn, 1, 0), b = lir_block_param(fn, 1, 1), c = lir_block_param(fn, 1, 2), d = lir_block_param(fn, 1, 3);
+  lir_jump(fn, 0, 1, (int[]){ one, two, one, two }, 4, -1);
+  lir_branch(fn, 1, lir_call(fn, 1, again, &c, 1, -1), 2, 3, -1);
+  lir_jump(fn, 2, 1, (int[]){ b, a, a, d }, 4, -1);
+  lir_return(fn, 3, lir_binop(fn, 3, LIR_SUB, a, d, -1), -1);
+  lir_simplify(fn);
+  lir_expect_c(t, "two parameters swapped", fn, NULL, 
+    " {\n"
+    "    sp_int _lt0 = 0;\n"
+    "    sp_int _lt1 = 0;\n"
+    "    sp_int _lt2 = 0;\n"
+    "    sp_int _lt3 = 0;\n"
+    "    sp_bool _lt4 = false;\n"
+    "    sp_int _lt5 = 0;\n"
+    "    _lt0 = 1LL;\n"
+    "    _lt1 = 2LL;\n"
+    "    _lt2 = 1LL;\n"
+    "    _lt3 = 2LL;\n"
+    "  _lb1:;\n"
+    "    _lt4 = sp_again(_lt2);\n"
+    "    if (_lt4) {\n"
+    "    _lt2 = _lt0;\n"
+    "    { sp_int _lc = _lt0;\n"
+    "    _lt0 = _lt1;\n"
+    "    _lt1 = _lc; }\n"
+    "    goto _lb1;\n"
+    "    }\n"
+    "    _lt5 = sp_int_sub(_lt0, _lt3);\n"
+    "    return _lt5;\n"
+    "}\n");
+  lir_func_free(fn);
+}
+/* How each operator and constant is spelled. */
+static void lir_test_spelling(LirTally *t) {
+  LirFunc *fn = lir_func_new("spelling");
+  int i = lir_local(fn, LIR_INT, "lv_i", 1), f = lir_local(fn, LIR_FLOAT, "lv_f", 1), b = lir_local(fn, LIR_BOOL, "lv_b", 1);
+  static const long long ints[] = { -5, LLONG_MAX, LLONG_MIN };
+  static const double floats[] = { 0.0, -0.0, 0.1, 1e100, -3.0, INFINITY, -INFINITY, NAN };
+  lir_block(fn, NULL, 0);
+  for (int k = 0; k < 3; k++) lir_store(fn, 0, i, lir_const_int(fn, 0, ints[k], -1), -1);
+  for (int k = 0; k < 8; k++) lir_store(fn, 0, f, lir_const_float(fn, 0, floats[k], -1), -1);
+  for (int op = LIR_ADD; op <= LIR_MOD; op++) {
+    lir_store(fn, 0, i, lir_binop(fn, 0, (LirBinop)op, lir_load(fn, 0, i, -1), lir_const_int(fn, 0, 3, -1), -1), -1);
+    lir_store(fn, 0, f, lir_binop(fn, 0, (LirBinop)op, lir_load(fn, 0, f, -1), lir_const_float(fn, 0, 3, -1), -1), -1);
+  }
+  int x = lir_load(fn, 0, i, -1);
+  int divided = lir_binop(fn, 0, LIR_DIV, x, lir_load(fn, 0, i, -1), -1);
+  lir_set_text(fn, &fn->blocks[0].steps[fn->blocks[0].nsteps - 1], "&_site");
+  lir_store(fn, 0, i, lir_unop(fn, 0, LIR_NEG, divided, -1), -1);
+  lir_store(fn, 0, f, lir_unop(fn, 0, LIR_NEG, lir_load(fn, 0, f, -1), -1), -1);
+  for (int op = LIR_EQ; op <= LIR_GE; op++)
+    lir_store(fn, 0, b, lir_binop(fn, 0, (LirBinop)op, lir_load(fn, 0, i, -1), lir_const_int(fn, 0, 0, -1), -1), -1);
+  lir_store(fn, 0, b, lir_binop(fn, 0, LIR_NE, lir_load(fn, 0, b, -1), lir_const_bool(fn, 0, 0, -1), -1), -1);
+  lir_unreachable(fn, 0, -1);
+  lir_expect_c(t, "how operators and constants are spelled", fn, NULL, 
+    " {\n"
+    "    sp_int _lt0 = 0;\n"
+    "    sp_float _lt1 = 0.0;\n"
+    "    lv_i = (-5LL);\n"
+    "    lv_i = 9223372036854775807LL;\n"
+    "    lv_i = (-9223372036854775807LL - 1);\n"
+    "    lv_f = 0.0;\n"
+    "    lv_f = (-0.0);\n"
+    "    lv_f = 0.10000000000000001;\n"
+    "    lv_f = 1e+100;\n"
+    "    lv_f = (-3.0);\n"
+    "    lv_f = ((double)INFINITY);\n"
+    "    lv_f = (-(double)INFINITY);\n"
+    "    lv_f = ((double)NAN);\n"
+    "    _lt0 = sp_int_add(lv_i, 3LL);\n"
+    "    lv_i = _lt0;\n"
+    "    lv_f = (lv_f + 3.0);\n"
+    "    _lt0 = sp_int_sub(lv_i, 3LL);\n"
+    "    lv_i = _lt0;\n"
+    "    lv_f = (lv_f - 3.0);\n"
+    "    _lt0 = sp_int_mul(lv_i, 3LL);\n"
+    "    lv_i = _lt0;\n"
+    "    lv_f = (lv_f * 3.0);\n"
+    "    _lt0 = sp_idiv(lv_i, 3LL);\n"
+    "    lv_i = _lt0;\n"
+    "    lv_f = (lv_f / 3.0);\n"
+    "    _lt0 = sp_imod(lv_i, 3LL);\n"
+    "    lv_i = _lt0;\n"
+    "    _lt1 = sp_fmod(lv_f, 3.0);\n"
+    "    lv_f = _lt1;\n"
+    "    _lt0 = sp_idiv_at(&_site, lv_i, lv_i);\n"
+    "    _lt0 = sp_int_neg(_lt0);\n"
+    "    lv_i = _lt0;\n"
+    "    lv_f = (-lv_f);\n"
+    "    lv_b = (lv_i == 0LL);\n"
+    "    lv_b = (lv_i != 0LL);\n"
+    "    lv_b = (lv_i < 0LL);\n"
+    "    lv_b = (lv_i <= 0LL);\n"
+    "    lv_b = (lv_i > 0LL);\n"
+    "    lv_b = (lv_i >= 0LL);\n"
+    "    lv_b = (lv_b != false);\n"
+    "    SP_UNREACHABLE();\n"
+    "}\n");
+  lir_func_free(fn);
+}
+
 int lir_self_test(void) {
   LirTally t = { 0, 0 };
   lir_test_structure(&t);
@@ -545,6 +727,9 @@ int lir_self_test(void) {
   lir_test_loop_root(&t);
   lir_test_nesting(&t);
   lir_test_broken_plans(&t);
+  lir_test_print(&t);
+  lir_test_swap(&t);
+  lir_test_spelling(&t);
   printf("lir: %d checks, %d failed\n", t.nchecks, t.nfailed);
   return t.nfailed;
 }
