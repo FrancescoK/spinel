@@ -1088,22 +1088,18 @@ int subtree_may_reassign_state(Compiler *c, int id) {
    `cell_get(cells, x + ix, y + iy)` into temps for an ordering nobody can
    see -- 12% on the life benchmark. Gated on both the result and the
    receiver being scalar, so a user class's own `+` and `Array#<<` are
-   effects as before. */
+   effects, and on the operator being the builtin's: one the program gives
+   Integer can print. */
 int call_is_scalar_op(Compiler *c, int id) {
-  static const char *const OPS[] = {
-    "+","-","*","/","%","**","<",">","<=",">=","==","!=","<=>","&","|","^","<<",">>", NULL };
   const char *nm = nt_str(c->nt, id, "name");
-  if (!nm) return 0;
-  int hit = 0;
-  for (int i = 0; OPS[i] && !hit; i++) if (sp_streq(nm, OPS[i])) hit = 1;
-  if (!hit) return 0;
+  if (!nm || is_unary_sign(nm) || nt_name_is(c->nt, id, SYM_NOT_OP)) return 0;
   if (nt_ref(c->nt, id, "block") >= 0) return 0;
   int recv = nt_ref(c->nt, id, "receiver");
   if (recv < 0) return 0;
   TyKind rt = repr_as_ty(c, recv), vt = repr_as_ty(c, id);
   int scalar_r = (rt == TY_INT || rt == TY_FLOAT || rt == TY_BOOL);
   int scalar_v = (vt == TY_INT || vt == TY_FLOAT || vt == TY_BOOL);
-  return scalar_r && scalar_v;
+  return scalar_r && scalar_v && cplan_scalar_op_kept(c, rt, nm);
 }
 
 /* call_is_scalar_op asks the receiver and the result, not the operand. An

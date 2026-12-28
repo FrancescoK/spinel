@@ -984,6 +984,7 @@ int elab_lists_class_value(Compiler *c);
 int elab_reopen_answers(Compiler *c, const char *cls, const char *name);
 int elab_main_answers(Compiler *c, const char *name);
 int elab_core_class_unrecorded(Compiler *c, int slot);
+int elab_core_singleton_may_define(Compiler *c, int slot, const char *name);
 /* The class of cls's chain whose class-side history holds alias version d of name, -1 for none. */
 int elab_alias_holder(Compiler *c, int cls, const char *name, const LrDef *d);
 /* The record's histories of method `name`, one class and side at a time:

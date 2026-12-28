@@ -316,7 +316,7 @@ static int lower_write(Lowering *l, int id) {
   else {
     const char *op = nt_str(nt, id, "binary_operator");
     int vtype = lower_node_type(l, value);
-    if (!op || lir_is_pointer(type) || !cplan_scalar_name_kept(l->c, op)) return lower_refuse(l, "an operator the steps do not have");
+    if (!cplan_scalar_operator(l->c, id)) return lower_refuse(l, "an operator the steps do not have");
     int old = lir_load(l->fn, l->block, local, id);
     v = lower_binary(l, op, old, type, lower_value(l, value, vtype), vtype, id);
     if (!l->refused && l->fn->value_types[v] != type) return lower_refuse(l, "a value of another type than its reader's");

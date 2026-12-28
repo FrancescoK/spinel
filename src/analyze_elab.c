@@ -18226,6 +18226,16 @@ int elab_main_answers(Compiler *c, const char *name) {
 int elab_core_class_unrecorded(Compiler *c, int slot) {
   return comp_core_class(c, slot) >= 0 && lr_core(c->lrec, slot) < LR_MAIN;
 }
+/* ...and may such a singleton method define name there: does a binder call
+   or an alias of the program make a method of the name, or does a method
+   body hold a def of it (`def m = class_eval { def +(o) = 0 }`)? */
+int elab_core_singleton_may_define(Compiler *c, int slot, const char *name) {
+  if (!elab_core_class_unrecorded(c, slot)) return 0;
+  if (!an_name_maker_free(c, name, NB_NO_DEFS)) return 1;
+  NT_FOREACH_KIND(c->nt, NK_DefNode, d)
+    if (sp_streq(nt_str(c->nt, d, "name"), name) && elab_in_method_body(c, d)) return 1;
+  return 0;
+}
 /* Does a reopening of a builtin the program makes hold a method entry or a
    mixin, which a builtin's call of a hook may reach (or is it one the
    record holds no class of)? Before the record is made every reopening

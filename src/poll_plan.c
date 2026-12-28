@@ -438,12 +438,12 @@ static int poll_pure_node(Compiler *c, int n, int ret_ok, int stores) {
 }
 static int poll_pure_shape(Compiler *c, int si) {
   Scope *s = &c->scopes[si];
-  if (s->def_node < 0 || !s->name || s->body < 0 || s->yields || s->is_proc_form || s->blk_param) return 0;
-  if (s->rest_idx >= 0 || s->kwrest_idx >= 0 || s->nrequired != s->nparams) return 0;
+  if (s->def_node < 0 || !s->name || s->body < 0 || s->yields) return 0;
   if (s->ret != TY_INT && s->ret != TY_FLOAT && s->ret != TY_BOOL) return 0;
-  ScopeAbi abi = repr_scope_abi(c, si);
-  if (abi.ret_void || sp_streq(s->name, "initialize")) return 0;   /* the wrapper returns the value */
-  if (poll_scope_has_begin(c, si) || abi.takes_self_cls) return 0;
+  CplanCallee k = cplan_callee(c, si);
+  ScopeAbi abi = k.abi;
+  if (!k.plain || abi.ret_void || sp_streq(s->name, "initialize")) return 0;   /* the wrapper returns the value */
+  if (poll_scope_has_begin(c, si)) return 0;
   if (abi.takes_self) {
     const ClassInfo *ci = &c->classes[s->class_id];
     if (ci->is_value_type || ci->is_struct || ci->is_native_class || abi.self_kind != SA_SELF_PTR) return 0;
@@ -644,15 +644,14 @@ static int nc_call(Compiler *c, int n) {
   int nt_ = cplan_targets(c, n, tg, CPT_MAX);
   if (nt_ < 0) return 0;
   /* a builtin operator on scalars, or a nil test of an object */
-  if (nt_ == 0 && !self_recv && !an_user_defines_method(c, nm) &&
-      !(sp_streq(nm, "!=") && an_user_defines_method(c, "=="))) {
+  if (nt_ == 0 && !self_recv) {
     TyKind at = an == 1 ? comp_ntype_settled(c, av[0]) : TY_VOID;
     if ((rt == TY_INT || rt == TY_FLOAT) && nc_op(nm) && an <= 1 && (an == 0 || at == TY_INT || at == TY_FLOAT))
-      return 1;
+      return cplan_scalar_op_kept(c, rt, nm);
     if (rt == TY_BOOL && ((an == 0 && sp_streq(nm, "!")) ||
                           (an == 1 && at == TY_BOOL && (sp_streq(nm, "==") || sp_streq(nm, "!=")))))
-      return 1;
-    if (ty_is_object(rt) && an == 0 && (sp_streq(nm, "nil?") || sp_streq(nm, "!"))) return 1;
+      return cplan_scalar_op_kept(c, rt, nm);
+    if (ty_is_object(rt) && an == 0 && (sp_streq(nm, "nil?") || sp_streq(nm, "!")) && !an_user_defines_method(c, nm)) return 1;
   }
   /* an attribute reader or writer of the receiver's class: a field */
   int cnt; poll_names_of(c, nm, &cnt);

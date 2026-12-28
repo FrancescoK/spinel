@@ -3396,13 +3396,15 @@ int cplan_bare_top_def(Compiler *c, int id, int iec, int emc, CplanBareTop *out)
    visibility, of whether the name is there yet, or of the receiver's class,
    and is it no call the compiler refuses? */
 int cplan_call_unguarded(Compiler *c, int id);
-/* Does the program leave the method `name` of Integer, Float, true, false and
-   nil as it is: nothing of it defines, binds or undefines one (nor `==`, which
-   `!=` asks), and it has no method_missing? */
-int cplan_scalar_name_kept(Compiler *c, const char *name);
+/* Is `op` a plain operator of an Integer, a Float, or true and false (kind: TY_INT, TY_FLOAT, TY_BOOL), and the builtin's
+   own on every value of the kind? The program's reopenings, mixins and undefs of the kind's class and of the ancestors
+   ahead of the builtin's method are asked (elab_reopen_answers), wherever they run; another class's own operator is
+   none of these. What the operand's class does (coerce) is the reader's to ask. The reopenings are those the load
+   record holds: before it is made, any reopening ahead of the builtin's method answers no. */
+int cplan_scalar_op_kept(Compiler *c, TyKind kind, const char *op);
 /* Is call `id` arithmetic (`+ - * / %` and `-@`) or a comparison that runs the
    builtin operator on plain Integers, Floats and booleans, no value of which
-   can be nil? */
+   can be nil; or, for a local's operator write (`a += b`), is its operator? */
 int cplan_scalar_operator(Compiler *c, int id);
 /* Is call `id` a `nil?` or a `!` every object answers by whether it is nil, or
    nil or false? */

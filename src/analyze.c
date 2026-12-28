@@ -42155,35 +42155,13 @@ static const char *const nn_plain_names[] = {
   "chop", "squeeze", "succ", "next", "reverse", "size", "length", "bytesize", "empty?", "to_sym", "intern",
   "has_key?", "key?", "include?", "member?", NULL };
 #define NN_PLAIN_KEY 32   /* the first of the key tests */
-/* Does the program have a class for builtin slot that the record holds as no reopening (elab_core_class_unrecorded),
-   whose singleton may give its values a method no def shows? Not one made only for singleton methods written `def
-   Kernel.URI(x) = URI.of(x)`, none of which calls on self, or reads the class by its name, to define one. */
-static int nn_core_may_define(Compiler *c, int slot) {
-  if (!elab_core_class_unrecorded(c, slot)) return 0;
-  const NodeTable *nt = c->nt;
-  static const NodeKind on_self[] = { NK_SelfNode, NK_CallNode, NK_SuperNode, NK_ForwardingSuperNode, NK_YieldNode, NK_ConstantReadNode, NK_ConstantPathNode };
-  int k = comp_core_class(c, slot), defs = 0;
-  for (int s = 0; s < c->nscopes; s++) {
-    const Scope *m = &c->scopes[s];
-    if (m->class_id != k) continue;
-    if (!m->is_cmethod || nt_kind(nt, m->def_node) != NK_DefNode || !nt_is_const_ref_kind(nt_kind(nt, nt_ref(nt, m->def_node, "receiver")))) return 1;
-    defs++;
-  }
-  for (size_t q = 0; defs && q < sizeof on_self / sizeof on_self[0]; q++)
-    NT_FOREACH_KIND(nt, on_self[q], id) {
-      const Scope *m = comp_scope_of(c, id);
-      if (!m || m->class_id != k) continue;
-      if (on_self[q] == NK_CallNode ? nt_ref(nt, id, "receiver") < 0 :
-          !nt_is_const_ref_kind(on_self[q]) || (sp_streq(nt_str(nt, id, "name"), c->classes[k].name) && nt_ref(nt, m->def_node, "receiver") != id)) return 1;
-    }
-  return !defs;
-}
 /* May the program answer nm on a value of builtin class cls, on nil among them: by a method of that name anywhere, by
-   method_missing, or by a class of these the record does not hold? */
+   method_missing, or by one a singleton method of a class of these defines? */
 static int nn_name_answered(Compiler *c, const char *nm, const char *cls, int slot) {
   const int above[] = { CORE_NILCLASS, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT, slot };
-  for (size_t i = 0; i < sizeof above / sizeof above[0]; i++) if (nn_core_may_define(c, above[i])) return 1;
   const char *const asked[] = { nm, METHOD_MISSING_NAME };
+  for (size_t i = 0; i < 2 * (sizeof above / sizeof above[0]); i++)
+    if (elab_core_singleton_may_define(c, above[i / 2], asked[i % 2])) return 1;
   for (int i = 0; i < 2; i++)
     if (elab_main_answers(c, asked[i]) || elab_reopen_answers(c, "NilClass", asked[i]) || elab_reopen_answers(c, cls, asked[i])) return 1;
   return nn_program_defines(c, nm);

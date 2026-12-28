@@ -43,6 +43,7 @@ typedef struct { int recv; const char *name; CplanAccessorArms arms; } AccessorS
 
 typedef struct { const char *name; char cell[32]; } CplanIvarId;
 
+enum { CPLAN_NSCALAR_OPS = 20 };
 struct CplanMemo {
   CplanIvarId *ivar_ids;
   int nivar_ids, civar_ids;
@@ -115,6 +116,7 @@ struct CplanMemo {
   SpStrIdxSet root_names;
   struct RootNm { int e, ni, n, nc, nr; int *v, *cv; } *root_nm;
   int nroot_nm, croot_nm;
+  unsigned char op_kept[3][CPLAN_NSCALAR_OPS];   /* cplan_scalar_op_kept's answers, plus one */
   /* per scope, does it read __callee__, of the nodes below callee_read (scope_reads_callee) */
   const NodeTable *callee_nt;
   unsigned char *reads_callee;
@@ -21877,49 +21879,80 @@ int cplan_call_unguarded(Compiler *c, int id) {
   cplan_call_vis(c, id, 0, &vis);
   return vis.kind == CVR_NONE && vis.protected_guard < 0;
 }
-/* See call_plan.h. */
-int cplan_scalar_name_kept(Compiler *c, const char *name) {
+/* No method of the program's is named so, and none of the value classes undefines it */
+static int cplan_value_name_kept(Compiler *c, const char *name) {
   static const int cores[] = { CORE_INTEGER, CORE_FLOAT, CORE_TRUECLASS, CORE_FALSECLASS, CORE_NILCLASS };
-  if (!an_name_binder_free(c, name) || (sp_streq(name, "!=") && !cplan_scalar_name_kept(c, "=="))) return 0;
+  if (!an_name_binder_free(c, name)) return 0;
   for (size_t i = 0; i < sizeof cores / sizeof *cores; i++) {
     int k = comp_core_class(c, cores[i]);
     if (k >= 0 && cplan_undefined(c, k, 0, name)) return 0;
   }
   return 1;
 }
-/* Is call id one of a method of a builtin value's, with a receiver, whose name the program keeps? */
-static int cplan_kept_value_call(Compiler *c, int id) {
+static const char *const scalar_ops[CPLAN_NSCALAR_OPS] = {
+  "+", "-", "*", "/", "%", "**", "<", ">", "<=", ">=", "==", "!=", "<=>", "&", "|", "^", "<<", ">>", "-@", "!"
+};
+static int cplan_class_op_kept(Compiler *c, int core, const char *cls, const char *op) {
+  if (elab_core_singleton_may_define(c, core, op) || elab_reopen_answers(c, cls, op)) return 0;
+  /* a def of the top level is Object's, and stands in for an operator no class below Object has (`!`, `!=`) */
+  const char *a;
+  for (int i = 0; (a = builtin_ancestor_at(cls, i)) && !sp_streq(a, "Object"); i++)
+    if (builtin_owns_instance_method(a, op)) return 1;
+  return !elab_main_answers(c, op);
+}
+/* See call_plan.h. */
+int cplan_scalar_op_kept(Compiler *c, TyKind kind, const char *op) {
+  int at = 0, row = kind == TY_INT ? 0 : kind == TY_FLOAT ? 1 : kind == TY_BOOL ? 2 : -1;
+  while (op && at < CPLAN_NSCALAR_OPS && !sp_streq(scalar_ops[at], op)) at++;
+  if (!op || row < 0 || at == CPLAN_NSCALAR_OPS) return 0;
+  /* (the record is final once the analysis is: the answers are kept from there on, 1 more than each) */
+  unsigned char *kept = c->repr_sealed ? &cplan_memo(c)->op_kept[row][at] : NULL;
+  if (kept && *kept) return *kept - 1;
+  int ans = row == 0 ? cplan_class_op_kept(c, CORE_INTEGER, "Integer", op)
+          : row == 1 ? cplan_class_op_kept(c, CORE_FLOAT, "Float", op)
+          : cplan_class_op_kept(c, CORE_TRUECLASS, "TrueClass", op) &&
+            cplan_class_op_kept(c, CORE_FALSECLASS, "FalseClass", op);
+  /* (`!=` is BasicObject's, which asks `==`) */
+  if (ans && sp_streq(op, "!=")) ans = cplan_scalar_op_kept(c, kind, "==");
+  if (kept) *kept = (unsigned char)(ans + 1);
+  return ans;
+}
+/* Is call id a plain call with a receiver, that nothing guards? */
+static int cplan_plain_value_call(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   const char *name = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
   return name && nt_ref(nt, id, "receiver") >= 0 && nt_ref(nt, id, "block") < 0 && !nt_safe_nav(nt, id) &&
-         cplan_scalar_name_kept(c, name) && cplan_call_unguarded(c, id);
+         cplan_call_unguarded(c, id);
 }
 /* A value that holds no nil beside it, of the kinds the operators of a scalar take */
-static int cplan_plain_scalar(Compiler *c, int n) {
-  Repr r = repr_of(c, n);
+static int cplan_plain_scalar_repr(Repr r) {
   return r.kind == RK_SCALAR && !r.big && (r.as_ty == TY_INT || r.as_ty == TY_FLOAT || r.as_ty == TY_BOOL);
 }
+static int cplan_plain_scalar(Compiler *c, int n) { return cplan_plain_scalar_repr(repr_of(c, n)); }
 /* See call_plan.h. */
 int cplan_scalar_operator(Compiler *c, int id) {
-  static const char *const ops[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", NULL };
-  const char *name = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
-  int recv = nt_ref(c->nt, id, "receiver"), argc = 0;
-  const int *argv = call_args(c->nt, id, &argc);
-  if (!name || recv < 0 || argc > 1 || !cplan_plain_scalar(c, recv)) return 0;
-  if (argc == 0) { if (!sp_streq(name, "-@")) return 0; }
-  else {
-    int i = 0;
-    while (ops[i] && !sp_streq(ops[i], name)) i++;
-    if (!ops[i] || nt_is_nonpos_arg_kind(nt_kind(c->nt, argv[0])) || !cplan_plain_scalar(c, argv[0])) return 0;
+  const NodeTable *nt = c->nt;
+  if (nt_kind(nt, id) == NK_LocalVariableOperatorWriteNode) {
+    const char *nm = nt_str(nt, id, "name");
+    LocalVar *lv = nm ? scope_local(comp_scope_of(c, id), nm) : NULL;
+    int v = nt_ref(nt, id, "value");
+    if (!lv || v < 0 || !cplan_plain_scalar_repr(repr_of_slot(c, lv)) || !cplan_plain_scalar(c, v)) return 0;
+    return cplan_scalar_op_kept(c, repr_of_slot(c, lv).as_ty, nt_str(nt, id, "binary_operator"));
   }
-  return cplan_kept_value_call(c, id);
+  const char *op = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  int recv = nt_ref(nt, id, "receiver"), argc = 0;
+  const int *argv = call_args(nt, id, &argc);
+  if (!op || recv < 0 || argc != !sp_streq(op, "-@") || !cplan_plain_scalar(c, recv)) return 0;
+  if (argc && (nt_is_nonpos_arg_kind(nt_kind(nt, argv[0])) || !cplan_plain_scalar(c, argv[0]))) return 0;
+  return cplan_scalar_op_kept(c, repr_as_ty(c, recv), op) && cplan_plain_value_call(c, id);
 }
 /* See call_plan.h. */
 int cplan_object_test(Compiler *c, int id) {
   const char *name = nt_kind(c->nt, id) == NK_CallNode ? nt_str(c->nt, id, "name") : NULL;
   int argc = 0;
   (void)call_args(c->nt, id, &argc);
-  return name && argc == 0 && (is_nil_query(name) || nt_name_is(c->nt, id, SYM_NOT_OP)) && cplan_kept_value_call(c, id);
+  return name && argc == 0 && (is_nil_query(name) || nt_name_is(c->nt, id, SYM_NOT_OP)) &&
+         cplan_value_name_kept(c, name) && cplan_plain_value_call(c, id);
 }
 /* See call_plan.h. */
 int cplan_sclass_body_reaches_user(Compiler *c, int sclass_node, const char *snm) {
