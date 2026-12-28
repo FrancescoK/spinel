@@ -4845,6 +4845,9 @@ static int tpo_wrap_in_object(NodeTable *nt, int st, int bare_def, int sect) {
 
 static int tpo_should_promote(const TpoEntry *e) {
   if (!e || !e->has_def || e->blocked) return 0;
+  /* (a public operator is asked of values, true and nil among them: the lookup of their classes ends at Object) */
+  unsigned char ch = (unsigned char)e->name[0];
+  if (e->is_public && ch != '_' && ch < 0x80 && !isalpha(ch)) return 1;
   if (builtin_object_method_known(e->name) || is_kernel_module_function(e->name)) return 0;
   if (e->hidden) return 1;
   if (e->uses_ivar)

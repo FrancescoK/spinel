@@ -1,0 +1,17 @@
+[:ne, 1, 1]
+[:ne, 1.5, 2]
+[:ne, true, false]
+[:ne, nil, nil]
+[:ne, :a, "a"]
+[:not, 1]
+[:not, nil]
+[:not, false]
+[:not, "s"]
+2
+true
+false
+[:and, 1.5, 2]
+[:and, :a, 1]
+[:and, "s", 1]
+[:ne, 7, 7]
+[:not, 7]
