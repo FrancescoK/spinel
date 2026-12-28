@@ -49691,7 +49691,9 @@ static int splat_disp_resolve(Compiler *c, int id, const int *argv, int argc,
       int nfix = argc - 1;
       for (int k = 0; k < argc; k++) if (nt_kind(nt, argv[k]) == NK_KeywordHashNode) nfix--;
       int store_blk = sp_streq(cnm, "store") && !builtin_ignores_block_at(c, id, cnm);
-      if (nt_int(nt, id, "dyn_arm", 0) && (!builtin_read_ignores_block(cnm) || store_blk) &&
+      /* (sum has two counts, its seed or none, and runs its block beside either) */
+      if (sp_streq(cnm, "sum")) P->dyn_blk = 1;
+      else if (nt_int(nt, id, "dyn_arm", 0) && (!builtin_read_ignores_block(cnm) || store_blk) &&
           !(nfix == 0 && splat_own_forward(c, id, ex))) P->dyn_blk = 1;
       else return 0;
     }
@@ -49920,6 +49922,7 @@ static int splat_disp_new_call(Compiler *c, const SplatDispPlan *P, int copy_loc
   if (nt_int(nt, id, "dyn_arm", 0) && nt_self_receiver_made(nt, id)) nt_node_set_int(nt, cl, "self_made", 1);
   if (copy_dyn) nt_node_set_int(nt, cl, "dyn_arm", nt_int(nt, id, "dyn_arm", 0));
   if (P->is_bcall) nt_mark_builtin_call(nt, cl);
+  mm_split_carry(nt, id, cl);
   if (cplan_pin_scope(c, id) >= 0) cplan_ver_pin(c, cl, cplan_pin_scope(c, id));
   nt_node_set_ref(nt, cl, "receiver", spl_recv_clone(c, nt, P->recv, P->frecv));
   return cl;
@@ -50108,7 +50111,10 @@ static int splat_dispatch_on_length(Compiler *c, int id, const int *argv, int ar
     int lit = ast_int(nt, len);
     arm = sd_if(nt, sd_bcall(nt, "==", alen, &lit, 1), cl, arm);
   }
-  if (P.arity_marks) nt_node_set_int(nt, arm, "sdl_disp", P.fixed + 1);
+  if (P.arity_marks) {
+    nt_node_set_int(nt, arm, "sdl_disp", P.fixed + 1);
+    nt_node_set_str(nt, arm, "sdl_name", P.cnm);
+  }
   if (P.raise_arm >= 0) {
     nt_node_set_int(nt, P.raise_arm, "sdl_idx_raise", 1);
     nt_node_set_int(nt, P.given_n, "sdl_idx_given", 1);
@@ -50525,6 +50531,13 @@ void expand_static_splat_args(Compiler *c, int from, int count) {
     if (ex < 0) continue;
     NodeKind exk = nt_kind(nt, ex);
     if (exk == NK_NONE) continue;
+    /* (a method_missing takes the call as written, its class told apart first: desugar_missing_splat_calls) */
+    if (nt_ref(nt, id, "block") >= 0 && nt_ref(nt, id, "receiver") >= 0 && !nt_int(nt, id, "dyn_arm", 0) &&
+        !splat_static_len_known(c, id, argv[sp_at]) && an_user_defines_method(c, "method_missing") &&
+        nt_int(nt, id, "splat_waits", 1)) {
+      nt_node_set_int(nt, id, "splat_waits", 1);
+      continue;
+    }
     /* (a literal holding a splat, `[*e, 1]`, is of the run time's length too) */
     int is_lit = exk == NK_ArrayNode && splat_lit_len(c, ex) >= 0;
     int lit_n = 0, lit_el[24];
@@ -64236,6 +64249,7 @@ static const AnFixpointPass an_fp_passes[] = {
   FP_MUT(desugar_fork_hook, ANPF_NONE),
   FP_MUT(desugar_dynamic_send, ANPF_NONE),  /* recv.send(var, a) -> static name dispatch */
   FP_MUT(desugar_missing_send_calls, ANPF_MM_MARK),  /* ...and method_missing for a class that misses the name */
+  FP_MUT(desugar_missing_splat_calls, ANPF_NONE),  /* ary.each(*a) { }, held back for a method_missing until now */
   FP_MUT(desugar_kind_query_nonclass, ANPF_NONE),  /* x.is_a?(1) -> (x; raise TypeError) */
   FP_MUT(desugar_ostruct_delete_field_block, ANPF_NONE),  /* os.delete_field(k) { b } -> member ? os.delete_field(k) : proc { b }.call */
   FP_MUT(desugar_dynamic_method, ANPF_NONE),

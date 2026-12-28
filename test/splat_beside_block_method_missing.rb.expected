@@ -1,0 +1,36 @@
+[3]
+ArgumentError
+NoMethodError
+4
+ArgumentError
+ArgumentError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+[:each, [], {}, 7]
+[:map, [1], {}, 7]
+[:sum, [], {k: 2}, 7]
+[:sum, [1], {}, 7]
+[:each, [], {k: 2}, 7]
+[:map, [], {k: 2}, 7]
+ArgumentError
+ArgumentError
+ArgumentError
+ArgumentError
+ArgumentError
+ArgumentError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+NoMethodError
+[:each, [1], {}, 7]
+[:map, [1, 1], {}, 7]
+[:sum, [1], {k: 2}, 7]
+[:sum, [1, 1], {}, 7]
+[:each, [1], {k: 2}, 7]
+[:map, [1], {k: 2}, 7]

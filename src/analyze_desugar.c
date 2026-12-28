@@ -47197,19 +47197,44 @@ static int spl_find_marked(const NodeTable *nt, int n, const char *key) {
   for (NtChildIter ci = nt_children(nt, n); r < 0 && nt_child_next(nt, &ci, &ch); ) r = spl_find_marked(nt, ch, key);
   return r;
 }
+/* The first call of `name` on a receiver in the subtree of n, or -1. */
+static int spl_find_call(const NodeTable *nt, int n, const char *name) {
+  if (n < 0) return -1;
+  if (nt_kind(nt, n) == NK_CallNode && nt_ref(nt, n, "receiver") >= 0 && nt_str(nt, n, "name") &&
+      sp_streq(nt_str(nt, n, "name"), name)) return n;
+  int ch, r = -1;
+  for (NtChildIter ci = nt_children(nt, n); r < 0 && nt_child_next(nt, &ci, &ch); ) r = spl_find_call(nt, ch, name);
+  return r;
+}
+/* Does the subtree of n write a local the subtree of `reads` reads? */
+static int spl_writes_a_read(const NodeTable *nt, int n, int reads) {
+  if (n < 0) return 0;
+  const char *nm = nt_kind(nt, n) == NK_LocalVariableWriteNode ? nt_str(nt, n, "name") : NULL;
+  if (nm && subtree_reads_local(nt, reads, nm)) return 1;
+  int ch, r = 0;
+  for (NtChildIter ci = nt_children(nt, n); !r && nt_child_next(nt, &ci, &ch); ) r = spl_writes_a_read(nt, ch, reads);
+  return r;
+}
 /* The call of the first arm of a dispatch on a splat's length
    (splat_dispatch_on_length), whose count is the fewest: under the test of a
-   block it may be given, the call with the block. */
+   block it may be given, the call with the block. A pass that had a use for
+   the call may have wrapped it (a forwarded callable is converted ahead of
+   it): the call of the dispatch's name in what it left, unless its receiver
+   or an argument reads a local written there, which no other arm can read. */
 static int spl_disp_first_call(const NodeTable *nt, int disp) {
   int n = disp;
   for (int d = 0; d < 4 && n >= 0; d++) {
     if (nt_kind(nt, n) == NK_CallNode) return n;
-    if (nt_kind(nt, n) != NK_IfNode) return -1;
+    if (nt_kind(nt, n) != NK_IfNode) break;
     int st = nt_ref(nt, n, "statements"), sn = 0;
     const int *sv = st >= 0 ? nt_arr(nt, st, "body", &sn) : NULL;
-    n = sv && sn == 1 ? sv[0] : -1;
+    n = sv && sn == 1 ? sv[0] : st;
   }
-  return -1;
+  const char *name = nt_str(nt, disp, "sdl_name");
+  int call = name ? spl_find_call(nt, n, name) : -1;
+  int args = call >= 0 ? nt_ref(nt, call, "arguments") : -1;
+  return call >= 0 && !spl_writes_a_read(nt, n, nt_ref(nt, call, "receiver")) &&
+         !(args >= 0 && spl_writes_a_read(nt, n, args)) ? call : -1;
 }
 /* `f[*a]` was split by a's length for an element read, one or two arguments
    and a raise for any other count (splat_dispatch_on_length), before f had a
@@ -47281,6 +47306,13 @@ int desugar_callable_index_splat(Compiler *c) {
   return changed;
 }
 
+/* Call `to` stands for call `from` where the classes with a method_missing are taken out of it (mm_build_split_expr) */
+void mm_split_carry(NodeTable *nt, int from, int to) {
+  if (!nt_int(nt, from, "mm_split", 0)) return;
+  nt_node_set_int(nt, to, "mm_split", 1);
+  if (nt_str(nt, from, "mm_split_cls")) nt_node_set_str(nt, to, "mm_split_cls", nt_str(nt, from, "mm_split_cls"));
+  nt_node_set_int(nt, to, "mm_split_rt", nt_int(nt, from, "mm_split_rt", 0));
+}
 /* The raise splat_dispatch_on_length leaves for a count no arm takes (one
    ArgumentError, worded by the counts of every builtin class of the name),
    on a receiver typed boxed: the raise of the value's own class. A class
@@ -52317,6 +52349,8 @@ int desugar_reduce_splat_args(Compiler *c) {
      (r = recv; s = [*args]
       raise ArgumentError, "wrong number of arguments (given N, expected 0)" if s.length > 0
       r.each { })
+   s holds every argument beside the splat too, a keyword hash as `[*args, **h]` has it: a Hash, or nothing where
+   it is empty.
    each_with_index takes `*args` but hands them to each, so it raises the same
    (without a block, CRuby raises it only once the Enumerator is iterated). */
 /* A method of the name the program gives Array, Hash, Range or Enumerable
@@ -52341,7 +52375,23 @@ static int iter_name_class_method(Compiler *c, const char *nm) {
       return 1;
   return 0;
 }
-int desugar_iter_splat_args(Compiler *c) {
+/* `**name` in a node of kind (a call's keywords, a hash); and `[*s, **k]`, the arguments as one list */
+static int bs_kwsplat(BsB *b, const char *kind, const char *name) {
+  int h = bs_new(b, kind), as = bs_new(b, "AssocSplatNode");
+  if (h < 0 || as < 0) return -1;
+  nt_node_set_ref(b->nt, as, "value", bs_read(b, name));
+  nt_node_set_arr(b->nt, h, "elements", &as, 1);
+  return h;
+}
+static int bs_list_with_kw(BsB *b, const char *s, const char *k) {
+  int a = bs_new(b, "ArrayNode"), sp = bs_new(b, "SplatNode"), h = bs_kwsplat(b, "KeywordHashNode", k);
+  if (a < 0 || sp < 0 || h < 0) return -1;
+  nt_node_set_ref(b->nt, sp, "expression", bs_read(b, s));
+  int el[2] = { sp, h };
+  nt_node_set_arr(b->nt, a, "elements", el, 2);
+  return a;
+}
+static int iter_splat_args(Compiler *c, int mm_waits) {
   static const char *const names[] = {
     "each", "map", "collect", "flat_map", "collect_concat", "filter_map", "select", "filter",
     "find_all", "reject", "sort_by", "group_by", "partition", "take_while", "drop_while",
@@ -52364,12 +52414,15 @@ int desugar_iter_splat_args(Compiler *c) {
     if (!known || iter_name_program_defined(c, id, nm)) continue;
     int argc = 0; const int *av0 = nt_arr(nt, args, "arguments", &argc);
     if (argc < 1 || argc > 16) continue;
-    int av[16], only_splats = 1;
+    int av[16], splats = 0, bound = 1;
     for (int k = 0; k < argc; k++) {
       av[k] = av0[k];
-      if (nt_kind(nt, av[k]) != NK_SplatNode || nt_ref(nt, av[k], "expression") < 0) only_splats = 0;
+      NodeKind ak = nt_kind(nt, av[k]);
+      if (ak == NK_SplatNode && nt_ref(nt, av[k], "expression") >= 0) splats++;
+      else if (ak == NK_SplatNode || ak == NK_ForwardingArgumentsNode || ak == NK_BlockArgumentNode) bound = 0;
     }
-    if (!only_splats || nt_int(nt, id, "isp_kept", 0)) continue;
+    if (!splats || !bound || nt_int(nt, id, "isp_kept", 0)) continue;
+    int kw = nt_kind(nt, av[argc - 1]) == NK_KeywordHashNode;
     TyKind rt = infer_type(c, recv);
     /* A boxed receiver (`@o.select(*a, &b)` where @o may be an Integer
        Array or a Struct) takes the same rewrite: the builtins' iterators
@@ -52379,11 +52432,9 @@ int desugar_iter_splat_args(Compiler *c) {
        empty keeps the call as written, and the empty one makes the call
        with no argument:
          (r = recv; s = [*args]; s.length > 0 ? r.each(*s, &b) : r.each(&b)) */
-    /* (not in a program with a method_missing: the calls made here come
-       after its hook took the calls it splits, and a value whose class has
-       one reached no hook from them) */
+    /* (a class with a method_missing is taken out of the call first: the calls made here are the other classes') */
     int poly = 0;
-    if (rt == TY_POLY && (an_user_defines_method(c, "method_missing") || nt_safe_nav(nt, id))) continue;
+    if (rt == TY_POLY && (nt_safe_nav(nt, id) || (mm_waits && !nt_int(nt, id, "mm_split", 0)))) continue;
     if (rt == TY_POLY && cmeth[ni] < 0) cmeth[ni] = (signed char)iter_name_class_method(c, nm);
     if (rt == TY_POLY)
       poly = an_user_defines_method(c, nm) || cmeth[ni] || sp_streq(nm, "each") || sp_streq(nm, "each_with_index") ||
@@ -52391,9 +52442,10 @@ int desugar_iter_splat_args(Compiler *c) {
     if (!poly && !ty_is_array(rt) && !ty_is_hash(rt) && rt != TY_RANGE && rt != TY_STR_RANGE && rt != TY_FLOAT_RANGE)
       continue;
     long long line = nt_int(nt, id, "node_line", 0), file = nt_int(nt, id, "node_file", 0);
-    char rn[96], sn[96];
+    char rn[96], sn[96], kn[96];
     snprintf(rn, sizeof rn, "__isp_%s_r", comp_node_tag(c, id));
     snprintf(sn, sizeof sn, "__isp_%s_s", comp_node_tag(c, id));
+    snprintf(kn, sizeof kn, "__isp_%s_k", comp_node_tag(c, id));
     int base = nt->count;
     BsB b = { nt, 1, -1 };
     /* the call moves to a new number, and the parenthesized form takes `id`'s */
@@ -52402,8 +52454,16 @@ int desugar_iter_splat_args(Compiler *c) {
     /* (the parenthesized form keeps the marks of a runtime-name send's arm,
        or the send's switch lost the case) */
     fwd_move_call(c, id, call, "ParenthesesNode");
-    int ary = bs_new(&b, "ArrayNode");
-    if (ary >= 0) nt_node_set_arr(nt, ary, "elements", av, argc);
+    /* (keywords the call may be made with stay keywords: held apart, and counted beside the rest) */
+    int hold_kw = kw && poly > 0;
+    int ary = bs_new(&b, "ArrayNode"), wk = -1;
+    if (hold_kw) {
+      int en = 0; const int *el = nt_arr(nt, av[argc - 1], "elements", &en);
+      int h = bs_new(&b, "HashNode");
+      if (h >= 0) nt_node_set_arr(nt, h, "elements", el, en);
+      wk = bs_write(&b, kn, h);
+    }
+    if (ary >= 0) nt_node_set_arr(nt, ary, "elements", av, argc - hold_kw);
     int wr = bs_write(&b, rn, recv), ws = bs_write(&b, sn, ary);
     if (poly > 0) {
       int blk = nt_ref(nt, call, "block");
@@ -52414,10 +52474,12 @@ int desugar_iter_splat_args(Compiler *c) {
       int blk2 = blk >= 0 && !bare ? nt_clone_subtree(nt, blk) : -1;
       int sp = bs_new(&b, "SplatNode");
       if (sp >= 0) nt_node_set_ref(nt, sp, "expression", bs_read(&b, sn));
-      int full = bs_call(&b, bs_read(&b, rn), nm, &sp, 1);
+      int fa[2] = { sp, hold_kw ? bs_kwsplat(&b, "KeywordHashNode", kn) : -1 };
+      int full = bs_call(&b, bs_read(&b, rn), nm, fa, 1 + hold_kw);
       if (full >= 0) {
         nt_node_set_ref(nt, full, "block", blk2);
         nt_node_set_int(nt, full, "isp_kept", 1);
+        mm_split_carry(nt, call, full);
         /* (a send's call reaches a private method: the flags go along) */
         if (nt_vis_enforce(nt, call)) nt_set_vis_enforce(nt, full, 1);
         if (nt_send_blind(nt, call)) nt_set_send_blind(nt, full, 1);
@@ -52444,7 +52506,7 @@ int desugar_iter_splat_args(Compiler *c) {
       int head = nt_new_frozen_str_like(nt, -1, "wrong number of arguments (given ");
       int tail = nt_new_frozen_str_like(nt, -1, ", expected 0)");
       if (head < 0 || tail < 0) b.ok = 0;
-      int len = bs_call(&b, bs_read(&b, sn), "length", NULL, 0);
+      int len = bs_call(&b, hold_kw ? bs_list_with_kw(&b, sn, kn) : bs_read(&b, sn), "length", NULL, 0);
       int ns = bs_call(&b, len, "to_s", NULL, 0);
       int m1 = bs_call(&b, head, "+", &ns, 1);
       int msg = bs_call(&b, m1, "+", &tail, 1);
@@ -52457,9 +52519,17 @@ int desugar_iter_splat_args(Compiler *c) {
       for (int q = 0; q < own_n; q++) if (own[q] >= 0) nt_mark_builtin_call(nt, own[q]);
       int kept = bs_if(&b, ctest, &rz, 1, &full, 1);
       int gt = bs_len_gt(&b, sn, 0);
+      if (hold_kw) {
+        int kl = bs_len_gt(&b, kn, 0), orn = bs_new(&b, "OrNode");
+        if (orn >= 0) { nt_node_set_ref(nt, orn, "left", gt); nt_node_set_ref(nt, orn, "right", kl); }
+        gt = orn;
+      }
       int sel = bs_if(&b, gt, &kept, 1, &call, 1);
-      int body[3] = { wr, ws, sel };
-      int st = bs_stmts(&b, body, 3);
+      int body[4], nb = 0;
+      body[nb++] = wr; body[nb++] = ws;
+      if (hold_kw) body[nb++] = wk;
+      body[nb++] = sel;
+      int st = bs_stmts(&b, body, nb);
       if (!b.ok || st < 0) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
       nt_node_set_ref(nt, id, "body", st);
       if (line > 0) {
@@ -52472,6 +52542,7 @@ int desugar_iter_splat_args(Compiler *c) {
       Scope *s = comp_scope_of(c, id);
       scope_local_intern(s, rn);
       scope_local_intern(s, sn);
+      if (hold_kw) scope_local_intern(s, kn);
       if (bare && full >= 0) expand_static_splat_args(c, full, full + 1);
       changed = 1;
       continue;
@@ -52488,9 +52559,16 @@ int desugar_iter_splat_args(Compiler *c) {
     int ra[2] = { cls, msg };
     int rz = bs_call(&b, -1, "raise", ra, 2);
     int chk = bs_new(&b, "IfNode"), chk_then = bs_stmts(&b, &rz, 1);
-    int gt = bs_len_gt(&b, sn, 0);
+    int gt = bs_len_gt(&b, sn, 0), test = gt;
+    if (poly < 0) {   /* (a value that has no such method raises its NoMethodError, in the call) */
+      int ask = ast_sym(nt, nm);
+      nt_node_set_str(nt, ask, "unescaped", nm);
+      int has = bs_bcall(&b, bs_read(&b, rn), "respond_to?", &ask, 1);
+      test = bs_new(&b, "AndNode");
+      if (test >= 0) { nt_node_set_ref(nt, test, "left", gt); nt_node_set_ref(nt, test, "right", has); }
+    }
     if (chk >= 0) {
-      nt_node_set_ref(nt, chk, "predicate", gt);
+      nt_node_set_ref(nt, chk, "predicate", test);
       nt_node_set_ref(nt, chk, "statements", chk_then);
       nt_node_set_ref(nt, chk, "subsequent", -1);
     }
@@ -73258,6 +73336,24 @@ int desugar_missing_method_calls(Compiler *c) {
    is taken out of them before any later pass, which may hand the call to a builtin by its receiver's type */
 int desugar_missing_send_calls(Compiler *c) {
   return c->nt->count > c->an.mm_seen_n ? mm_split_calls(c, c->an.mm_seen_n) : 0;
+}
+int desugar_iter_splat_args(Compiler *c) { return iter_splat_args(c, an_user_defines_method(c, "method_missing")); }
+/* The splats beside a block that waited for those passes (expand_static_splat_args, desugar_iter_splat_args): counted
+   as a builtin's arguments are, once the class with the method_missing is taken out of the call or, the types known,
+   the passes found none */
+int desugar_missing_splat_calls(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  if (!an_user_defines_method(c, "method_missing")) return 0;
+  int changed = iter_splat_args(c, g_infer_optimistic);
+  for (int id = 0, n0 = nt->count; id < n0; id++) {
+    if (nt_kind(nt, id) != NK_CallNode || !nt_int(nt, id, "splat_waits", 0) ||
+        (!nt_int(nt, id, "mm_split", 0) &&
+         (g_infer_optimistic || infer_type(c, nt_ref(nt, id, "receiver")) == TY_UNKNOWN))) continue;
+    nt_node_set_int(nt, id, "splat_waits", 0);
+    expand_static_splat_args(c, id, id + 1);
+    changed = 1;
+  }
+  return changed;
 }
 
 /* `v.m(a)` on a Class value (held in a variable, answered by a call) that

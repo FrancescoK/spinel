@@ -12826,7 +12826,7 @@ static int infer_block_iter_call(Compiler *c, int id, const NodeTable *nt, const
   /* (each kept with its splat, `s.length > 0 ? r.each(*s, &b) : r.each(&b)`
      (desugar_iter_splat_args), in the copy of a method inlined at a call
      with a block: the walk answers boxed, as the empty splat's arm does) */
-  if (recv >= 0 && rt == TY_POLY && argc > 0 && is_each_name(name) && nt_int(nt, id, "isp_kept", 0) &&
+  if (recv >= 0 && rt == TY_POLY && argc > 0 && is_each_walk_or_with_index(name) && nt_int(nt, id, "isp_kept", 0) &&
       nt_ref(nt, id, "block") >= 0)
     { *out = TY_POLY; return 1; }
   if (recv >= 0 && rt == TY_POLY && argc == 0 && nt_call_has_block_arg(nt, id) &&
