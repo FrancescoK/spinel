@@ -114,7 +114,7 @@ typedef struct {
 } LirEdge;
 typedef enum {
   LIR_OPEN,                  /* no terminator yet: no finished block has it */
-  LIR_JUMP, LIR_BRANCH, LIR_RETURN, LIR_RETURN_VOID, LIR_UNREACHABLE
+  LIR_JUMP, LIR_BRANCH, LIR_RETURN, LIR_RETURN_VOID
 } LirTermKind;
 typedef struct {
   LirTermKind kind;
@@ -192,7 +192,6 @@ void lir_jump(LirFunc *fn, int block, int target, const int *args, int nargs);
 void lir_branch(LirFunc *fn, int block, int cond, int target, int other, int node);
 void lir_return(LirFunc *fn, int block, int value, int node);
 void lir_return_void(LirFunc *fn, int block, int node);
-void lir_unreachable(LirFunc *fn, int block, int node);
 
 /* The C text of a step that only the compiler can write: a String literal's
    handle, which has to be there when the method is printed, or the raise
@@ -258,6 +257,8 @@ typedef struct {
    and values the collector has to be told of. */
 LirPlan *lir_plan(const LirFunc *fn);
 void lir_plan_free(LirPlan *plan);
+/* The type of holder h: a local of the method's, or past those a C local the plan adds. */
+int lir_holder_type(const LirFunc *fn, const LirPlan *plan, int h);
 /* Whether a method printed by the plan reads what its steps say, and no
    pointer a collection may have freed. */
 const char *lir_check_plan(const LirFunc *fn, const LirPlan *plan);

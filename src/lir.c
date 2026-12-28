@@ -242,9 +242,6 @@ void lir_return(LirFunc *fn, int block, int value, int node) {
 void lir_return_void(LirFunc *fn, int block, int node) {
   lir_end(fn, block, (LirTerm){ .kind = LIR_RETURN_VOID, .value = -1, .node = node });
 }
-void lir_unreachable(LirFunc *fn, int block, int node) {
-  lir_end(fn, block, (LirTerm){ .kind = LIR_UNREACHABLE, .value = -1, .node = node });
-}
 
 /* ---- what each kind of step does ---- */
 
@@ -1036,7 +1033,7 @@ typedef struct {
   const char *err;
 } LirChecker;
 
-static int lir_holder_type(const LirFunc *fn, const LirPlan *plan, int h) {
+int lir_holder_type(const LirFunc *fn, const LirPlan *plan, int h) {
   return h < fn->nlocals ? fn->locals[h].type : plan->home_types[h - fn->nlocals];
 }
 static void lir_fail(LirChecker *ck, const char *what) {
@@ -1109,13 +1106,21 @@ static void lir_check_frame(LirChecker *ck) {
   }
 }
 
-static void lir_keep_bit(const LirChecker *ck, unsigned long long *set, int h) {
-  if (h >= 0 && ck->bit[h] >= 0) set[ck->bit[h] / 64] |= 1ULL << (ck->bit[h] % 64);
+/* Does the frame keep holder h through a collection in block b? */
+static int lir_in_frame(const LirChecker *ck, int h, int b) { return ck->framed[h] && lir_has_frame(ck, b); }
+/* Does the frame write holder h where it is set up? It clears all it names
+   but the parameters, whose values it takes over. */
+static int lir_frame_clears(const LirChecker *ck, int h) {
+  return ck->framed[h] && !(h < ck->fn->nlocals && ck->fn->locals[h].is_param);
+}
+/* A write of holder h in block b, `collected` where a collection follows it
+   there: does what it wrote reach the block's end? */
+static void lir_keep_bit(const LirChecker *ck, unsigned long long *set, int h, int b, int collected) {
+  if (h >= 0 && ck->bit[h] >= 0 && (!collected || lir_in_frame(ck, h, b))) set[ck->bit[h] / 64] |= 1ULL << (ck->bit[h] % 64);
 }
 /* What a collection in the blocks before each block leaves unusable there:
    every pointer the frame does not name, or did not yet, until it is written
-   again. The sets
-   grow to a fixed point over the blocks in order, one pass more than loops
+   again. The sets grow to a fixed point over the blocks in order, one pass more than loops
    are nested. A set has a bit for each pointer left out of the frame, so the
    work is blocks by pointers, 64 at a time; most methods with a collecting
    step leave few out. */
@@ -1132,19 +1137,21 @@ static void lir_find_lost(LirChecker *ck) {
   size_t words = (size_t)ck->nwords;
   ck->lost = sp_xcalloc((size_t)fn->nblocks * words + 1, sizeof *ck->lost);
   if (!nbits) return;
-  unsigned long long *kept = sp_xcalloc((size_t)fn->nblocks * words, sizeof *kept);   /* written after its last collection */
+  unsigned long long *kept = sp_xcalloc((size_t)fn->nblocks * words, sizeof *kept);   /* written there, and good at its end */
   unsigned char *collects = sp_xcalloc((size_t)fn->nblocks, 1);
   for (int b = 0; b < fn->nblocks; b++) {
     const LirBlock *bb = &fn->blocks[b];
     unsigned long long *set = kept + (size_t)b * words;
-    for (int i = bb->nsteps - 1; i >= 0 && !collects[b]; i--) {
+    for (int i = bb->nsteps - 1; i >= 0; i--) {
       if (!lir_is_printed(ck, &bb->steps[i])) continue;
-      lir_keep_bit(ck, set, lir_written_by(ck, &bb->steps[i]));
+      lir_keep_bit(ck, set, lir_written_by(ck, &bb->steps[i]), b, collects[b]);
       if (lir_collects(fn, &bb->steps[i])) collects[b] = any = 1;
     }
-    for (int i = 0; i < bb->nparams && !collects[b]; i++)
+    for (int i = 0; i < bb->nparams; i++)
       if (ck->plan->place[bb->first_param + i] == LIR_HELD)
-        lir_keep_bit(ck, set, fn->nlocals + ck->plan->home[bb->first_param + i]);
+        lir_keep_bit(ck, set, fn->nlocals + ck->plan->home[bb->first_param + i], b, collects[b]);
+    for (int i = 0; i < ck->nframed && b == ck->plan->frame_block; i++)
+      if (lir_frame_clears(ck, ck->plan->frame[i])) lir_keep_bit(ck, set, ck->plan->frame[i], b, collects[b]);
   }
   int *order = lir_block_order(fn, &n);
   for (int changed = any; changed; ) {
@@ -1168,8 +1175,10 @@ static int lir_starts_lost(const LirChecker *ck, int h, int b) {
   return ck->lost[(size_t)b * (size_t)ck->nwords + (size_t)ck->bit[h] / 64] >> (ck->bit[h] % 64) & 1;
 }
 static void lir_check_holder(LirChecker *ck, int h) {
+  /* (the printer leaves it unset until then) */
+  if (lir_frame_clears(ck, h) && !lir_has_frame(ck, ck->block)) lir_fail(ck, "a C local the frame clears is read before it is set up");
   if (ck->bit[h] < 0) return;
-  int since = !(ck->framed[h] && lir_has_frame(ck, ck->block));   /* does a collection in this block empty it? */
+  int since = !lir_in_frame(ck, h, ck->block);   /* does a collection in this block empty it? */
   int lost = ck->written[h] > ck->began ? since && ck->collected > ck->written[h]
              : (since && ck->collected > ck->began) || lir_starts_lost(ck, h, ck->block);
   if (lost) lir_fail(ck, "a pointer is read after a collection it was not in the frame for");
@@ -1211,15 +1220,14 @@ static void lir_check_passed(LirChecker *ck, const LirStep *step) {
       const LirStep *def = &fn->blocks[ck->places.block[v]].steps[ck->places.at[v]];
       if (def->op == LIR_LOAD) h = def->u.local;
     }
-    if (h >= 0 && !(ck->framed[h] && lir_has_frame(ck, ck->block))) lir_fail(ck, "a pointer handed to a call that may collect is not in the frame");
+    if (h >= 0 && !lir_in_frame(ck, h, ck->block)) lir_fail(ck, "a pointer handed to a call that may collect is not in the frame");
   }
 }
 /* A write ahead of the frame: a collection before the frame is set up would
    leave it naming what is gone. (A parameter, written before any step, is
    looked at where the frame is set up.) */
 static void lir_check_early(LirChecker *ck, int h) {
-  if (h < ck->fn->nlocals && ck->fn->locals[h].is_param) return;
-  if (ck->framed[h] && !lir_has_frame(ck, ck->block)) lir_fail(ck, "a C local the frame names is written before it is set up");
+  if (lir_frame_clears(ck, h) && !lir_has_frame(ck, ck->block)) lir_fail(ck, "a C local the frame names is written before it is set up");
 }
 static void lir_check_block(LirChecker *ck, int b) {
   const LirFunc *fn = ck->fn;
@@ -1228,7 +1236,8 @@ static void lir_check_block(LirChecker *ck, int b) {
   ck->began = ck->now;
   for (int i = 0; i < ck->nframed && b == ck->plan->frame_block; i++) {
     int h = ck->plan->frame[i];
-    if (h < fn->nlocals && fn->locals[h].is_param && lir_starts_lost(ck, h, b)) lir_fail(ck, "the frame names a parameter after a collection");
+    if (lir_frame_clears(ck, h)) ck->written[h] = ck->began + 1;
+    else if (lir_starts_lost(ck, h, b)) lir_fail(ck, "the frame names a parameter after a collection");
   }
   for (int i = 0; i < bb->nparams; i++) {
     if (ck->plan->place[bb->first_param + i] != LIR_HELD) continue;

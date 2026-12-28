@@ -1354,6 +1354,8 @@ int while_counted(Compiler *c, int id);
 /* Does a loop of this body, the nest'th from its function's body inward, poll
    for a signal at each pass? uncounted: nothing shows that it ends. */
 int loop_pass_polls(Compiler *c, int body, int uncounted, int nest);
+/* ...a while or until loop id, inside nest others */
+int while_pass_polls(Compiler *c, int id, int nest);
 /* How the key of a decision about method s names it (decide.h). */
 const char *decide_method_site(Compiler *c, Scope *s);
 /* Does method si poll for a signal at its entry? */

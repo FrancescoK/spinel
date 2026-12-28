@@ -361,7 +361,7 @@ static void lower_while(Lowering *l, int id) {
   int body = nt_ref(c->nt, id, "statements"), is_until = nt_kind(c->nt, id) == NK_UntilNode;
   /* (one that is marked, or polls once per run of passes, has no steps: with a poll at each pass it would be slower) */
   if (nt_loop_post(c->nt, id) || while_polls(c, id, l->nloops) != WHILE_PASSES) { lower_refuse(l, "a loop of another form"); return; }
-  int polls = loop_pass_polls(c, body, !while_counted(c, id), l->nloops + 1);
+  int polls = while_pass_polls(c, id, l->nloops);
   int sv_leave = l->leave, sv_next = l->next;
   int test = lower_new_block(l), pass = lower_new_block(l), latch = lower_new_block(l), after = lower_new_block(l);
   lir_jump(l->fn, l->block, test, NULL, 0);
@@ -570,12 +570,15 @@ int lir_emit_method(Compiler *c, Scope *s, int in_root_context, Buf *out) {
   if (!l.refused) {
     const char *err = lir_verify_structure(fn);
     if (!err) { lir_simplify(fn); err = lir_verify(fn); }
-    if (err) lower_broken(&l, err);
-    plan = lir_plan(fn);
-    if ((err = lir_check_plan(fn, plan))) lower_broken(&l, err);
+    if (!err) plan = lir_plan(fn);
     /* (one a loop calls takes the root stack from its caller, which the printer has no form for) */
-    if (in_root_context && plan->nframe) lower_refuse(&l, "a frame set up by the caller");
+    if (plan && in_root_context && plan->nframe) lower_refuse(&l, "a frame set up by the caller");
+    /* (asked ahead of any fault: the list can take back a method whose steps are wrong) */
     else if (!decide_fn("typed-steps", decide_method_site(c, s), NULL)) lower_refuse(&l, "a method the decision list leaves out");
+    else {
+      if (!err) err = lir_check_plan(fn, plan);
+      if (err) lower_broken(&l, err);
+    }
   }
   if (g_lir_dump) {
     Buf text = {0};

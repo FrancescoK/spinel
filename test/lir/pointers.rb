@@ -73,6 +73,31 @@ def unused(n)
   x = mk(n, nil)
   n
 end
+# (each allocates before the branch its frame is set up in, and in it)
+def late(n)
+  mk(n, nil)
+  return nil if n < 0
+  a = mk(n + 1, nil)
+  mk(n + 2, nil)
+  n > 1 ? a : nil
+end
+def late_join(b, n)
+  mk(n, nil)
+  return nil if n == 0
+  a = (n > 1 ? b : nil) || mk(n, nil)
+  mk(n + 1, nil)
+  return a if n > 0
+  nil
+end
+def late_unset(n)
+  mk(n, nil)
+  if n > 0
+    a = mk(n, nil) if a.nil?
+    mk(n + 1, nil)
+    return a
+  end
+  nil
+end
 def sum(l)
   s = 0
   while l
@@ -89,6 +114,7 @@ while i < 3000
   r += sum(andnil(b, i)) + sum(andnil(nil, i)) + sum(maybe(i % 5)) + sum(early(b, i % 4)) + unused(i)
   r += sum(nil_and_new(b)) + sum(nil_and_new(nil)) + pickstr("ab" + i.to_s, i % 7).size + str(i % 2).size
   r += sum(rec(b, 4))
+  r += sum(late(i % 4 - 1)) + sum(late_join(b, i % 3)) + sum(late_unset(i % 3))
   i += 1
 end
 p r
