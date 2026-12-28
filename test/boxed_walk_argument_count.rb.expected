@@ -1,0 +1,54 @@
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+[1, 2]
+[1, 2]
+ArgumentError wrong number of arguments (given 2, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+{a: 1}
+{a: 1}
+ArgumentError wrong number of arguments (given 2, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+[1, 2]
+1..2
+ArgumentError wrong number of arguments (given 2, expected 0)
+NoMethodError undefined method 'each' for an instance of String
+NoMethodError undefined method 'map' for an instance of String
+NoMethodError private method 'select' called for an instance of String
+NoMethodError private method 'select' called for an instance of String
+NoMethodError undefined method 'each' for an instance of String
+NoMethodError undefined method 'map' for an instance of String
+NoMethodError undefined method 'each' for an instance of Integer
+NoMethodError undefined method 'map' for an instance of Integer
+NoMethodError private method 'select' called for an instance of Integer
+NoMethodError private method 'select' called for an instance of Integer
+NoMethodError undefined method 'each' for an instance of Integer
+NoMethodError undefined method 'map' for an instance of Integer
+NoMethodError undefined method 'each' for nil
+NoMethodError undefined method 'map' for nil
+NoMethodError private method 'select' called for nil
+NoMethodError private method 'select' called for nil
+NoMethodError undefined method 'each' for nil
+NoMethodError undefined method 'map' for nil
+NoMethodError undefined method 'each' for an instance of Symbol
+NoMethodError undefined method 'map' for an instance of Symbol
+NoMethodError private method 'select' called for an instance of Symbol
+NoMethodError private method 'select' called for an instance of Symbol
+NoMethodError undefined method 'each' for an instance of Symbol
+NoMethodError undefined method 'map' for an instance of Symbol
+ArgumentError wrong number of arguments (given 1, expected 0)
+NoMethodError undefined method 'each' for an instance of String
+NoMethodError undefined method 'each' for an instance of Symbol
+ArgumentError wrong number of arguments (given 1, expected 0)
+NoMethodError undefined method 'map' for an instance of String
+NoMethodError undefined method 'map' for an instance of Symbol
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)
+ArgumentError wrong number of arguments (given 1, expected 0)

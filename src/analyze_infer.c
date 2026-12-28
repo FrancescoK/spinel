@@ -12840,8 +12840,9 @@ static int infer_block_iter_call(Compiler *c, int id, const NodeTable *nt, const
   if (recv >= 0 && rt == TY_POLY && argc > 0 && is_each_name(name) && nt_int(nt, id, "isp_kept", 0) &&
       nt_ref(nt, id, "block") >= 0)
     { *out = TY_POLY; return 1; }
-  if (recv >= 0 && rt == TY_POLY && argc == 0 && nt_call_has_block_arg(nt, id) &&
-      (is_each_name(name) || (poly_enum_op_for(name) && iter_boxed_answers_recv(name) && cplan_driver_answers_boxed(c, id))))
+  if (recv >= 0 && rt == TY_POLY && nt_call_has_block_arg(nt, id) &&
+      ((argc == 0 && is_each_name(name)) ||
+       (poly_enum_op_for(name) && (argc > 0 || (iter_boxed_answers_recv(name) && cplan_driver_answers_boxed(c, id))))))
     { *out = TY_POLY; return 1; }
   /* (... and a walk that answers an Enumerator without a block, its block
      argument one that may be nil: the answer is that Enumerator or the

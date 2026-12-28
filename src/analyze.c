@@ -63226,6 +63226,9 @@ void analyze_program(Compiler *c) {
   int nil_cow = desugar_call_op_write(c, 1);
   nil_cow |= desugar_call_or_write_reopen(c, 1);
   if (nil_cow) AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
+  /* (`x.sum(1, &b)` on a receiver that settled with no type) */
+  if (AN_STEP("desugar_value_callable_forwards_settled", desugar_value_callable_forwards_settled(c)))
+    AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));
   /* (a Hash that may be stored a nil key: a Hash widened may type another store's receiver) */
   for (int again = 0; again < 4 && widen_nil_keyed_stores(c); again++)
     AN_STEP_V("an_phase_infer_fixpoint", an_phase_infer_fixpoint(c));

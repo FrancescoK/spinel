@@ -28913,7 +28913,7 @@ static int fwd_drop_nil_block_arg(Compiler *c, NodeTable *nt, int id, int ex) {
 
 /* Classify the `&expr` block argument into anonymous/own-block forward vs value
    callable, populating *fi. Returns 1 to continue forwarding, 0 to skip this call. */
-static int fwd_classify_callable(Compiler *c, NodeTable *nt, int id, int blk, int ex,
+static int fwd_classify_callable(Compiler *c, NodeTable *nt, int id, int blk, int ex, int settled,
                                  FwdCallInfo *fi, int *changed_io) {
   memset(fi, 0, sizeof *fi);
   fi->ct = TY_UNKNOWN;
@@ -28942,6 +28942,7 @@ static int fwd_classify_callable(Compiler *c, NodeTable *nt, int id, int blk, in
   int inline_lambda = exk == NK_LambdaNode;
   fi->hoist = !simple_ref && !method_obj && !inline_lambda;
   TyKind ct = infer_type(c, ex);
+  if (settled && ct == TY_UNKNOWN) ct = TY_POLY;
   fi->ct = ct;
   if (ct == TY_PROC && exk == NK_LocalVariableReadNode) {
     LocalVar *xlv = scope_local(comp_scope_of(c, ex), nt_str(nt, ex, "name"));
@@ -28989,6 +28990,23 @@ static int fwd_classify_callable(Compiler *c, NodeTable *nt, int id, int blk, in
   return 1;
 }
 
+/* `x.sum(10, &f)`, `x.min_by(*list, &f)` on a boxed receiver: the walk a callable is driven by takes no argument
+   (sp_poly_enum_proc), so where the method reads one beside a block, as Enumerable's arity row has it, the callable goes
+   in as a written block. A splat or a `**` gives it at run time. Answers how many values that block is given, 0 for any
+   other call. */
+static int fwd_boxed_walk_reads_arg(Compiler *c, int id, TyKind rt, const char *name) {
+  int n = 0;
+  char refused[64] = "";
+  const int *av = nt_call_args(c->nt, id, &n);
+  const char *written = nt_str(c->nt, id, "orig_name");   /* (a detect is a find's call) */
+  if (rt != TY_POLY || !n || !poly_enum_op_for(name) ||
+      !builtin_arity_spec_row("Range", name, 0, 1, 1, refused, sizeof refused) || refused[0] ||
+      recv_may_reach_program_method(c, id, rt, written ? written : name))
+    return 0;
+  int open = n == 1;
+  for (int k = 0; k < n; k++) open |= nt_kind(c->nt, av[k]) == NK_SplatNode || kwh_only_spreads(c->nt, av[k]);
+  return !open ? 0 : sp_streq(name, "min") || sp_streq(name, "max") ? 2 : 1;
+}
 /* Compute yielded parameter arity and types for a forwarded call. Returns arity
    (>= 0) to proceed with block synthesis, or -1 to leave the call in `&` form
    (performing Float/String Range branch or kept-forward nil test if applicable). */
@@ -29131,6 +29149,7 @@ static int fwd_yield_arity_and_types(Compiler *c, NodeTable *nt, int id, int blk
     arity = 1;
     pty[0] = TY_UNKNOWN;
   }
+  if (arity < 1 && (arity = fwd_boxed_walk_reads_arg(c, id, rt, name)) > 0) pty[0] = pty[1] = TY_POLY;
   if (arity < 1) {
     const char *exn = nt_kind(nt, ex) == NK_LocalVariableReadNode ? nt_str(nt, ex, "name") : NULL;
     int tproc = exn && (strncmp(exn, "__tproc_", 8) == 0 || strncmp(exn, "__tpconv_", 9) == 0);
@@ -29363,7 +29382,9 @@ int desugar_catch_without_block(Compiler *c) {
   return changed;
 }
 
-int desugar_value_callable_forwards(Compiler *c) {
+/* (settled: after the rounds, for the walks that read an argument alone. A receiver of no type yet, an Array or a Hash
+   nothing was stored in, is boxed from here on, and so is a callable of none, a `= nil` parameter no call types) */
+static int fwd_value_callables(Compiler *c, int settled) {
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = 0;
   int n0 = nt->count;  /* snapshot: synthetic nodes are appended past here */
@@ -29378,12 +29399,17 @@ int desugar_value_callable_forwards(Compiler *c) {
     int blk = nt_call_block_arg(nt, id);
     if (blk < 0) continue;
     int ex = nt_ref(nt, blk, "expression");
+    if (settled) {
+      TyKind rt = nt_ref(nt, id, "receiver") >= 0 ? infer_type(c, nt_ref(nt, id, "receiver")) : TY_VOID;
+      if ((rt != TY_UNKNOWN && (rt != TY_POLY || ex < 0 || infer_type(c, ex) != TY_UNKNOWN)) ||
+          !fwd_boxed_walk_reads_arg(c, id, TY_POLY, nt_str(nt, id, "name"))) continue;
+    }
     if (fwd_step_own_block(c, id, blk, ex)) { changed = 1; continue; }
     if (fwd_order_ignored_block_arg(c, id, blk, ex)) { changed = 1; continue; }
     if (fwd_drop_nil_block_arg(c, nt, id, ex)) { changed = 1; continue; }
 
     FwdCallInfo fi;
-    if (!fwd_classify_callable(c, nt, id, blk, ex, &fi, &changed)) continue;
+    if (!fwd_classify_callable(c, nt, id, blk, ex, settled, &fi, &changed)) continue;
     const char *name = nt_str(nt, id, "name");
     if (!name) continue;
     int recv = nt_ref(nt, id, "receiver");
@@ -29433,7 +29459,7 @@ int desugar_value_callable_forwards(Compiler *c) {
     if (cmp_nilable) fi.hoist = 0;
 
     int encl = c->nscope[id];
-    TyKind rt = kloop || kcatch ? TY_UNKNOWN : infer_type(c, recv);
+    TyKind rt = kloop || kcatch ? TY_UNKNOWN : settled ? TY_POLY : infer_type(c, recv);
     {
       TyKind sk = TY_UNKNOWN;
       if (ty_is_object(rt) && comp_arysub_call(c, id, rt, &sk) && sk != TY_UNKNOWN) rt = sk;
@@ -29462,7 +29488,7 @@ int desugar_value_callable_forwards(Compiler *c) {
                          (nt_int(nt, id, "dyn_arm", 0) &&
                           (sp_streq(name, "any?") || sp_streq(name, "all?") || sp_streq(name, "none?") || sp_streq(name, "one?")) &&
                           (ty_is_array(rt) || ty_is_hash(rt) || rt == TY_RANGE || rt == TY_POLY)) ||
-                         cm_arity > 0 || kloop || kcatch;
+                         fwd_boxed_walk_reads_arg(c, id, rt, name) || cm_arity > 0 || kloop || kcatch;
     if (!blockless_form && (fi.local_nilable || fi.read_nilable) && !fi.anon &&
         (ty_is_array(rt) || ty_is_hash(rt) || rt == TY_RANGE) && builtin_enum_name_index(name) >= 0)
       blockless_form = 1;
@@ -29505,6 +29531,7 @@ int desugar_value_callable_forwards(Compiler *c) {
       changed = 1; continue;
     }
 
+    if (fwd_boxed_walk_reads_arg(c, id, rt, name)) call_args_as_list(c, id);
     int base = nt->count;
     Scope *fms = comp_scope_of(c, id);
     int own = fi.anon || (nt_kind(nt, ex) == NK_LocalVariableReadNode && fms && fms->blk_param &&
@@ -29582,6 +29609,8 @@ int desugar_value_callable_forwards(Compiler *c) {
   free(calls);
   return changed;
 }
+int desugar_value_callable_forwards(Compiler *c) { return fwd_value_callables(c, 0); }
+int desugar_value_callable_forwards_settled(Compiler *c) { return fwd_value_callables(c, 1); }
 
 /* `|x,|` -- a trailing comma in a BLOCK's parameter list -- is Ruby's way of
    saying "destructure the element and take the leading names, drop the rest".

@@ -1,0 +1,8 @@
+[1] none: Enumerator
+[1] block: Array
+{a: 1} none: Enumerator
+{a: 1} block: Hash
+nil none: NoMethodError
+nil block: NoMethodError
+5 none: NoMethodError
+5 block: NoMethodError

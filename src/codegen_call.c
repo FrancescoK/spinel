@@ -8137,6 +8137,7 @@ static int emit_internal_enum_helper_call(Compiler *c, int id, int recv, const c
         repr_as_ty(c, argv[0]) == TY_ENUMERATOR && nt_kind(nt, argv[2]) == NK_SymbolNode) {
       int ts = ++g_tmp;
       buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ts, " ", b);
+      if (repr_of(c, argv[1]).kind == RK_BOXED) emit_walk_check(c, id, ts, nt_str(nt, argv[2], "value"), b);
       buf_puts(b, "sp_enum_set_insp("); emit_expr(c, argv[0], b);
       buf_printf(b, ", _t%d, ", ts);
       emit_str_literal(b, nt_str(nt, argv[2], "value"));
@@ -14286,7 +14287,7 @@ static int poly_arity_rows(Compiler *c, int id, const char *name, int with_block
        captures. Other singleton-side calls can have class-specific
        counts and cannot use this shared tag test. */
     if (sp_streq(CLS[q], "Module") && !is_instance_method_name(name)) continue;
-    if (!is_obj && reopened_owns(c, id, CLS[q], name)) return 0;
+    if (!is_obj && reopened_owns(c, id, CLS[q], name)) { if (partial) continue; return 0; }
     char exp[32]; exp[0] = 0;
     int row = !is_obj && builtin_arity_spec_row(CLS[q], name, 0, with_block, argc, exp, sizeof exp);
     if (!row && obj_row) {
@@ -18652,6 +18653,67 @@ static void emit_enum_window_proc(Compiler *c, const char *name, const char *rec
              sp_streq(name, "each_cons") ? "TRUE" : "FALSE", te, proc, tv, te, te, proc, tv);
 }
 
+/* The ArgumentError of a call given _t<tc> arguments where exp are taken. */
+static void emit_count_raise(int tc, const char *exp, Buf *b) {
+  buf_printf(b, "sp_raise_cls(\"ArgumentError\", sp_sprintf(\"wrong number of arguments (given %%lld, expected %s)\", "
+                "(long long)_t%d)); ", exp, tc);
+}
+/* The ArgumentError of a walk by a block argument, `x.each(*list, &t)`, x boxed in _t<tv>: each class's own range
+   (poly_arity_rows), as the written block's guard asks it, and a Range's for what has no row there: a Set, a Struct, an
+   Enumerator or a program's Enumerable takes what Enumerable does. The count of a splat or a `**` is the run's, which the first
+   count that some class refuses bounds: no walk refuses fewer. The count goes to `count`, which runs the arguments, and
+   the check to b: a value with no such walk raises between the two. */
+static void emit_walk_count_check(Compiler *c, const char *name, int tv, int argc, const int *argv, Buf *count, Buf *b) {
+  const NodeTable *nt = c->nt;
+  const char *tests[POLY_ARITY_MAX]; char exps[POLY_ARITY_MAX][32], other[32] = "", one[32] = "", two[32] = "";
+  int fixed = 0, open = 0, nr = 0, least = 0;
+  for (int k = 0; k < argc; k++) {
+    NodeKind ak = nt_kind(nt, argv[k]);
+    if (ak == NK_SplatNode) open += 3;
+    else if (kwh_only_spreads(nt, argv[k])) open++;
+    else fixed++;
+  }
+  if (!open && !fixed) return;
+  for (least = fixed; !nr && !other[0] && least <= fixed + open; least++) {
+    nr = poly_arity_rows(c, -1, name, 1, least, 0, 1, tests, exps);
+    if (!reopened_owns(c, -1, "Enumerable", name)) builtin_arity_spec_row("Range", name, 0, 1, least, other, sizeof other);
+  }
+  /* (a method that reads one, which the walk is driven without, answers for none; a find reads it only where it finds
+     nothing) */
+  int drops = fixed < 2 && !is_find_alias(name) && builtin_arity_spec_row("Range", name, 0, 1, 1, one, sizeof one) && !one[0] &&
+              builtin_arity_spec_row("Range", name, 0, 1, 2, two, sizeof two) && two[0];
+  if (!nr && !other[0] && !drops) return;
+  if (nr || other[0]) least--;
+  int tc = ++g_tmp;
+  buf_printf(count, "sp_int _t%d = %d; ", tc, fixed);
+  for (int k = 0; k < argc; k++) {
+    if (kwh_only_spreads(nt, argv[k])) {
+      buf_printf(count, "_t%d += sp_poly_length(", tc);
+      emit_boxed(c, argv[k], count);
+      buf_puts(count, ") > 0; ");
+    }
+    if (nt_kind(nt, argv[k]) != NK_SplatNode || nt_ref(nt, argv[k], "expression") < 0) continue;
+    buf_printf(count, "_t%d += sp_poly_length(sp_splat_to_array(", tc);
+    emit_boxed(c, nt_ref(nt, argv[k], "expression"), count);
+    buf_puts(count, ")); ");
+  }
+  if (drops)
+    buf_printf(b, "if (_t%d == 1) sp_raise_cls(\"NotImplementedError\", \"spinel: %s with an argument and a block argument is not supported here\"); ", tc, name);
+  if (!nr && !other[0]) return;
+  buf_printf(b, "if (_t%d >= %d) { ", tc, least);
+  for (int q = 0; q < nr; q++) {
+    buf_puts(b, q ? "else if (" : "if (");
+    buf_printf(b, tests[q], tv, tv, tv);
+    buf_puts(b, ") ");
+    emit_count_raise(tc, exps[q], b);
+  }
+  if (other[0]) {
+    if (nr) buf_puts(b, "else ");
+    emit_count_raise(tc, other, b);
+  }
+  buf_puts(b, "} ");
+}
+
 /* A forwarded proc must reach the driver before the boxed Hash routes
    can claim an Array. A literal reaches it only after those routes have
    had a chance to splice the block into their own walk (#12772). */
@@ -18677,15 +18739,37 @@ static int emit_enum_proc_call(Compiler *c, int id, int recv, TyKind rt, const c
   if (!literal && rt != TY_POLY && an_fwd_block_may_be_nil(c, id)) emit_fwd_proc_nil_check(proc, name, &expr);
   emit_boxed(c, recv, &rb);
   emit_poly_iter_recv_reject(c, id, name, &rb, &expr, 0);
-  /* (nil has none of these but to_a and to_h: its NoMethodError after the block argument's to_proc) */
-  if (!literal && !window && rt == TY_POLY && !nt_safe_nav(nt, id) && !sp_streq(name, "to_a") && !sp_streq(name, "to_h")) {
+  /* (a forwarded block that is nil answers the Enumerator the call makes without one, `def fa(t, &b) = t.find_all(&b)`
+     called with none, which walks nothing yet) */
+  int may_make = !window && !tk_map && !literal && rt == TY_POLY && !nt_safe_nav(nt, id) && enum_proc_blockless_enum(name) &&
+                 an_fwd_block_may_be_nil(c, id);
+  /* (a value with no such walk: the written block's NoMethodError, after the block argument's to_proc. nil has a to_a
+     and a to_h) */
+  if (!literal && !window && rt == TY_POLY) {
     int tn = ++g_tmp;
     emit_root_rbval(&expr, tn, rb.p ? rb.p : "sp_box_nil()", " ");
-    buf_printf(&expr, "if (SP_UNLIKELY(_t%d.tag == SP_TAG_NIL)) sp_raise_poly_nomethod(\"%s\", _t%d); ", tn, name, tn);
+    Buf check = {0};
+    emit_walk_count_check(c, name, tn, argc, argv, &expr, &check);
+    if (may_make) buf_printf(&expr, "if (_t%d) ", proc);
+    if (sp_streq(name, "to_a") || sp_streq(name, "to_h"))
+      buf_printf(&expr, "if ((_t%d.tag != SP_TAG_NIL && _t%d.tag != SP_TAG_OBJ) || sp_rbval_is_string(_t%d)) ", tn, tn, tn);
+    /* (a String's sum is its checksum, which the walk answers) */
+    else if (sp_streq(name, "sum"))
+      buf_printf(&expr, "if ((_t%d.tag != SP_TAG_OBJ || !sp_poly_is_array_kind(_t%d.cls_id)) && !sp_rbval_is_string(_t%d)) ", tn, tn, tn);
+    /* (an Array has every walk but a Hash's own: no call for the common one) */
+    else if (!sp_streq(name, "each_pair") && !sp_streq(name, "each_key") && !sp_streq(name, "each_value"))
+      buf_printf(&expr, "if (_t%d.tag != SP_TAG_OBJ || !sp_poly_is_array_kind(_t%d.cls_id)) ", tn, tn);
+    buf_printf(&expr, "sp_poly_iter_check(_t%d, \"%s\"); ", tn, name);
+    if (check.p) buf_puts(&expr, check.p);
+    free(check.p);
     free(rb.p); memset(&rb, 0, sizeof rb);
     buf_printf(&rb, "_t%d", tn);
   }
   const char *value = rb.p ? rb.p : "sp_box_nil()";
+  /* (each_entry answers what it is called on, an Enumerator too, whose each answers what its own source's does) */
+  Buf walk = {0};
+  if (op) buf_printf(&walk, sp_streq(name, "each_entry") ? "(sp_poly_enum_proc(%s, %s, _t%d), %s)" : "sp_poly_enum_proc(%s, %s, _t%d)",
+                     value, op, proc, value);
   if (window) emit_enum_window_proc(c, name, value, argv[0], proc, &expr);
   else if (tk_map) {
     buf_printf(&expr, "sp_poly_transform_keys%s_mapping(%s, ",
@@ -18693,20 +18777,18 @@ static int emit_enum_proc_call(Compiler *c, int id, int recv, TyKind rt, const c
     emit_boxed(c, argv[0], &expr);
     buf_printf(&expr, ", _t%d)", proc);
   }
-  /* (a forwarded block that is nil answers the Enumerator the call makes
-     without one, `def fa(t, &b) = t.find_all(&b)` called with none) */
-  else if (!literal && rt == TY_POLY && !nt_safe_nav(nt, id) && enum_proc_blockless_enum(name) &&
-           an_fwd_block_may_be_nil(c, id)) {
+  else if (may_make) {
     if (an_blockless_bang_enum_name(name))
-      buf_printf(&expr, "_t%d ? sp_poly_enum_proc(%s, %s, _t%d) : sp_box_nullable_obj((void *)sp_enum_bang_new(%s, SPL(\"%s\")), SP_BUILTIN_ENUMERATOR)",
-                 proc, value, op, proc, value, name);
+      buf_printf(&expr, "_t%d ? %s : sp_box_nullable_obj((void *)sp_enum_bang_new(%s, SPL(\"%s\")), SP_BUILTIN_ENUMERATOR)",
+                 proc, walk.p, value, name);
     else
-      buf_printf(&expr, "_t%d ? sp_poly_enum_proc(%s, %s, _t%d) : ({ sp_Enumerator *_be = sp_poly_blockless_enum(%s, \"%s\", 1); "
+      buf_printf(&expr, "_t%d ? %s : ({ sp_Enumerator *_be = sp_poly_blockless_enum(%s, \"%s\", 1); "
                         "_be->meth = SPL(\"%s\"); sp_box_nullable_obj((void *)_be, SP_BUILTIN_ENUMERATOR); })",
-                 proc, value, op, proc, value, name, name);
+                 proc, walk.p, value, name, name);
   }
-  else buf_printf(&expr, "sp_poly_enum_proc(%s, %s, _t%d)", value, op, proc);
+  else buf_puts(&expr, walk.p);
   buf_puts(&expr, "; })");
+  free(walk.p);
   free(rb.p);
   Repr result = repr_of(c, id);
   if (result.kind == RK_BOXED || result.as_ty == TY_UNKNOWN) buf_puts(b, expr.p);

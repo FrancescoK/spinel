@@ -1174,6 +1174,7 @@ int poly_kind_answers(Compiler *c, const PolyRowKind *p, const char *name);
 const struct BuiltinOp *poly_kind_row(Compiler *c, TyKind k, const char *name, int argc, int has_block);
 int desugar_lazy_method_call(Compiler *c);
 int desugar_value_callable_forwards(Compiler *c);
+int desugar_value_callable_forwards_settled(Compiler *c);
 /* a Range's call forwarding the method's own block, split on block_given? (analyze_desugar.c) */
 int an_range_fwd_branch(Compiler *c, int id);
 int desugar_blockless_enum_chain(Compiler *c);

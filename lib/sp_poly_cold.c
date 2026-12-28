@@ -10490,6 +10490,7 @@ sp_int sp_poly_count_val(sp_RbVal v, sp_RbVal x) { v = sp_arr_res(v);
     for (sp_int i = 0; i < ((sp_PolyArray *)v.v.p)->len; i++) if (sp_poly_rb_equal(((sp_PolyArray *)v.v.p)->data[i], x)) cnt++;
     return cnt;
   }
+  if (sp_poly_is_range_kind(v.cls_id)) sp_poly_iter_check(v, "count");   /* (one that starts at a Float or nil has no walk) */
   /* A Hash counts its [key, value] pairs, a Range its members and an
      Enumerator its values (sp_enum_items_from), as the typed receivers do;
      each answered 0 before. */
@@ -11305,7 +11306,7 @@ sp_Enumerator *sp_poly_each_enum_over(sp_RbVal v, sp_RbVal s, const char *m) {
 
 static sp_Enumerator *sp_range_long_enum(sp_RbVal arr, int rev);
 sp_Enumerator *sp_Enumerator_new_ewi(sp_RbVal arr, sp_int off) {
-  if (SP_UNLIKELY(arr.tag == SP_TAG_NIL)) sp_nil_recv("each_with_index");
+  if (SP_UNLIKELY(sp_poly_no_enum(arr))) sp_raise_poly_nomethod("each_with_index", arr);
   /* an Array's pairs are laid out from it as it is walked (sp_enum_ary_new) */
   if (sp_enum_ary_recv(arr) || sp_enum_hash_recv(arr)) return sp_enum_ary_new(arr, SP_ENUM_ARY_PAIRS, off, SPL("each_with_index"));
   if (arr.tag == SP_TAG_OBJ && arr.cls_id == SP_BUILTIN_STR_RANGE && arr.v.p && off == 0) return sp_srange_ewi(arr);
@@ -13900,6 +13901,7 @@ sp_PolyArray *sp_poly_to_a_arr_as(sp_RbVal v, const char *m, int nil_ok) { v = s
      materializer the generated to_a dispatch calls (#3761) */
   { sp_PolyArray *ue = sp_poly_user_elems(v);
     if (ue) return ue; }
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_FLOAT_RANGE && v.v.p) sp_frange_iter_raise(*(sp_FloatRange *)v.v.p, 0);
   sp_raise_nomethod(sp_nomethod_msg(m, v));
   return NULL;
 }
@@ -27392,6 +27394,8 @@ sp_RbVal sp_poly_enum_proc_add(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVal (*a
       return sp_box_int(k);
     }
     case SP_PENUM_SUM: {
+      /* (a String's is its checksum, and its block is not called) */
+      if (sp_rbval_is_string(recv)) return sp_box_int(sp_str_sum_bits(sp_rbval_string_bytes(recv), 16));
       sp_RbVal acc = sp_box_int(0); SP_GC_ROOT_RBVAL(acc);
       for (sp_int i = 0; i < SP_PENUM_LEN; i++) acc = add(acc, sp_penum_call1(blk, SP_PENUM_AT(i)));
       return acc;

@@ -1,0 +1,22 @@
+ArgumentError
+ArgumentError
+ArgumentError
+[3]
+ArgumentError
+[1, 2]
+NoMethodError
+NoMethodError
+3
+3
+2
+[3, 4]
+[3]
+[[3, 4], []]
+true
+[1, 2]
+[1, 2]
+1
+[[1, 2]]
+[[1, 2]]
+[[[1, 2]], []]
+true

@@ -6511,6 +6511,7 @@ static int emit_poly_array_call_arms(Compiler *c, int id, Buf *b, const NodeTabl
       free(rb.p); memset(&rb, 0, sizeof rb);
       buf_printf(&rb, "_t%d", tbox);
     }
+    emit_poly_iter_recv_reject(c, id, name, &rb, g_pre, g_indent);   /* before the conversion through to_a */
     if (blk >= 0 && (is_each_window(name) || sp_streq(name, "sort_by"))) {
       Buf vb = {0};
       emit_open_redispatch(c, id, recv, rb.p ? rb.p : "sp_box_nil()", "sp_poly_enum_recv_arr", name, ta, 1, &vb);

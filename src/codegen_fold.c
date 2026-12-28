@@ -2439,21 +2439,41 @@ int emit_sum_block_poly_expr(Compiler *c, int id, Buf *b) {
      number, a boolean or a Symbol has no sum (it answered the initial
      value), raised as CRuby does once the operands ran */
   buf_puts(b, "({ "); tr = hold_operand(c, recv, TY_POLY, 0, tr, 1, " ", b);
+  /* (a splat gives it at run time: _t<tn> of them) */
+  int tn = argc == 1 && nt_kind(nt, argv[0]) == NK_SplatNode ? ++g_tmp : 0;
+  char given[24], held[32], first[40] = "";
+  snprintf(given, sizeof given, tn ? "_t%d" : "%d", tn ? tn : argc);
+  snprintf(held, sizeof held, "&_t%d", tacc);
+  if (tn) {
+    int tl = ++g_tmp;
+    buf_printf(b, "sp_PolyArray *_t%d = sp_poly_to_poly_array(", tl);
+    emit_boxed(c, argv[0], b);
+    buf_printf(b, "); SP_GC_ROOT(_t%d); sp_int _t%d = _t%d->len; ", tl, tn, tl);
+    snprintf(first, sizeof first, "sp_PolyArray_get(_t%d, 0)", tl);
+    snprintf(held, sizeof held, "_t%d->data", tl);
+  }
   buf_printf(b, "sp_RbVal _t%d = ", tacc);
-  if (argc == 1) emit_boxed(c, argv[0], b);
+  if (tn) buf_printf(b, "%s ? %s : sp_box_int(0)", given, first);
+  else if (argc == 1) emit_boxed(c, argv[0], b);
   else buf_puts(b, "sp_box_int(0)");
   /* a String's sum is its checksum, the argument its bit width, and the
      block is not called: no elements, the checksum as the starting value */
-  char bits[40];
-  if (argc == 1) snprintf(bits, sizeof bits, "sp_poly_to_i(_t%d)", tacc);
+  char bits[80];
+  if (tn) snprintf(bits, sizeof bits, "_t%d ? sp_poly_to_i(_t%d) : 16", tn, tacc);
+  else if (argc == 1) snprintf(bits, sizeof bits, "sp_poly_to_i(_t%d)", tacc);
   else snprintf(bits, sizeof bits, "16");
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); if (sp_poly_no_enum(_t%d))"
-                " sp_raise_nomethod(sp_nomethod_msg_args(\"sum\", _t%d, %d, &_t%d));"
-                " int _s%d = sp_rbval_is_string(_t%d);"
+                " sp_raise_nomethod(sp_nomethod_msg_args(\"sum\", _t%d, %s, %s)); ",
+             tacc, tr, tr, given, held);
+  emit_poly_iter_obj_reject(c, id, tr, name, b);
+  if (tn)
+    buf_printf(b, "if (_t%d > 1) sp_raise_cls(\"ArgumentError\", sp_sprintf(\"wrong number of arguments (given %%lld, expected 0..1)\","
+                  " (long long)_t%d)); ", tn, tn);
+  buf_printf(b, "int _s%d = sp_rbval_is_string(_t%d);"
                 " if (_s%d) _t%d = sp_box_int(sp_str_sum_bits(sp_rbval_string_bytes(_t%d), %s));"
                 " sp_RbVal _t%d = _s%d ? sp_box_poly_array(sp_PolyArray_new())"
                 " : sp_poly_index_walk(_t%d, NULL); SP_GC_ROOT_RBVAL(_t%d)",
-             tacc, tr, tr, argc, tacc, tr, tr, tr, tacc, tr,
+             tr, tr, tr, tacc, tr,
              bits, ta, tr, tr, ta);
   /* folded a value at a time (sp_sum_step) over the receiver itself when it
      is an Array of any kind (to_a would copy a typed one), its length and
