@@ -8194,13 +8194,18 @@ static int builtin_module_undef(Compiler *c, const char *name) {
   anh_add(r ? &g_bmu.yes : &g_bmu.no, sp_xstrdup(name));
   return r;
 }
+/* Does an instance of builtin class ci answer name by a builtin method, its own or one behind it (true's == is
+   BasicObject's)? */
+static int builtin_answers_name(Compiler *c, int ci, const char *name) {
+  return builtin_instance_method_known(c->classes[ci].name, name) || builtin_object_method_known(name);
+}
 static int builtin_level_undef(Compiler *c, int ci, const char *name) {
   return elab_own_has_undef(c, ci, name) || builtin_module_undef(c, name);
 }
 int cplan_builtin_may_undef(Compiler *c, int core, const char *name) {
   int ci = comp_core_class(c, core);
   return ci >= 0 && ci < c->nclasses && elab_method_versions(c, name) &&
-         builtin_instance_method_known(c->classes[ci].name, name) && cplan_chain_undef(c, ci, name) &&
+         builtin_answers_name(c, ci, name) && cplan_chain_undef(c, ci, name) &&
          (!builtin_own_method(c, ci, name) || builtin_level_undef(c, ci, name));
 }
 int cplan_string_may_undef(Compiler *c, const char *name) {
@@ -36010,7 +36015,7 @@ int cplan_enum_testable(Compiler *c, const CplanEnumUndef *plan) {
    history can restore a Ruby method or reveal one behind it. */
 int cplan_builtin_undef_guard(Compiler *c, int id, int core, const char *name) {
   int cls = comp_core_class(c, core);
-  if (cls < 0 || cls >= c->nclasses || !builtin_owns_instance_method(c->classes[cls].name, name)) return -1;
+  if (cls < 0 || cls >= c->nclasses || !builtin_answers_name(c, cls, name)) return -1;
   ElabVersion own[VER_MAX_ARMS], chain[VER_MAX_ARMS];
   int nv = undef_versions(c, cls, name, own);
   if (nv <= 0) return -1;

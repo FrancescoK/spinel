@@ -1,0 +1,21 @@
+recv
+arg
+undefined method '+' for an instance of Integer
+recv
+arg
+3.5
+recv
+arg
+"ab"
+undefined method 'times' for an instance of Integer
+undefined method 'each_char' for an instance of String
+recv
+arg
+[1, 2]
+false
+recv
+arg
+undefined method '+' for an instance of Integer
+:+
+[1]
+1208925819614629174706176
