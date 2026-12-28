@@ -34025,12 +34025,13 @@ static char *ple_escaped = NULL;
    rare, so a flat list walked per mark is plenty. */
 static int *ple_pw = NULL;      /* quads: kind (0 local / 1 const / 2 ivar),
                                    scope-or-class index, write node, literal */
-static int ple_npw = 0;
+static int ple_npw = 0, ple_capw = 0;
 /* Mark node `x` as escaping. If `x` is a bare local read of a proc, mark the
    proc LITERAL assigned to that local too: `f = ->(a){...}; g([f])` escapes the
    literal even though the container/arg holds a reference, not the literal
    itself (#3175). */
 static void ple_mark_escaped(Compiler *c, int x);
+static int ple_next_held(Compiler *c, int x, int from);
 /* Do ivar nodes `a` and `b` name the same slot (holder_of_node)? A module
    or class body's `@b = ->(c) { }` runs in a scope of no class, yet its
    @b is the one the body's singleton methods (`def self.b = @b`) read: the
@@ -34106,11 +34107,15 @@ static void ple_mark_escaped(Compiler *c, int x) {
      `A = ->(x){...}; run(A)` hands the lambda to a method that calls it, and
      the literal kept the no-evidence int default -- `x[0]` on an Array
      argument compiled as an integer bit read and answered 0 (#3968). */
-  int want_kind;
-  int want_idx = -1;
+  for (int i = ple_next_held(c, x, 0); i >= 0; i = ple_next_held(c, x, i + 1)) ple_escaped[ple_pw[i * 4 + 3]] = 1;
+}
+/* The first entry of ple_pw from `from` on whose write is of the variable or constant x reads, or -1 */
+static int ple_next_held(Compiler *c, int x, int from) {
+  NodeKind xk = nt_kind(c->nt, x);
+  int want_kind, want_idx = -1;
   if (xk == NK_LocalVariableReadNode) {
     Scope *sc = comp_scope_of(c, x);
-    if (!sc) return;
+    if (!sc) return -1;
     want_kind = 0; want_idx = (int)(sc - c->scopes);
   }
   else if (nt_is_const_ref_kind(xk)) want_kind = 1;
@@ -34118,17 +34123,17 @@ static void ple_mark_escaped(Compiler *c, int x) {
     Scope *sc = comp_scope_of(c, x);
     want_kind = 2; want_idx = sc ? sc->class_id : -1;
   }
-  else return;
+  else return -1;
   const char *vn = key_name(c, x);
-  if (!vn) return;
-  for (int i = 0; i < ple_npw; i++) {
+  for (int i = from; vn && i < ple_npw; i++) {
     if (ple_pw[i * 4] != want_kind) continue;
-    const char *wn = nt_str(nt, ple_pw[i * 4 + 2], "name");
+    const char *wn = nt_str(c->nt, ple_pw[i * 4 + 2], "name");
     if (!wn || !sp_streq(wn, vn)) continue;
     if (want_kind != 1 && ple_pw[i * 4 + 1] != want_idx &&
         !(want_kind == 2 && (ivar_same_holder(c, ple_pw[i * 4 + 2], x) || ivar_inherited_holder(c, ple_pw[i * 4 + 2], x)))) continue;
-    ple_escaped[ple_pw[i * 4 + 3]] = 1;
+    return i;
   }
+  return -1;
 }
 /* The proc literals among the value positions of a value, and how many
    positions there are */
@@ -34170,11 +34175,28 @@ static void ple_mark_tail_literals(Compiler *c, int tail) {
   for (int q = 0; q < pl.nlit; q++) ple_escaped[pl.lit[q]] = 1;
   free(pl.lit);
 }
-typedef struct { Compiler *c; int any; } PleNames;
-static int ple_name_leaf(const VpLeaf *leaf, void *ud) {
-  PleNames *p = ud;
-  NodeKind k = leaf->kind == VPK_EXPR ? nt_kind(p->c->nt, leaf->node) : NK_NONE;
-  if (k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || nt_is_const_ref_kind(k)) p->any = 1;
+static void ple_add_held(Compiler *c, int kind, int w, int lit) {
+  if (ple_npw >= ple_capw) {
+    ple_capw = ple_capw ? ple_capw * 2 : 64;
+    ple_pw = sp_xrealloc(ple_pw, sizeof(int) * 4 * (size_t)ple_capw);
+  }
+  Scope *sc = comp_scope_of(c, w);
+  int *e = ple_pw + 4 * ple_npw++;
+  e[0] = kind;
+  e[1] = kind == 0 ? (int)(sc - c->scopes) : kind == 2 && sc ? sc->class_id : -1;
+  e[2] = w;
+  e[3] = lit;
+}
+/* A write whose value may be what another variable or a constant holds: the literals held there are held here too */
+typedef struct { Compiler *c; int kind, w, added; } PleCopy;
+static int ple_copy_leaf(const VpLeaf *leaf, void *ud) {
+  PleCopy *p = ud;
+  if (leaf->kind != VPK_EXPR) return 0;
+  for (int i = ple_next_held(p->c, leaf->node, 0); i >= 0; i = ple_next_held(p->c, leaf->node, i + 1)) {
+    int lit = ple_pw[i * 4 + 3], had = 0;
+    for (int k = 0; k < ple_npw && !had; k++) had = ple_pw[k * 4 + 2] == p->w && ple_pw[k * 4 + 3] == lit;
+    if (!had) { ple_add_held(p->c, p->kind, p->w, lit); p->added = 1; }
+  }
   return 0;
 }
 static int ple_ivar_has_reader(Compiler *c, int w) {
@@ -34195,42 +34217,43 @@ static void ple_build(Compiler *c) {
   if (!ple_escaped) return;
   /* Collect proc-literal local writes first: ple_mark_escaped consults this
      instead of rescanning the table per marked argument. */
-  free(ple_pw); ple_pw = NULL; ple_npw = 0;
-  {
-    int cap = 0;
-    for (int w = 0; w < n; w++) {
-      NodeKind wk = nt_kind(nt, w);
-      int kind;   /* -1: a write nothing finds a literal through by name */
-      if (wk == NK_LocalVariableWriteNode) kind = 0;
-      else if (wk == NK_ConstantWriteNode || wk == NK_ConstantPathWriteNode) kind = 1;
-      else if (wk == NK_InstanceVariableWriteNode) kind = 2;
-      else if (wk == NK_GlobalVariableWriteNode || wk == NK_ClassVariableWriteNode) kind = -1;
-      else continue;
-      int val = nt_ref(nt, w, "value");
-      if (val < 0 || val >= n || nt_kind(nt, val) == NK_NONE) continue;
-      PleLeaves pl = { c, NULL, 0, 0, 0 };
-      for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_leaf, &pl);
-      Scope *sc = comp_scope_of(c, w);
-      for (int q = 0; q < pl.nlit; q++) {
-        /* one of several values of a join (`f && lambda { }`, `f ? lambda { } :
-           nil`): the slot is shared with values this scan cannot see, and is
-           called as a poly, as a `||=` fallback's is */
-        if (pl.nleaf > 1) ple_escaped[pl.lit[q]] = 1;
-        if (kind < 0 || (!sc && kind != 1)) continue;
-        if (ple_npw >= cap) {
-          cap = cap ? cap * 2 : 64;
-          ple_pw = sp_xrealloc(ple_pw, sizeof(int) * 4 * (size_t)cap);
-        }
-        ple_pw[ple_npw * 4] = kind;
-        ple_pw[ple_npw * 4 + 1] = kind == 0 ? (int)(sc - c->scopes)
-                                : kind == 2 ? (sc ? sc->class_id : -1) : -1;
-        ple_pw[ple_npw * 4 + 2] = w;
-        ple_pw[ple_npw * 4 + 3] = pl.lit[q];
-        ple_npw++;
-      }
-      free(pl.lit);
+  free(ple_pw); ple_pw = NULL; ple_npw = ple_capw = 0;
+  int *copies = NULL, ncopy = 0, capc = 0;   /* pairs: kind, a write whose value names a variable or a constant */
+  for (int w = 0; w < n; w++) {
+    NodeKind wk = nt_kind(nt, w);
+    int kind;   /* -1: a write nothing finds a literal through by name */
+    if (wk == NK_LocalVariableWriteNode) kind = 0;
+    else if (wk == NK_ConstantWriteNode || wk == NK_ConstantPathWriteNode) kind = 1;
+    else if (wk == NK_InstanceVariableWriteNode) kind = 2;
+    else if (wk == NK_GlobalVariableWriteNode || wk == NK_ClassVariableWriteNode) kind = -1;
+    else continue;
+    int val = nt_ref(nt, w, "value");
+    if (val < 0 || val >= n || nt_kind(nt, val) == NK_NONE) continue;
+    PleLeaves pl = { c, NULL, 0, 0, 0 };
+    for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_leaf, &pl);
+    int found = kind >= 0 && (comp_scope_of(c, w) || kind == 1);
+    for (int q = 0; q < pl.nlit; q++) {
+      /* one of several values of a join (`f && lambda { }`, `f ? lambda { } :
+         nil`): the slot is shared with values this scan cannot see, and is
+         called as a poly, as a `||=` fallback's is */
+      if (pl.nleaf > 1) ple_escaped[pl.lit[q]] = 1;
+      if (found) ple_add_held(c, kind, w, pl.lit[q]);
+    }
+    if (found && pl.nleaf > pl.nlit) {
+      SP_VEC_ENSURE(copies, capc, ncopy + 2, 64);
+      copies[ncopy++] = kind; copies[ncopy++] = w;
+    }
+    free(pl.lit);
+  }
+  for (int more = ple_npw > 0; more; ) {
+    more = 0;
+    for (int q = 0; q < ncopy; q += 2) {
+      PleCopy p = { c, copies[q], copies[q + 1], 0 };
+      for_each_value_position(nt, nt_ref(nt, p.w, "value"), VP_AND_LEFT | VPS_ALL, ple_copy_leaf, &p);
+      more |= p.added;
     }
   }
+  free(copies);
   /* An attr_reader answers its ivar as a method's tail does (`class << self;
      attr_reader :b; end` for a body's `@b = ->(c) { }`, or an instance's
      `attr_reader :b` for one `initialize` writes): the caller of `V.b` has
@@ -34238,16 +34261,6 @@ static void ple_build(Compiler *c) {
      may be declared by any class that has the slot (a subclass's). */
   for (int i = 0; i < ple_npw; i++)
     if (ple_pw[i * 4] == 2 && ple_ivar_has_reader(c, ple_pw[i * 4 + 2])) ple_escaped[ple_pw[i * 4 + 3]] = 1;
-  /* (and the literal a name holds, written there: `@h = HANDLER` behind a reader hands out HANDLER's lambda) */
-  NT_FOREACH_KIND(nt, NK_InstanceVariableWriteNode, w) {
-    int val = nt_ref(nt, w, "value");
-    if (val < 0 || val >= n) continue;
-    PleNames pn = { c, 0 };
-    for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_name_leaf, &pn);
-    if (!pn.any || !ple_ivar_has_reader(c, w)) continue;
-    PleMark m = { c, -1 };
-    for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_mark_leaf, &m);
-  }
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     int ca = nt_ref(nt, id, "arguments");
     if (ca < 0) continue;
