@@ -3184,13 +3184,13 @@ static int is_rescuing_yield_call(Compiler *c, int id) {
   int mi = call_user_yield_mi(c, id);
   if (mi < 0) return 0;
   Scope *m = &c->scopes[mi];
-  if (m->is_proc_form || m->is_lowered_yield) return 0;
+  if (scope_yields_by_proc(m)) return 0;
   if (scope_emits_setjmp(c, mi)) return 1;
   /* (a conditional def's dispatcher passes the block on to its arms, `name#__condN`, inlined here as well) */
   const NodeTable *nt = c->nt;
   for (int a = m->def_node >= 0 ? (int)nt_int(nt, m->def_node, "cond_first_arm", 0) : 0; a > 0; a = (int)nt_int(nt, a, "cond_next_arm", 0))
     for (int s = 1; s < c->nscopes; s++)
-      if (c->scopes[s].def_node == a && !c->scopes[s].is_proc_form && !c->scopes[s].is_lowered_yield && scope_emits_setjmp(c, s)) return 1;
+      if (c->scopes[s].def_node == a && !scope_yields_by_proc(&c->scopes[s]) && scope_emits_setjmp(c, s)) return 1;
   return 0;
 }
 
@@ -10916,7 +10916,7 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
   /* A proc form holds its block as a real parameter and lowers `yield` to a
      call on it, exactly as a lowered yield method does -- so a nested lifted
      proc containing a `yield` has to capture that parameter the same way. */
-  int scope_blk_is_param = s->is_lowered_yield || s->is_proc_form;
+  int scope_blk_is_param = scope_yields_by_proc(s);
   g_cg.fn.ret_seeded = s->ret_rbs_seeded;
   g_cg.fn.current_scope_is_lowered = scope_blk_is_param;
   g_cg.fn.lowered_blk_name = scope_blk_is_param ? s->blk_param : NULL;
@@ -11326,7 +11326,7 @@ void proc_collect_used(Compiler *c, int id, NameSet *out) {
       (nt_kind(c->nt, id) == NK_CallNode && nt_name_is(c->nt, id, SYM_BLOCK_GIVEN_P) &&
        (nt_ref(c->nt, id, "receiver") < 0 || nt_kind(c->nt, nt_ref(c->nt, id, "receiver")) == NK_SelfNode))) {
     Scope *ys = comp_scope_of(c, id);
-    if (ys && (ys->is_lowered_yield || ys->is_proc_form) && ys->blk_param && ys->blk_param[0])
+    if (ys && scope_yields_by_proc(ys) && ys->blk_param && ys->blk_param[0])
       nameset_add(out, ys->blk_param);
   }
   /* a `def` opens a scope of its own: its parameters and locals are not the

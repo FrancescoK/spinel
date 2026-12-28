@@ -1694,7 +1694,7 @@ int poly_block_call_needs_dispatch(Compiler *c, int id) {
     int bb = blk >= 0 ? nt_ref(nt, blk, "body") : -1;
     Scope *es = comp_scope_of(c, id);
     if (bb >= 0 && proc_body_has_yield(c, bb) &&
-        !(es && (es->is_proc_form || es->is_lowered_yield))) {
+        !(es && scope_yields_by_proc(es))) {
       if (!quant) return 0;
       quant = 2;   /* only a class's method that takes no block */
     } }
@@ -16750,7 +16750,7 @@ int brk_wrapper_light(Compiler *c, int id) {
     /* an inlined yielding method splices this block at its yields; the proc
        and lowered forms call it as a proc, whose break is a throw */
     Scope *m = &c->scopes[call_user_yield_mi(c, id)];
-    if (m->is_proc_form || m->is_lowered_yield || !m->yields) return 0;
+    if (scope_yields_by_proc(m) || !m->yields) return 0;
     return m->body >= 0 && brk_block_direct_only(c, nt, m->body, 0);
   }
   if (recv < 0) return 0;
