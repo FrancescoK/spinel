@@ -363,3 +363,206 @@ const char *lir_verify_structure(const LirFunc *fn) {
   free(defined);
   return err;
 }
+
+/* ---- order of the blocks ---- */
+
+/* The blocks the first one reaches, each ahead of the blocks it leads to
+   but for a loop's way back, and a branch's block where the condition holds
+   ahead of the other. Answers how many; the list is the caller's to free. */
+static int *lir_block_order(const LirFunc *fn, int *n) {
+  int *order = sp_xmalloc(sizeof(int) * (size_t)fn->nblocks);
+  int *stack = sp_xmalloc(sizeof(int) * (size_t)fn->nblocks);
+  unsigned char *left = sp_xcalloc((size_t)fn->nblocks, 1);   /* edges still to follow */
+  unsigned char *seen = sp_xcalloc((size_t)fn->nblocks, 1);
+  const LirEdge *edges[2];
+  int depth = 0, at = fn->nblocks;
+  seen[0] = 1;
+  left[0] = (unsigned char)lir_edges(&fn->blocks[0].term, edges);
+  stack[depth++] = 0;
+  while (depth) {
+    int b = stack[depth - 1];
+    if (!left[b]) { order[--at] = b; depth--; continue; }
+    lir_edges(&fn->blocks[b].term, edges);
+    int to = edges[--left[b]]->target;
+    if (seen[to]) continue;
+    seen[to] = 1;
+    const LirEdge *next[2];
+    left[to] = (unsigned char)lir_edges(&fn->blocks[to].term, next);
+    stack[depth++] = to;
+  }
+  *n = fn->nblocks - at;
+  memmove(order, order + at, sizeof(int) * (size_t)*n);
+  free(stack); free(left); free(seen);
+  return order;
+}
+
+/* ---- where a value is defined, and what that place rules over ----
+   Block a dominates block b when every way from the first block to b goes
+   through a. The blocks form a tree by it, numbered so that a's subtree is
+   the numbers from a's own on. */
+typedef struct {
+  int *number, *size;        /* by block */
+  int *block, *at;           /* by value: where it is defined, -1 for a block's parameter; block -1: nowhere */
+} LirPlaces;
+
+static int lir_common_dominator(int a, int b, const int *idom, const int *rank) {
+  while (a != b) {
+    while (rank[a] > rank[b]) a = idom[a];
+    while (rank[b] > rank[a]) b = idom[b];
+  }
+  return a;
+}
+/* The method by repeated intersection (Cooper, Harvey, Kennedy). One pass
+   settles a method whose loops have one entry, as every loop of the source
+   has, and a second one sees that nothing changes. An intersection climbs
+   the tree, so the cost is the number of edges times the tree's depth at
+   the worst, which takes a join of many blocks at each of many depths. */
+static void lir_find_places(const LirFunc *fn, const int *order, int n, LirPlaces *pl) {
+  size_t nb = (size_t)fn->nblocks;
+  int *idom = sp_xmalloc(sizeof(int) * nb), *rank = sp_xcalloc(nb, sizeof(int)), *next = sp_xcalloc(nb, sizeof(int));
+  for (int b = 0; b < fn->nblocks; b++) idom[b] = -1;
+  for (int i = 0; i < n; i++) rank[order[i]] = i;
+  idom[0] = 0;
+  for (int changed = 1; changed; ) {
+    changed = 0;
+    for (int i = 0; i < n; i++) {
+      const LirEdge *edges[2];
+      for (int e = lir_edges(&fn->blocks[order[i]].term, edges) - 1; e >= 0; e--) {
+        int to = edges[e]->target;
+        int d = idom[to] < 0 ? order[i] : lir_common_dominator(idom[to], order[i], idom, rank);
+        if (d != idom[to]) { idom[to] = d; changed = 1; }
+      }
+    }
+  }
+  pl->number = sp_xcalloc(nb, sizeof(int));
+  pl->size = sp_xcalloc(nb, sizeof(int));
+  for (int i = n - 1; i >= 0; i--) {
+    int b = order[i];
+    pl->size[b]++;
+    if (b) pl->size[idom[b]] += pl->size[b];
+  }
+  for (int i = 0; i < n; i++) {
+    int b = order[i];
+    if (b) { pl->number[b] = next[idom[b]]; next[idom[b]] += pl->size[b]; }
+    next[b] = pl->number[b] + 1;
+  }
+  free(idom); free(rank); free(next);
+
+  pl->block = sp_xmalloc(sizeof(int) * ((size_t)fn->nvalues + 1));
+  pl->at = sp_xmalloc(sizeof(int) * ((size_t)fn->nvalues + 1));
+  for (int v = 0; v < fn->nvalues; v++) pl->block[v] = -1;
+  for (int b = 0; b < fn->nblocks; b++) {
+    const LirBlock *bb = &fn->blocks[b];
+    for (int i = 0; i < bb->nparams; i++) { pl->block[bb->first_param + i] = b; pl->at[bb->first_param + i] = -1; }
+    for (int i = 0; i < bb->nsteps; i++)
+      if (bb->steps[i].value >= 0) { pl->block[bb->steps[i].value] = b; pl->at[bb->steps[i].value] = i; }
+  }
+}
+static void lir_free_places(LirPlaces *pl) {
+  free(pl->number); free(pl->size); free(pl->block); free(pl->at);
+}
+/* Has each value of the list been computed on every way to step `at` of block b? */
+static const char *lir_verify_reads(const LirPlaces *pl, const int *list, int n, int b, int at) {
+  for (int i = 0; i < n; i++) {
+    int d = pl->block[list[i]];
+    if (d < 0) return "a value is read that nothing defines";
+    int ruled = pl->number[b] >= pl->number[d] && pl->number[b] < pl->number[d] + pl->size[d];
+    if (d == b ? pl->at[list[i]] >= at : !ruled) return "a value is read where it may not have been computed";
+  }
+  return NULL;
+}
+
+/* ---- the types ---- */
+
+static const char *lir_verify_call_types(const LirFunc *fn, const LirStep *step) {
+  const LirCallee *callee = &fn->callees[step->u.callee];
+  for (int i = 0; i < callee->nparams; i++)
+    if (fn->value_types[lir_operands(fn, step)[i]] != fn->operands[callee->first_param + i])
+      return "a call passes an argument of another type than its parameter";
+  if (step->value >= 0 && fn->value_types[step->value] != callee->ret) return "a call's value has another type than its function returns";
+  return NULL;
+}
+static const char *lir_verify_step_types(const LirFunc *fn, const LirStep *step) {
+  const int *operands = lir_operands(fn, step);
+  int type = step->value >= 0 ? fn->value_types[step->value] : LIR_VOID;
+  int a = step->noperands > 0 ? fn->value_types[operands[0]] : LIR_VOID;
+  int want = type;           /* the type the step's kind gives its value */
+  switch (step->op) {
+    case LIR_CONST_INT: want = LIR_INT; break;
+    case LIR_CONST_FLOAT: want = LIR_FLOAT; break;
+    case LIR_CONST_BOOL: want = LIR_BOOL; break;
+    case LIR_CONST_NIL:
+      if (!lir_is_pointer(type)) return "a nil has a type that holds none";
+      break;
+    case LIR_CONST_STR:
+      if (fn->types[type].ty != TY_STRING) return "a String literal has another type";
+      break;
+    case LIR_LOAD: want = fn->locals[step->u.local].type; break;
+    case LIR_STORE:
+      if (a != fn->locals[step->u.local].type) return "a store's value has another type than its local";
+      break;
+    case LIR_BINOP: {
+      const LirBinopInfo *op = lir_binop_info(step->u.binop);
+      int equality = step->u.binop == LIR_EQ || step->u.binop == LIR_NE;
+      if (a != fn->value_types[operands[1]]) return "an operator's operands have different types";
+      if (a != LIR_INT && a != LIR_FLOAT && !(a == LIR_BOOL && equality)) return "an operator does not take its operands' type";
+      want = op->compares ? LIR_BOOL : a;
+      break;
+    }
+    case LIR_UNOP:
+      if (step->u.unop == LIR_NOT ? a != LIR_BOOL : a != LIR_INT && a != LIR_FLOAT) return "an operator does not take its operands' type";
+      want = a;
+      break;
+    case LIR_INT_TO_FLOAT:
+      if (a != LIR_INT) return "a conversion to Float is given no Integer";
+      want = LIR_FLOAT;
+      break;
+    case LIR_IS_NIL:
+      if (!lir_is_pointer(a)) return "a nil test is given a type that holds none";
+      want = LIR_BOOL;
+      break;
+    case LIR_CALL: return lir_verify_call_types(fn, step);
+    case LIR_POLL: case LIR_NOPS: break;
+  }
+  return want == type ? NULL : "a step's value has another type than its kind gives";
+}
+static const char *lir_verify_term_types(const LirFunc *fn, const LirTerm *term) {
+  if (term->kind == LIR_BRANCH && fn->value_types[term->value] != LIR_BOOL) return "a branch's condition is not true or false";
+  if (term->kind == LIR_RETURN && fn->ret == LIR_VOID) return "a method without a value returns one";
+  if (term->kind == LIR_RETURN && fn->value_types[term->value] != fn->ret) return "a method returns a value of another type than its own";
+  if (term->kind == LIR_RETURN_VOID && fn->ret != LIR_VOID) return "a method with a value returns none";
+  const LirEdge *edges[2];
+  for (int i = 0, n = lir_edges(term, edges); i < n; i++)
+    for (int k = 0; k < edges[i]->nargs; k++)
+      if (fn->value_types[lir_edge_args(fn, edges[i])[k]] != fn->value_types[fn->blocks[edges[i]->target].first_param + k])
+        return "an edge passes an argument of another type than its parameter";
+  return NULL;
+}
+
+static const char *lir_verify_block(const LirFunc *fn, const LirPlaces *pl, int b) {
+  const LirBlock *bb = &fn->blocks[b];
+  for (int i = 0; i < bb->nsteps; i++) {
+    const LirStep *step = &bb->steps[i];
+    const char *err = lir_verify_reads(pl, lir_operands(fn, step), step->noperands, b, i);
+    if (!err) err = lir_verify_step_types(fn, step);
+    if (err) return err;
+  }
+  const char *err = bb->term.value >= 0 ? lir_verify_reads(pl, &bb->term.value, 1, b, bb->nsteps) : NULL;
+  const LirEdge *edges[2];
+  for (int i = 0, n = lir_edges(&bb->term, edges); i < n && !err; i++)
+    err = lir_verify_reads(pl, lir_edge_args(fn, edges[i]), edges[i]->nargs, b, bb->nsteps);
+  return err ? err : lir_verify_term_types(fn, &bb->term);
+}
+const char *lir_verify(const LirFunc *fn) {
+  const char *err = lir_verify_structure(fn);
+  if (err) return err;
+  int n;
+  int *order = lir_block_order(fn, &n);
+  if (n != fn->nblocks) { free(order); return "a block is never reached"; }
+  LirPlaces pl;
+  lir_find_places(fn, order, n, &pl);
+  for (int b = 0; b < n && !err; b++) err = lir_verify_block(fn, &pl, b);
+  lir_free_places(&pl);
+  free(order);
+  return err;
+}

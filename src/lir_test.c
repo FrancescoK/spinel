@@ -166,10 +166,93 @@ static void lir_test_types(LirTally *t) {
   lir_func_free(fn);
 }
 
+/* ---- the full check ---- */
+static const char *lir_break_method(LirFunc *fn, int which) {
+  LirBlock *bb = fn->blocks;
+  switch (which) {
+    case 0: bb[2].term.other.target = 4; return "a block is never reached";
+    case 1: bb[5].nsteps = 0; return "a value is read that nothing defines";
+    /* (later in its own block; in one branch and read in the other; in a
+       loop and read after it; by the block's end; by an edge) */
+    case 2: lir_change_operand(fn, 4, 0, 0, V_PRODUCT); return "a value is read where it may not have been computed";
+    case 3: bb[5].term.value = V_MADE; return "a value is read where it may not have been computed";
+    case 4: lir_change_operand(fn, 4, 0, 0, V_NEXT); return "a value is read where it may not have been computed";
+    case 5: bb[1].term.value = V_NOTNIL; return "a value is read where it may not have been computed";
+    case 6: fn->operands[bb[0].term.edge.first] = V_NEXT; return "a value is read where it may not have been computed";
+    case 7: fn->value_types[V_NIL] = LIR_INT; return "a nil has a type that holds none";
+    case 8: fn->value_types[V_TEXT] = POINTER; return "a String literal has another type";
+    case 9: fn->value_types[V_ONE] = LIR_FLOAT; return "a step's value has another type than its kind gives";
+    case 10: fn->value_types[V_HALF] = LIR_INT; return "a step's value has another type than its kind gives";
+    case 11: fn->value_types[V_N] = LIR_FLOAT; return "a step's value has another type than its kind gives";
+    case 12: fn->value_types[V_NEXT] = LIR_BOOL; return "a step's value has another type than its kind gives";
+    case 13: fn->value_types[V_LESS] = LIR_INT; return "a step's value has another type than its kind gives";
+    case 14: fn->value_types[V_NOTNIL] = LIR_INT; return "a step's value has another type than its kind gives";
+    case 15: fn->value_types[V_REAL] = LIR_INT; return "a step's value has another type than its kind gives";
+    case 16: fn->value_types[V_ISNIL] = LIR_INT; return "a step's value has another type than its kind gives";
+    case 17: fn->locals[2].type = LIR_INT; return "a store's value has another type than its local";
+    case 18: lir_change_operand(fn, 2, 2, 1, V_KEPT); return "an operator's operands have different types";
+    case 19: lir_change_operand(fn, 1, 1, 0, V_KEPT); lir_change_operand(fn, 1, 1, 1, V_KEPT);
+      return "an operator does not take its operands' type";
+    case 20: bb[2].steps[4].u.unop = LIR_NEG; return "an operator does not take its operands' type";
+    case 21: lir_change_operand(fn, 2, 4, 0, V_NEXT); return "an operator does not take its operands' type";
+    case 22: lir_change_operand(fn, 4, 0, 0, V_KEPT); return "a conversion to Float is given no Integer";
+    case 23: lir_change_operand(fn, 2, 3, 0, V_I); return "a nil test is given a type that holds none";
+    case 24: lir_change_operand(fn, 3, 1, 1, V_KEPT); return "a call passes an argument of another type than its parameter";
+    case 25: fn->callees[0].ret = STRING; return "a call's value has another type than its function returns";
+    case 26: bb[1].term.value = V_N; return "a branch's condition is not true or false";
+    case 27: fn->ret = LIR_VOID; return "a method without a value returns one";
+    case 28: fn->ret = STRING; return "a method returns a value of another type than its own";
+    case 29: bb[5].term.kind = LIR_RETURN_VOID; return "a method with a value returns none";
+    case 30: fn->operands[bb[3].term.edge.first] = V_MADE; return "an edge passes an argument of another type than its parameter";
+    default: return NULL;
+  }
+}
+static void lir_test_verify(LirTally *t) {
+  LirFunc *fn = lir_whole_method();
+  lir_expect(t, "a method with every kind of step, in full", lir_verify(fn), NULL);
+  lir_func_free(fn);
+  const char *want = "";
+  for (int which = 0; want; which++) {
+    fn = lir_whole_method();
+    want = lir_break_method(fn, which);
+    if (want) lir_expect(t, "a change to the method", lir_verify(fn), want);
+    lir_func_free(fn);
+  }
+  /* equality is the one operator true and false have */
+  for (int op = LIR_ADD; op < LIR_NBINOPS; op++) {
+    fn = lir_func_new("flags");
+    lir_block(fn, NULL, 0);
+    int flag = lir_const_bool(fn, 0, 1, -1);
+    lir_binop(fn, 0, (LirBinop)op, flag, flag, -1);
+    lir_return_void(fn, 0, -1);
+    lir_expect(t, lir_binop_info((LirBinop)op)->name, lir_verify(fn),
+               op == LIR_EQ || op == LIR_NE ? NULL : "an operator does not take its operands' type");
+    lir_func_free(fn);
+  }
+}
+/* A loop entered in its middle as well: neither of its blocks rules over
+   the other, and what is computed ahead of both may be read in both. */
+static void lir_test_two_entries(LirTally *t) {
+  for (int broken = 0; broken < 2; broken++) {
+    LirFunc *fn = lir_func_new("two_entries");
+    for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
+    int flag = lir_const_bool(fn, 0, 1, -1);
+    lir_branch(fn, 0, flag, 1, 2, -1);
+    int inside = lir_unop(fn, 1, LIR_NOT, flag, -1);
+    lir_jump(fn, 1, 2, NULL, 0, -1);
+    lir_branch(fn, 2, broken ? inside : flag, 1, 3, -1);
+    lir_return_void(fn, 3, -1);
+    lir_expect(t, "a loop with two entries", lir_verify(fn), broken ? "a value is read where it may not have been computed" : NULL);
+    lir_func_free(fn);
+  }
+}
+
 int lir_self_test(void) {
   LirTally t = { 0, 0 };
   lir_test_structure(&t);
   lir_test_types(&t);
+  lir_test_verify(&t);
+  lir_test_two_entries(&t);
   printf("lir: %d checks, %d failed\n", t.nchecks, t.nfailed);
   return t.nfailed;
 }

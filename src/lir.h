@@ -14,7 +14,8 @@
    A method goes through it in this order (each function says more):
 
      lir_func_new, the builders     src/lir.c
-     lir_verify_structure */
+     lir_verify_structure
+     lir_verify */
 #ifndef SPINEL_LIR_H
 #define SPINEL_LIR_H
 
@@ -213,6 +214,11 @@ int lir_collects(const LirFunc *fn, const LirStep *step);
 /* Whether every number in the method names something, every block is ended
    and every value has one definition: what every other function relies on. */
 const char *lir_verify_structure(const LirFunc *fn);
+
+/* lir_verify_structure's answer and, once every block is reached, whether each
+   value is computed on every way to where it is read and every step, edge and
+   return has the types it needs. */
+const char *lir_verify(const LirFunc *fn);
 
 /* --check-lir: the checks above, against methods built to pass them and
    to fail them (src/lir_test.c). Answers how many went wrong. */
