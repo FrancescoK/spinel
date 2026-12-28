@@ -1870,6 +1870,11 @@ int desugar_print_last_line(Compiler *c);
 int desugar_enum_no_each_call(Compiler *c);
 int an_range_size_args(NodeTable *nt, int recv);
 int desugar_conv_keywords(Compiler *c);
+/* May a value of a builtin class answer operator op by a method of the program's, or by none (an undef): a pass asks it
+   of many calls and keeps the answers it has in memo, as each is a scan of the program's defs */
+enum { OP_CHANGED_MAX = 24 };
+typedef struct { char op[OP_CHANGED_MAX][8]; int ans[OP_CHANGED_MAX], n; } OpChanged;
+int builtin_op_changed(Compiler *c, OpChanged *memo, const char *op);
 int desugar_reopened_op_write(Compiler *c);
 int desugar_array_empty_brackets(Compiler *c);
 int desugar_const_op_write_value(Compiler *c);

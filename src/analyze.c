@@ -15379,6 +15379,11 @@ static int rms_block_op(Compiler *c, int id, const char *s) {
   TyKind rt = infer_type(c, recv);
   return !ty_is_num_array(rt) && rt != TY_RANGE && rt != TY_FLOAT_RANGE;
 }
+/* Does a fold by operator s call it from a block: a comparison, one the folds lack an emitter for, or one the program
+   redefines or undefines for a builtin class, whose elements the emitters would fold by the builtin's? */
+static int rms_folds_by_block(Compiler *c, OpChanged *changed_ops, int id, const char *s) {
+  return rms_compare_op(s) || rms_block_op(c, id, s) || builtin_op_changed(c, changed_ops, s);
+}
 static int desugar_reduce_method_symbol(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = 0;
@@ -15387,6 +15392,7 @@ static int desugar_reduce_method_symbol(Compiler *c) {
      and no block, as CRuby passes it (#11117): where the program defines
      one, only a receiver known to take the builtin's is rewritten */
   int own_reduce = -1, own_inject = -1;
+  OpChanged changed_ops = { .n = 0 };
   int *calls, ncalls = an_calls_named_if(c, is_reduce_alias, n0, &calls);
   for (int q = 0; q < ncalls; q++) {
     int id = calls[q];
@@ -15403,7 +15409,7 @@ static int desugar_reduce_method_symbol(Compiler *c) {
     if (ba >= 0) {
       int ex = nt_kind(nt, ba) == NK_BlockArgumentNode ? nt_ref(nt, ba, "expression") : -1;
       bsym = ex >= 0 && nt_kind(nt, ex) == NK_SymbolNode ? sym_static_value(c, ex) : NULL;
-      if (!bsym || !(rms_compare_op(bsym) || rms_block_op(c, id, bsym))) continue;
+      if (!bsym || !rms_folds_by_block(c, &changed_ops, id, bsym)) continue;
     }
     int argn = nt_ref(nt, id, "arguments");
     int an = 0;
@@ -15422,9 +15428,9 @@ static int desugar_reduce_method_symbol(Compiler *c) {
     }
     const char *sym = bsym ? bsym : sym_static_value(c, av[an - 1]);
     if (!sym || !*sym) continue;
-    /* only an identifier-named method, a comparison, or an operator they lack: the other operators keep their fold emitters */
-    if (!((sym[0] >= 'a' && sym[0] <= 'z') || (sym[0] >= 'A' && sym[0] <= 'Z') || sym[0] == '_') && !rms_compare_op(sym) &&
-        !rms_block_op(c, id, sym))
+    /* only an identifier-named method or an operator the folds have no emitter for: the others keep theirs */
+    if (!((sym[0] >= 'a' && sym[0] <= 'z') || (sym[0] >= 'A' && sym[0] <= 'Z') || sym[0] == '_') &&
+        !rms_folds_by_block(c, &changed_ops, id, sym))
       continue;
     if (rms_builtin_reopened(c, id, nm)) continue;
     int *own = sp_streq(nm, "reduce") ? &own_reduce : &own_inject;

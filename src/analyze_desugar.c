@@ -78750,11 +78750,25 @@ static unsigned char *ow_own_classes(const NodeTable *nt) {
   free(alias); free(other);
   return own;
 }
-/* May a value of a builtin class answer operator op by a method of the program's? */
-static int ow_reopened(Compiler *c, const char *op) {
-  if (value_block_name_free_scan(c, op, 0, NULL)) return 0;
+/* Is method `name` undefined by a statement of the program's (`undef +`, `undef_method :+`), skip's nodes aside? */
+static int name_undefined_scan(const NodeTable *nt, const char *name, const unsigned char *skip) {
+  NT_FOREACH_KIND(nt, NK_UndefNode, u) {
+    int n = 0; const int *v = nt_arr(nt, u, "names", &n);
+    for (int i = 0; i < n && !(skip && skip[u]); i++) if (value_block_lit_is(nt, v[i], name)) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    const char *cn = nt_str(nt, k, "name");
+    if (!cn || !sp_streq(cn, "undef_method") || nt_int(nt, k, "node_bi", 0) || (skip && skip[k] && nt_ref(nt, k, "receiver") < 0)) continue;
+    int n = 0; const int *v = nt_call_args(nt, k, &n);
+    for (int i = 0; i < n; i++) if (value_block_lit_is(nt, v[i], name)) return 1;
+  }
+  return 0;
+}
+/* May a value of a builtin class answer operator op by a method of the program's, or by none? */
+static int builtin_op_changed_scan(Compiler *c, const char *op) {
+  if (value_block_name_free_scan(c, op, 0, NULL) && !name_undefined_scan(c->nt, op, NULL)) return 0;
   unsigned char *own = ow_own_classes(c->nt);
-  int hit = !value_block_name_free_scan(c, op, 0, own);
+  int hit = !value_block_name_free_scan(c, op, 0, own) || name_undefined_scan(c->nt, op, own);
   free(own);
   return hit;
 }
@@ -78766,6 +78780,18 @@ static void ow_twice(Compiler *c, NodeTable *nt, int id, int n, char role, int *
   char tn[64]; snprintf(tn, sizeof tn, "__ow%c_%s", role, comp_node_tag(c, id));
   int w = nt_new_node(nt, "LocalVariableWriteNode");
   *first = nt_new_node(nt, "LocalVariableReadNode");
+/* See analyze_internal.h. */
+int builtin_op_changed(Compiler *c, OpChanged *memo, const char *op) {
+  int m = 0;
+  while (m < memo->n && !sp_streq(memo->op[m], op)) m++;
+  if (m == memo->n) {
+    if (m == OP_CHANGED_MAX || strlen(op) >= sizeof memo->op[0]) return builtin_op_changed_scan(c, op);
+    snprintf(memo->op[m], sizeof memo->op[0], "%s", op);
+    memo->ans[m] = builtin_op_changed_scan(c, op);
+    memo->n++;
+  }
+  return memo->ans[m];
+}
   *second = nt_new_node(nt, "LocalVariableReadNode");
   if (w < 0 || *first < 0 || *second < 0) { *first = *second = -1; return; }
   nt_node_set_str(nt, w, "name", tn); nt_node_set_int(nt, w, "depth", 0);
@@ -79563,16 +79589,7 @@ int desugar_reopened_op_write(Compiler *c) {
     if (f < 0 && k != NK_IndexOperatorWriteNode && !attr) continue;
     const char *bop = nt_str(nt, id, "binary_operator");
     int v = nt_ref(nt, id, "value");
-    if (!bop || v < 0 || strlen(bop) >= sizeof memo_op[0]) continue;
-    int m = 0;
-    while (m < nmemo && !sp_streq(memo_op[m], bop)) m++;
-    if (m == nmemo) {
-      if (nmemo == 24) continue;
-      snprintf(memo_op[m], sizeof memo_op[0], "%s", bop);
-      memo_ans[m] = ow_reopened(c, bop);
-      nmemo++;
-    }
-    if (!memo_ans[m]) continue;
+    if (!bop || v < 0 || !builtin_op_changed(c, &changed_ops, bop)) continue;
     char op[8]; snprintf(op, sizeof op, "%s", bop);
     if (f >= 0) {
       int rd = nt_new_node(nt, vars[f].read);
