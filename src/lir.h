@@ -17,6 +17,7 @@
      lir_verify_structure
      lir_simplify
      lir_verify
+     lir_plan, lir_check_plan
      lir_dump prints it             src/lir_emit.c */
 #ifndef SPINEL_LIR_H
 #define SPINEL_LIR_H
@@ -231,9 +232,35 @@ const char *lir_verify(const LirFunc *fn);
    body comes before what is after the loop. Block numbers change. */
 void lir_simplify(LirFunc *fn);
 
+/* ---- planning ---- */
+typedef enum {
+  LIR_UNREAD,                /* it has no reader and is not kept */
+  LIR_INLINE,                /* computed inside its reader's expression */
+  LIR_HELD                   /* kept in a C local */
+} LirPlace;
+/* How deep an expression may nest: past it a value is kept in a C local, as a
+   C compiler may refuse a text with too many brackets open. */
+enum { LIR_MAX_NESTING = 32 };
+typedef struct {
+  unsigned char *place;      /* by value: a LirPlace */
+  int *home;                 /* by value: the C local a LIR_HELD one is kept in, else -1 */
+  int *home_types;           /* by C local */
+  int nhomes;
+  int *frame;                /* what the root frame names: a local by its number, a C local past the locals' */
+  int nframe;
+  int frame_block;           /* the block that sets the frame up */
+} LirPlan;
+/* Where the values of a method lir_verify passed are kept, and which locals
+   and values the collector has to be told of. */
+LirPlan *lir_plan(const LirFunc *fn);
+void lir_plan_free(LirPlan *plan);
+/* Whether a method printed by the plan reads what its steps say, and no
+   pointer a collection may have freed. */
+const char *lir_check_plan(const LirFunc *fn, const LirPlan *plan);
+
 /* ---- printing (src/lir_emit.c) ---- */
-/* The method for a reader. */
-void lir_dump(const LirFunc *fn, Buf *out);
+/* The method for a reader, with where each value is kept if there is a plan. */
+void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out);
 
 /* --check-lir: the checks above, against methods built to pass them and
    to fail them (src/lir_test.c). Answers how many went wrong. */

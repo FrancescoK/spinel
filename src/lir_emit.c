@@ -30,6 +30,11 @@ static void lir_dump_detail(const LirFunc *fn, const LirStep *step, Buf *out) {
     case LIR_CONST_NIL: case LIR_INT_TO_FLOAT: case LIR_IS_NIL: case LIR_POLL: case LIR_NOPS: break;
   }
 }
+static void lir_dump_place(const LirPlan *plan, int v, Buf *out) {
+  if (!plan) return;
+  if (plan->place[v] == LIR_HELD) buf_printf(out, " in _lt%d", plan->home[v]);
+  else buf_puts(out, plan->place[v] == LIR_INLINE ? " inline" : " unread");
+}
 static void lir_dump_term(const LirFunc *fn, const LirTerm *term, Buf *out) {
   static const char *const names[] = {
     [LIR_OPEN] = "open", [LIR_JUMP] = "jump", [LIR_BRANCH] = "branch", [LIR_RETURN] = "return",
@@ -46,15 +51,24 @@ static void lir_dump_term(const LirFunc *fn, const LirTerm *term, Buf *out) {
   }
   buf_puts(out, "\n");
 }
-void lir_dump(const LirFunc *fn, Buf *out) {
+void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out) {
   buf_printf(out, "%s: %s\n", fn->name, lir_type_text(fn, fn->ret));
   for (int i = 0; i < fn->nlocals; i++)
     buf_printf(out, "  %s %s: %s\n", fn->locals[i].is_param ? "param" : "local", fn->locals[i].c_name, lir_type_text(fn, fn->locals[i].type));
+  if (plan && plan->nframe) {
+    buf_printf(out, "  frame in b%d:", plan->frame_block);
+    for (int i = 0; i < plan->nframe; i++) {
+      if (plan->frame[i] < fn->nlocals) buf_printf(out, " %s", fn->locals[plan->frame[i]].c_name);
+      else buf_printf(out, " _lt%d", plan->frame[i] - fn->nlocals);
+    }
+    buf_puts(out, "\n");
+  }
   for (int b = 0; b < fn->nblocks; b++) {
     const LirBlock *bb = &fn->blocks[b];
     buf_printf(out, "  b%d:\n", b);
     for (int i = 0; i < bb->nparams; i++) {
       buf_printf(out, "    v%d: %s = param", bb->first_param + i, lir_type_text(fn, fn->value_types[bb->first_param + i]));
+      lir_dump_place(plan, bb->first_param + i, out);
       buf_puts(out, "\n");
     }
     for (int i = 0; i < bb->nsteps; i++) {
@@ -64,6 +78,7 @@ void lir_dump(const LirFunc *fn, Buf *out) {
       buf_puts(out, lir_op_info(step->op)->name);
       lir_dump_detail(fn, step, out);
       lir_dump_values(lir_operands(fn, step), step->noperands, out);
+      if (step->value >= 0) lir_dump_place(plan, step->value, out);
       if (lir_collects(fn, step)) buf_puts(out, " collects");
       buf_puts(out, "\n");
     }

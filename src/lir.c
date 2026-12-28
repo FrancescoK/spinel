@@ -1,5 +1,5 @@
 /* lir.c -- typed steps in basic blocks: building a method, what each kind of
-   step does, and the checks made over it. See lir.h.
+   step does, and the checks and plans made over it. See lir.h.
 
    Nothing here reads the program's source or the analysis: a method is
    built from answers its caller already has. */
@@ -638,4 +638,530 @@ void lir_simplify(LirFunc *fn) {
   free(last);
   for (int b = 0; b < fn->nblocks; b++) lir_fold_return(fn, &fn->blocks[b].term);
   lir_reorder(fn);
+}
+
+/* ---- the plan ----
+   What a method reads later and a collection could free in between has to be
+   named by the method's root frame, and the frame names C locals. So the
+   plan settles both together: which values get a C local, which locals of
+   the method and which of those are in the frame.
+
+   Below, a holder is a local of the method, by its number, or a value kept
+   in a C local, by its number past the locals'. */
+
+/* One read or write of a holder, `at` the step that makes it and `read_at`
+   the step a read is printed in, which is later where the step was moved
+   into its reader. A block's end counts as a step after its last. */
+typedef struct { int holder, block, at, read_at; unsigned char writes; } LirTouch;
+typedef struct {
+  const LirFunc *fn;
+  LirPlan *plan;
+  int *order, norder;
+  int *nreads;               /* by value: how many printed steps and ends read it */
+  int *read_block, *read_at; /* by value: the block of its readers, -2 if several; the last of them */
+  unsigned char *on_edge;    /* by value: a block's parameter is given it */
+  unsigned char *nesting;    /* by value: how deep in an expression its reader prints it */
+  unsigned char *passed;     /* by value: a pointer handed to a call that may collect, which the caller keeps */
+  int *next_store, *store_block;   /* by local: its next store below the current step, and the block that was in */
+  LirTouch *touches; int ntouches, cap_touches;
+  unsigned char *rooted;     /* by holder */
+} LirPlanner;
+
+static void lir_touch(LirPlanner *pn, int holder, int block, int at, int read_at, int writes) {
+  int type = holder < pn->fn->nlocals ? pn->fn->locals[holder].type : pn->fn->value_types[holder - pn->fn->nlocals];
+  if (!lir_is_pointer(type)) return;
+  pn->touches = lir_grow(pn->touches, pn->ntouches + 1, &pn->cap_touches, sizeof *pn->touches);
+  pn->touches[pn->ntouches++] = (LirTouch){ holder, block, at, read_at, writes != 0 };
+}
+static void lir_note_reads(LirPlanner *pn, const int *list, int n, int block, int at, int nesting) {
+  for (int i = 0; i < n; i++) {
+    int v = list[i];
+    if (!pn->nreads[v]++) { pn->read_block[v] = block; pn->read_at[v] = at; }
+    else if (pn->read_block[v] != block) pn->read_block[v] = -2;
+    else if (pn->read_at[v] < at) pn->read_at[v] = at;
+    pn->nesting[v] = (unsigned char)nesting;
+    lir_touch(pn, pn->fn->nlocals + v, block, at, at, 0);
+  }
+}
+/* May the value of a step of block b be computed inside its one reader? */
+static int lir_moves_to_reader(const LirPlanner *pn, const LirStep *step, LirPlacing how, int b) {
+  int v = step->value;
+  if (pn->nreads[v] != 1 || pn->read_block[v] != b || pn->on_edge[v] || pn->nesting[v] >= LIR_MAX_NESTING) return 0;
+  /* (the store itself may be the reader: `x = x + 1` reads before it writes) */
+  return how != LIR_READS_LOCAL || pn->store_block[step->u.local] != b || pn->next_store[step->u.local] >= pn->read_at[v];
+}
+/* Where a step's value goes, its readers being settled already. */
+static void lir_place_step(LirPlanner *pn, const LirStep *step, int b, int at) {
+  const LirFunc *fn = pn->fn;
+  LirPlacing how = lir_placing(fn, step);
+  int v = step->value, printed_at = at, nesting = 0;
+  if (v >= 0) {
+    LirPlace place = LIR_HELD;
+    if (!pn->nreads[v]) place = LIR_UNREAD;
+    else if (how == LIR_COPIES || (how != LIR_STAYS && lir_moves_to_reader(pn, step, how, b))) place = LIR_INLINE;
+    pn->plan->place[v] = (unsigned char)place;
+    if (place == LIR_UNREAD && how != LIR_STAYS) return;
+    if (place == LIR_HELD) lir_touch(pn, fn->nlocals + v, b, at, at, 1);
+    if (place == LIR_INLINE && how != LIR_COPIES) { printed_at = pn->read_at[v]; nesting = pn->nesting[v] + 1; }
+  }
+  if (step->op == LIR_STORE) {
+    pn->next_store[step->u.local] = at;
+    pn->store_block[step->u.local] = b;
+    lir_touch(pn, step->u.local, b, at, at, 1);
+  }
+  if (step->op == LIR_LOAD) {
+    lir_touch(pn, step->u.local, b, at, printed_at, 0);
+    if (pn->passed[v] && pn->plan->place[v] == LIR_INLINE) pn->rooted[step->u.local] = 1;
+  }
+  lir_note_reads(pn, lir_operands(fn, step), step->noperands, b, printed_at, nesting);
+  if (!lir_collects(fn, step)) return;
+  for (int i = 0; i < step->noperands; i++) {
+    int arg = lir_operands(fn, step)[i];
+    pn->passed[arg] = lir_is_pointer(fn->value_types[arg]);
+  }
+}
+/* From the last block to the first and from a block's end to its start, so
+   that a value's readers are placed before it: a definition comes ahead of
+   every read in that order. */
+static void lir_place_values(LirPlanner *pn) {
+  const LirFunc *fn = pn->fn;
+  for (int i = pn->norder - 1; i >= 0; i--) {
+    int b = pn->order[i];
+    const LirBlock *bb = &fn->blocks[b];
+    if (bb->term.value >= 0) lir_note_reads(pn, &bb->term.value, 1, b, bb->nsteps, 0);
+    const LirEdge *edges[2];
+    for (int e = lir_edges(&bb->term, edges) - 1; e >= 0; e--) {
+      const int *args = lir_edge_args(fn, edges[e]);
+      lir_note_reads(pn, args, edges[e]->nargs, b, bb->nsteps, 0);
+      for (int k = 0; k < edges[e]->nargs; k++) pn->on_edge[args[k]] = 1;
+    }
+    for (int at = bb->nsteps - 1; at >= 0; at--) lir_place_step(pn, &bb->steps[at], b, at);
+    for (int k = 0; k < bb->nparams; k++) {
+      int v = bb->first_param + k;
+      pn->plan->place[v] = pn->nreads[v] ? LIR_HELD : LIR_UNREAD;
+      pn->read_block[v] = -2;   /* it is written at the end of other blocks */
+      lir_touch(pn, fn->nlocals + v, b, -1, -1, 1);
+    }
+  }
+}
+
+/* The blocks that lead to each block, and how many collecting steps lie
+   ahead of each step, the blocks laid end to end. */
+typedef struct {
+  int *first_from, *from;
+  int *start, *collects;
+  int *written_in, *last_write;   /* by block: the holder last seen written there, and its last write */
+  int *passed_by;                 /* by block: the holder last found live past its end */
+  int *work;
+} LirFlow;
+static void lir_open_flow(const LirFunc *fn, LirFlow *fl) {
+  size_t nb = (size_t)fn->nblocks;
+  const LirEdge *edges[2];
+  fl->first_from = sp_xcalloc(nb + 1, sizeof(int));
+  fl->start = sp_xmalloc(sizeof(int) * (nb + 1));
+  fl->start[0] = 0;
+  for (int b = 0; b < fn->nblocks; b++) {
+    fl->start[b + 1] = fl->start[b] + fn->blocks[b].nsteps;
+    for (int e = lir_edges(&fn->blocks[b].term, edges) - 1; e >= 0; e--) fl->first_from[edges[e]->target]++;
+  }
+  for (int b = 0; b < fn->nblocks; b++) fl->first_from[b + 1] += fl->first_from[b];
+  fl->from = sp_xmalloc(sizeof(int) * ((size_t)fl->first_from[nb] + 1));
+  fl->collects = sp_xmalloc(sizeof(int) * ((size_t)fl->start[nb] + 1));
+  int sum = 0;
+  for (int b = 0; b < fn->nblocks; b++) {
+    for (int e = lir_edges(&fn->blocks[b].term, edges) - 1; e >= 0; e--) fl->from[--fl->first_from[edges[e]->target]] = b;
+    for (int i = 0; i < fn->blocks[b].nsteps; i++) {
+      fl->collects[fl->start[b] + i] = sum;
+      sum += lir_collects(fn, &fn->blocks[b].steps[i]);
+    }
+  }
+  fl->collects[fl->start[nb]] = sum;
+  fl->written_in = sp_xmalloc(sizeof(int) * nb);
+  fl->last_write = sp_xmalloc(sizeof(int) * nb);
+  fl->passed_by = sp_xmalloc(sizeof(int) * nb);
+  fl->work = sp_xmalloc(sizeof(int) * nb);
+  for (int b = 0; b < fn->nblocks; b++) fl->written_in[b] = fl->passed_by[b] = -1;
+}
+static void lir_free_flow(LirFlow *fl) {
+  free(fl->first_from); free(fl->from); free(fl->start); free(fl->collects);
+  free(fl->written_in); free(fl->last_write); free(fl->passed_by); free(fl->work);
+}
+/* Does a step after `after` and ahead of `before` in block b collect? */
+static int lir_collects_between(const LirFlow *fl, int b, int after, int before) {
+  return fl->collects[fl->start[b] + before] > fl->collects[fl->start[b] + after + 1];
+}
+/* Queue the blocks that lead to b, the holder being read on from there. */
+static int lir_look_before(LirFlow *fl, int holder, int b, int nwork) {
+  for (int i = fl->first_from[b]; i < fl->first_from[b + 1]; i++) {
+    int p = fl->from[i];
+    if (fl->passed_by[p] == holder) continue;
+    fl->passed_by[p] = holder;
+    fl->work[nwork++] = p;
+  }
+  return nwork;
+}
+/* May a collection run between a write of the holder and a read of what it
+   wrote? The holder's touches are in the order lir_place_values made them,
+   from a block's end to its start. From each read the walk goes back to the
+   writes it may read, and it stops at the first collection. So it goes over
+   the blocks a holder is needed in without one, once each. That is blocks by
+   pointers at the worst, in a method that keeps many pointers over many
+   blocks none of which allocates; a collection on the way ends the walk. */
+static int lir_needs_root(const LirFunc *fn, LirFlow *fl, const LirTouch *t, const int *mine, int n) {
+  int holder = t[mine[0]].holder, nwork = 0;
+  for (int i = 0; i < n; i++) {
+    const LirTouch *w = &t[mine[i]];
+    if (!w->writes || fl->written_in[w->block] == holder) continue;
+    fl->written_in[w->block] = holder;
+    fl->last_write[w->block] = w->at;
+  }
+  for (int i = 0; i < n; ) {
+    int b = t[mine[i]].block, last_read = -1;
+    for (; i < n && t[mine[i]].block == b; i++) {
+      const LirTouch *x = &t[mine[i]];
+      if (!x->writes) { if (x->read_at > last_read) last_read = x->read_at; continue; }
+      if (last_read >= 0 && lir_collects_between(fl, b, x->at, last_read)) return 1;
+      last_read = -1;
+    }
+    if (last_read < 0) continue;
+    if (lir_collects_between(fl, b, -1, last_read)) return 1;
+    nwork = lir_look_before(fl, holder, b, nwork);
+  }
+  while (nwork) {
+    int b = fl->work[--nwork], end = fn->blocks[b].nsteps;
+    if (fl->written_in[b] == holder) {
+      if (lir_collects_between(fl, b, fl->last_write[b], end)) return 1;
+      continue;
+    }
+    if (lir_collects_between(fl, b, -1, end)) return 1;
+    nwork = lir_look_before(fl, holder, b, nwork);
+  }
+  return 0;
+}
+static void lir_find_roots(LirPlanner *pn) {
+  const LirFunc *fn = pn->fn;
+  int nholders = fn->nlocals + fn->nvalues;
+  int *first = sp_xcalloc((size_t)nholders + 2, sizeof(int)), *mine = sp_xmalloc(sizeof(int) * ((size_t)pn->ntouches + 1));
+  for (int i = 0; i < pn->ntouches; i++) first[pn->touches[i].holder + 2]++;
+  for (int h = 0; h < nholders; h++) first[h + 2] += first[h + 1];
+  for (int i = 0; i < pn->ntouches; i++) mine[first[pn->touches[i].holder + 1]++] = i;
+  LirFlow fl;
+  lir_open_flow(fn, &fl);
+  if (!fl.collects[fl.start[fn->nblocks]]) nholders = 0;   /* nothing collects */
+  for (int h = 0; h < nholders; h++) {
+    int v = h - fn->nlocals;
+    if (first[h] == first[h + 1] || (v >= 0 && pn->plan->place[v] != LIR_HELD)) continue;
+    pn->rooted[h] |= (v >= 0 && pn->passed[v]) || lir_needs_root(fn, &fl, pn->touches, mine + first[h], first[h + 1] - first[h]);
+  }
+  lir_free_flow(&fl);
+  free(first); free(mine);
+}
+
+static int lir_new_home(LirPlan *plan, int type, int *cap) {
+  plan->home_types = lir_grow(plan->home_types, plan->nhomes + 1, cap, sizeof *plan->home_types);
+  plan->home_types[plan->nhomes] = type;
+  return plan->nhomes++;
+}
+/* Give each value kept a C local. One read in its own block alone shares
+   its local with others of the same type once it has been read for the last
+   time. Those in the frame share among themselves: a C local the frame
+   points to stays in memory. */
+static void lir_give_homes(LirPlanner *pn) {
+  const LirFunc *fn = pn->fn;
+  LirPlan *plan = pn->plan;
+  int cap = 0, most = 0;
+  for (int b = 0; b < fn->nblocks; b++) if (fn->blocks[b].nsteps > most) most = fn->blocks[b].nsteps;
+  int *spare = sp_xmalloc(sizeof(int) * 2 * (size_t)fn->ntypes);    /* by type and frame: a free C local */
+  int *next = sp_xmalloc(sizeof(int) * ((size_t)fn->nvalues + 1));  /* by C local: another one free */
+  int *done = sp_xmalloc(sizeof(int) * ((size_t)most + 1));         /* by step: a value last read there */
+  int *also = sp_xmalloc(sizeof(int) * ((size_t)fn->nvalues + 1));  /* by value: another one */
+  for (int i = 0; i < 2 * fn->ntypes; i++) spare[i] = -1;
+  for (int i = 0; i <= most; i++) done[i] = -1;
+  for (int b = 0; b < fn->nblocks; b++) {
+    const LirBlock *bb = &fn->blocks[b];
+    for (int i = 0; i < bb->nparams; i++)
+      if (plan->place[bb->first_param + i] == LIR_HELD)
+        plan->home[bb->first_param + i] = lir_new_home(plan, fn->value_types[bb->first_param + i], &cap);
+    for (int at = 0; at <= bb->nsteps; at++) {
+      for (int v = done[at]; v >= 0; v = also[v]) {
+        int kind = 2 * fn->value_types[v] + pn->rooted[fn->nlocals + v];
+        next[plan->home[v]] = spare[kind];
+        spare[kind] = plan->home[v];
+      }
+      done[at] = -1;
+      int v = at < bb->nsteps ? bb->steps[at].value : -1;
+      if (v < 0 || plan->place[v] != LIR_HELD) continue;
+      int kind = 2 * fn->value_types[v] + pn->rooted[fn->nlocals + v];
+      if (pn->read_block[v] != b) { plan->home[v] = lir_new_home(plan, fn->value_types[v], &cap); continue; }
+      if (spare[kind] >= 0) { plan->home[v] = spare[kind]; spare[kind] = next[spare[kind]]; }
+      else plan->home[v] = lir_new_home(plan, fn->value_types[v], &cap);
+      also[v] = done[pn->read_at[v]];
+      done[pn->read_at[v]] = v;
+    }
+  }
+  free(spare); free(next); free(done); free(also);
+}
+static void lir_fill_frame(LirPlanner *pn) {
+  const LirFunc *fn = pn->fn;
+  LirPlan *plan = pn->plan;
+  unsigned char *in = sp_xcalloc((size_t)plan->nhomes + 1, 1);
+  plan->frame = sp_xmalloc(sizeof(int) * ((size_t)fn->nlocals + (size_t)plan->nhomes + 1));
+  for (int i = 0; i < fn->nlocals; i++) if (pn->rooted[i]) plan->frame[plan->nframe++] = i;
+  for (int v = 0; v < fn->nvalues; v++) {
+    if (plan->home[v] < 0 || !pn->rooted[fn->nlocals + v] || in[plan->home[v]]++) continue;
+    plan->frame[plan->nframe++] = fn->nlocals + plan->home[v];
+  }
+  free(in);
+}
+LirPlan *lir_plan(const LirFunc *fn) {
+  size_t nv = (size_t)fn->nvalues + 1, nl = (size_t)fn->nlocals + 1;
+  LirPlan *plan = sp_xcalloc(1, sizeof *plan);
+  plan->place = sp_xcalloc(nv, 1);
+  plan->home = sp_xmalloc(sizeof(int) * nv);
+  for (int v = 0; v < fn->nvalues; v++) plan->home[v] = -1;
+  LirPlanner pn = { .fn = fn, .plan = plan };
+  pn.order = lir_block_order(fn, &pn.norder);
+  pn.nreads = sp_xcalloc(nv, sizeof(int)); pn.read_block = sp_xcalloc(nv, sizeof(int)); pn.read_at = sp_xcalloc(nv, sizeof(int));
+  pn.on_edge = sp_xcalloc(nv, 1); pn.nesting = sp_xcalloc(nv, 1); pn.passed = sp_xcalloc(nv, 1);
+  pn.next_store = sp_xcalloc(nl, sizeof(int)); pn.store_block = sp_xmalloc(sizeof(int) * nl);
+  for (int i = 0; i < fn->nlocals; i++) pn.store_block[i] = -1;
+  pn.rooted = sp_xcalloc(nv + nl, 1);
+  lir_place_values(&pn);
+  lir_find_roots(&pn);
+  lir_give_homes(&pn);
+  lir_fill_frame(&pn);
+  free(pn.order); free(pn.nreads); free(pn.read_block); free(pn.read_at); free(pn.on_edge); free(pn.nesting);
+  free(pn.passed); free(pn.next_store); free(pn.store_block); free(pn.touches); free(pn.rooted);
+  return plan;
+}
+void lir_plan_free(LirPlan *plan) {
+  if (!plan) return;
+  free(plan->place); free(plan->home); free(plan->home_types); free(plan->frame);
+  free(plan);
+}
+
+/* ---- checking a plan ----
+   The method is gone through as the printer will print it. What was written
+   to each C local and each local is followed forward, and a read has to
+   find there what it expects, with no collection since that the holder was
+   not in the frame for. The planner works backward from the reads; what it
+   and the check have in common is what each kind of step does. */
+typedef struct {
+  const LirFunc *fn;
+  const LirPlan *plan;
+  int *def_block, *def_at;   /* by value */
+  int *nsharing;             /* by C local: how many values it holds */
+  int *holds;                /* by C local: the value last written to it */
+  unsigned char *framed;     /* by holder */
+  int *bit;                  /* by holder: its place in the sets below, or -1 for one no collection can hurt */
+  int nwords;
+  unsigned long long *lost;  /* by block: the holders a collection may have emptied when it starts */
+  unsigned char *printed;    /* by value */
+  /* the walk of one block: a clock ticks once where the block's parameters are
+     written, at each step and at the block's end, and never goes back, so what
+     happened in a block walked before is earlier than `began` */
+  int block, began, now, collected;
+  int *written;              /* by holder: when it was last written */
+  const char *err;
+} LirChecker;
+
+static int lir_holder_type(const LirFunc *fn, const LirPlan *plan, int h) {
+  return h < fn->nlocals ? fn->locals[h].type : plan->home_types[h - fn->nlocals];
+}
+static void lir_fail(LirChecker *ck, const char *what) {
+  if (!ck->err) ck->err = what;
+}
+static int lir_time(const LirChecker *ck, int at) { return ck->began + 2 + at; }
+static int lir_is_printed(const LirChecker *ck, const LirStep *step) {
+  return lir_placing(ck->fn, step) == LIR_STAYS || ck->plan->place[step->value] == LIR_HELD;
+}
+/* The holder a printed step writes, or -1. */
+static int lir_written_by(const LirChecker *ck, const LirStep *step) {
+  if (step->op == LIR_STORE) return step->u.local;
+  return step->value >= 0 && ck->plan->place[step->value] == LIR_HELD ? ck->fn->nlocals + ck->plan->home[step->value] : -1;
+}
+
+/* The numbers in the plan, and what can be told without the walk. */
+static void lir_check_homes(LirChecker *ck) {
+  const LirFunc *fn = ck->fn;
+  const LirPlan *plan = ck->plan;
+  for (int v = 0; v < fn->nvalues && !ck->err; v++) {
+    if (ck->def_block[v] < 0 || plan->place[v] != LIR_HELD) continue;
+    if (plan->home[v] < 0 || plan->home[v] >= plan->nhomes) lir_fail(ck, "a kept value has no C local");
+    else if (plan->home_types[plan->home[v]] != fn->value_types[v]) lir_fail(ck, "a C local has another type than a value it holds");
+    else ck->nsharing[plan->home[v]]++;
+  }
+  for (int b = 0; b < fn->nblocks && !ck->err; b++) {
+    const LirBlock *bb = &fn->blocks[b];
+    for (int i = 0; i < bb->nparams && !ck->err; i++) {
+      int v = bb->first_param + i;
+      if (plan->place[v] == LIR_INLINE) lir_fail(ck, "a block's parameter has no place of its own");
+      else if (plan->place[v] == LIR_HELD && ck->nsharing[plan->home[v]] > 1) lir_fail(ck, "a block's parameter shares its C local");
+    }
+    for (int i = 0; i < bb->nsteps && !ck->err; i++)
+      if (lir_placing(fn, &bb->steps[i]) == LIR_STAYS && bb->steps[i].value >= 0 && plan->place[bb->steps[i].value] == LIR_INLINE)
+        lir_fail(ck, "a step with an effect is moved into its reader");
+  }
+}
+static void lir_check_frame(LirChecker *ck) {
+  const LirPlan *plan = ck->plan;
+  if (plan->frame_block != 0) { lir_fail(ck, "the frame is not set up in the first block"); return; }
+  for (int i = 0; i < plan->nframe && !ck->err; i++) {
+    int h = plan->frame[i];
+    if (h < 0 || h >= ck->fn->nlocals + plan->nhomes) lir_fail(ck, "the frame names a C local that does not exist");
+    else if (!lir_is_pointer(lir_holder_type(ck->fn, plan, h))) lir_fail(ck, "the frame names a C local that holds no pointer");
+    else if (ck->framed[h]++) lir_fail(ck, "the frame names a C local twice");
+  }
+}
+
+static void lir_keep_bit(const LirChecker *ck, unsigned long long *set, int h) {
+  if (h >= 0 && ck->bit[h] >= 0) set[ck->bit[h] / 64] |= 1ULL << (ck->bit[h] % 64);
+}
+/* What a collection in the blocks before each block leaves unusable there:
+   every pointer the frame does not name, until it is written again. The sets
+   grow to a fixed point over the blocks in order, one pass more than loops
+   are nested. A set has a bit for each pointer left out of the frame, so the
+   work is blocks by pointers, 64 at a time; most methods with a collecting
+   step leave few out. */
+static void lir_find_lost(LirChecker *ck) {
+  const LirFunc *fn = ck->fn;
+  int nholders = fn->nlocals + ck->plan->nhomes, nbits = 0, any = 0, n;
+  for (int h = 0; h < nholders; h++)
+    ck->bit[h] = lir_is_pointer(lir_holder_type(fn, ck->plan, h)) && !ck->framed[h] ? nbits++ : -1;
+  ck->nwords = (nbits + 63) / 64;
+  size_t words = (size_t)ck->nwords;
+  ck->lost = sp_xcalloc((size_t)fn->nblocks * words + 1, sizeof *ck->lost);
+  if (!nbits) return;
+  unsigned long long *kept = sp_xcalloc((size_t)fn->nblocks * words, sizeof *kept);   /* written after its last collection */
+  unsigned char *collects = sp_xcalloc((size_t)fn->nblocks, 1);
+  for (int b = 0; b < fn->nblocks; b++) {
+    const LirBlock *bb = &fn->blocks[b];
+    unsigned long long *set = kept + (size_t)b * words;
+    for (int i = bb->nsteps - 1; i >= 0 && !collects[b]; i--) {
+      if (!lir_is_printed(ck, &bb->steps[i])) continue;
+      lir_keep_bit(ck, set, lir_written_by(ck, &bb->steps[i]));
+      if (lir_collects(fn, &bb->steps[i])) collects[b] = any = 1;
+    }
+    for (int i = 0; i < bb->nparams && !collects[b]; i++)
+      if (ck->plan->place[bb->first_param + i] == LIR_HELD)
+        lir_keep_bit(ck, set, fn->nlocals + ck->plan->home[bb->first_param + i]);
+  }
+  int *order = lir_block_order(fn, &n);
+  for (int changed = any; changed; ) {
+    changed = 0;
+    for (int i = 0; i < n; i++) {
+      size_t b = (size_t)order[i];
+      const LirEdge *edges[2];
+      for (int e = lir_edges(&fn->blocks[b].term, edges) - 1; e >= 0; e--)
+        for (size_t w = 0; w < words; w++) {
+          unsigned long long out = (collects[b] ? ~0ULL : ck->lost[b * words + w]) & ~kept[b * words + w];
+          unsigned long long *in = &ck->lost[(size_t)edges[e]->target * words + w];
+          if (out & ~*in) { *in |= out; changed = 1; }
+        }
+    }
+  }
+  free(order); free(kept); free(collects);
+}
+static void lir_check_holder(LirChecker *ck, int h) {
+  int bit = ck->bit[h];
+  if (bit < 0) return;
+  int lost = ck->written[h] > ck->began ? ck->collected > ck->written[h]
+             : ck->collected > ck->began || (ck->lost[(size_t)ck->block * (size_t)ck->nwords + (size_t)bit / 64] >> (bit % 64) & 1);
+  if (lost) lir_fail(ck, "a pointer is read after a collection it was not in the frame for");
+}
+/* A read of value v by the step or end being printed, with whatever is
+   computed inside it. */
+static void lir_check_read(LirChecker *ck, int v, int nesting) {
+  const LirFunc *fn = ck->fn;
+  if (ck->err) return;
+  if (ck->plan->place[v] == LIR_UNREAD) { lir_fail(ck, "a value is read that is kept nowhere"); return; }
+  if (ck->plan->place[v] == LIR_HELD) {
+    int home = ck->plan->home[v];
+    if (ck->nsharing[home] > 1 && ck->def_block[v] != ck->block) lir_fail(ck, "a value read in another block shares its C local");
+    else if (ck->nsharing[home] > 1 && ck->holds[home] != v) lir_fail(ck, "a C local is written again before its value is read");
+    else lir_check_holder(ck, fn->nlocals + home);
+    return;
+  }
+  const LirStep *step = &fn->blocks[ck->def_block[v]].steps[ck->def_at[v]];
+  LirPlacing how = lir_placing(fn, step);
+  if (how == LIR_COPIES) return;
+  if (nesting >= LIR_MAX_NESTING) { lir_fail(ck, "an expression is nested too deep"); return; }
+  if (ck->def_block[v] != ck->block) { lir_fail(ck, "a value is computed in another block than its step's"); return; }
+  if (ck->printed[v]++) { lir_fail(ck, "a value is computed twice"); return; }
+  if (how == LIR_READS_LOCAL) {
+    if (ck->written[step->u.local] > lir_time(ck, ck->def_at[v])) { lir_fail(ck, "a local is read after a store its step came before"); return; }
+    lir_check_holder(ck, step->u.local);
+  }
+  for (int i = 0; i < step->noperands; i++) lir_check_read(ck, lir_operands(fn, step)[i], nesting + 1);
+}
+/* A caller keeps the pointers it hands to a call that may collect. */
+static void lir_check_passed(LirChecker *ck, const LirStep *step) {
+  const LirFunc *fn = ck->fn;
+  for (int i = 0; i < step->noperands && !ck->err; i++) {
+    int v = lir_operands(fn, step)[i];
+    if (!lir_is_pointer(fn->value_types[v])) continue;
+    int h = -1;
+    if (ck->plan->place[v] == LIR_HELD) h = fn->nlocals + ck->plan->home[v];
+    else {
+      const LirStep *def = &fn->blocks[ck->def_block[v]].steps[ck->def_at[v]];
+      if (def->op == LIR_LOAD) h = def->u.local;
+    }
+    if (h >= 0 && !ck->framed[h]) lir_fail(ck, "a pointer handed to a call that may collect is not in the frame");
+  }
+}
+static void lir_check_block(LirChecker *ck, int b) {
+  const LirFunc *fn = ck->fn;
+  const LirBlock *bb = &fn->blocks[b];
+  ck->block = b;
+  ck->began = ck->now;
+  for (int i = 0; i < bb->nparams; i++)
+    if (ck->plan->place[bb->first_param + i] == LIR_HELD) ck->written[fn->nlocals + ck->plan->home[bb->first_param + i]] = ck->began + 1;
+  for (int i = 0; i < bb->nsteps && !ck->err; i++) {
+    const LirStep *step = &bb->steps[i];
+    ck->now = lir_time(ck, i);
+    if (!lir_is_printed(ck, step)) continue;
+    for (int k = 0; k < step->noperands; k++) lir_check_read(ck, lir_operands(fn, step)[k], 0);
+    if (step->op == LIR_LOAD) lir_check_holder(ck, step->u.local);
+    if (lir_collects(fn, step)) { lir_check_passed(ck, step); ck->collected = ck->now; }
+    int h = lir_written_by(ck, step);
+    if (h < 0) continue;
+    ck->written[h] = ck->now;
+    if (h >= fn->nlocals) ck->holds[h - fn->nlocals] = step->value;
+  }
+  ck->now = lir_time(ck, bb->nsteps);
+  if (bb->term.value >= 0) lir_check_read(ck, bb->term.value, 0);
+  const LirEdge *edges[2];
+  for (int e = lir_edges(&bb->term, edges) - 1; e >= 0; e--)
+    for (int i = 0; i < edges[e]->nargs && !ck->err; i++) {
+      int v = lir_edge_args(fn, edges[e])[i];
+      if (ck->plan->place[fn->blocks[edges[e]->target].first_param + i] != LIR_HELD) continue;
+      /* (the parameters are written one after another, and what is computed
+         among those writes could read one of them) */
+      if (ck->plan->place[v] == LIR_INLINE &&
+          lir_placing(fn, &fn->blocks[ck->def_block[v]].steps[ck->def_at[v]]) != LIR_COPIES)
+        lir_fail(ck, "an edge's argument is computed while parameters are written");
+      lir_check_read(ck, v, 0);
+    }
+}
+const char *lir_check_plan(const LirFunc *fn, const LirPlan *plan) {
+  size_t nv = (size_t)fn->nvalues + 1, nhomes = (size_t)plan->nhomes + 1, nh = (size_t)fn->nlocals + nhomes;
+  LirChecker ck = { .fn = fn, .plan = plan };
+  ck.def_block = sp_xmalloc(sizeof(int) * nv); ck.def_at = sp_xmalloc(sizeof(int) * nv);
+  ck.nsharing = sp_xcalloc(nhomes, sizeof(int)); ck.holds = sp_xcalloc(nhomes, sizeof(int));
+  ck.framed = sp_xcalloc(nh, 1); ck.bit = sp_xmalloc(sizeof(int) * nh); ck.written = sp_xcalloc(nh, sizeof(int));
+  ck.printed = sp_xcalloc(nv, 1);
+  for (int v = 0; v < fn->nvalues; v++) ck.def_block[v] = -1;
+  for (int b = 0; b < fn->nblocks; b++) {
+    const LirBlock *bb = &fn->blocks[b];
+    for (int i = 0; i < bb->nparams; i++) ck.def_block[bb->first_param + i] = b;
+    for (int i = 0; i < bb->nsteps; i++)
+      if (bb->steps[i].value >= 0) { ck.def_block[bb->steps[i].value] = b; ck.def_at[bb->steps[i].value] = i; }
+  }
+  lir_check_homes(&ck);
+  if (!ck.err) lir_check_frame(&ck);
+  if (!ck.err) lir_find_lost(&ck);
+  for (int b = 0; b < fn->nblocks && !ck.err; b++) lir_check_block(&ck, b);
+  free(ck.def_block); free(ck.def_at); free(ck.nsharing); free(ck.holds); free(ck.framed); free(ck.bit);
+  free(ck.lost); free(ck.written); free(ck.printed);
+  return ck.err;
 }
