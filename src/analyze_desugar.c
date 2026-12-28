@@ -20518,17 +20518,22 @@ static int dsend_computed_reaches_mm(Compiler *c, int id, int name) {
    name the program spells, each binding untyped arguments to every method of that name) */
 /* The names that reach a method_missing with a block, or may (all). */
 typedef struct { int known, all; ANameHash with; } DsendMmBlocks;
-/* Is blk, a call's block, the one its method_missing was given (`&blk`, its parameter, never assigned)? */
-static int dsend_mm_own_block(Compiler *c, int id, int blk) {
+/* Is blk, a call's block, the one its method was given (`&blk`, its parameter, never assigned)? */
+static int dsend_own_block(Compiler *c, int id, int blk) {
   const NodeTable *nt = c->nt;
   int si = id >= 0 && id < nt->count ? c->nscope[id] : -1;
-  if (!dsend_mm_scope_keeps_name(c, si) || nt_kind(nt, blk) != NK_BlockArgumentNode) return 0;
+  if (si < 0 || nt_kind(nt, blk) != NK_BlockArgumentNode) return 0;
   const char *bp = c->scopes[si].blk_param;
   int x = nt_ref(nt, blk, "expression");
   if (!bp || !*bp || nt_kind(nt, x) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, x, "name"), bp)) return 0;
   /* (the whole body: a block in it may assign the parameter) */
   int body = nt_ref(nt, c->scopes[si].def_node, "body");
   return !subtree_writes_var(c, body, bp, VW_LOCAL) && !an_subtree_param_named(nt, body, bp);
+}
+/* The same in a method_missing whose name parameter keeps the name it was called by */
+static int dsend_mm_own_block(Compiler *c, int id, int blk) {
+  int si = id >= 0 && id < c->nt->count ? c->nscope[id] : -1;
+  return dsend_mm_scope_keeps_name(c, si) && dsend_own_block(c, id, blk);
 }
 static void dsend_mm_note_block(DsendMmBlocks *b, const char *name) {
   if (!anh_has(&b->with, name)) anh_add(&b->with, sp_xstrdup(name));
@@ -21509,6 +21514,9 @@ static int dsend_drop_vis_block(Compiler *c) {
     }
   return changed;
 }
+static void fwd_split_safe_nav(Compiler *c, int id);
+static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix, int *ex, TyKind ty, int order,
+                               int ahead_all, int **ahead, int *nahead);
 static int fwd_hoist_temp(Compiler *c, int id, int k, int e, int *stm, int *ns);
 static int fwd_arg_slots(const NodeTable *nt, int a);
 static int fwd_arg_hoist(Compiler *c, int id, int k, int a, int early, int late, int expands, int *stm, int *ns);
@@ -23043,9 +23051,10 @@ static int dsend_pick_computed_candidates(Compiler *c, NodeTable *nt, DsendSite 
     st->nown = st->nprog;
   }
   /* (`[:max_by, :itself][i]` holds one of the Array's names or nil: the arms of those it answers alone) */
-  if (st->nown > 0 && dsend_lit_elem_read(c, argv[0])) {
+  int elem = st->nown > 0 ? dsend_name_source(c, dsend_name_local(c, argv[0])) : -1;
+  if (elem >= 0 && dsend_lit_elem_read(c, elem)) {
     char **ln = NULL; int nln = 0;
-    if (dsend_local_names(c, argv[0], &ln, &nln)) {
+    if (dsend_local_names(c, elem, &ln, &nln)) {
       ANameHash keep; memset(&keep, 0, sizeof keep);
       for (int k = 0; k < nln; k++) anh_add(&keep, ln[k]);
       int w = 0, wprog = 0, kept = 0;
@@ -23105,6 +23114,18 @@ static int dsend_rewrite_splat_name(NodeTable *nt, DsendSite *st) {
   return 1;
 }
 
+/* The locals a send holds its block argument in (dsend_hold_block): the operand as written, and what its calls read */
+static const char dsend_blk_prefix[] = "__dsblk_", dsend_val_prefix[] = "__dsval_";
+static int dsend_reads(const NodeTable *nt, int x, const char *prefix) {
+  const char *vn = nt_kind(nt, x) == NK_LocalVariableReadNode ? nt_str(nt, x, "name") : NULL;
+  return vn && !strncmp(vn, prefix, strlen(prefix));
+}
+/* The block of a call the send may make: a variable, a held one among them, is read by a block argument of the
+   call's own, which a pass may rewrite for that call alone */
+static int dsend_call_block(NodeTable *nt, int sblk) {
+  return nt_kind(nt, sblk) == NK_BlockArgumentNode && nt_is_lvar_or_ivar_read_kind(nt_kind(nt, nt_ref(nt, sblk, "expression")))
+             ? nt_clone_subtree(nt, sblk) : sblk;
+}
 /* Build (or reuse) one candidate arm for `st->use[k]`. Returns 1 if an arm was
    added, 0 if skipped, -1 on node allocation OOM (stop building arms). */
 static int dsend_build_arm(Compiler *c, NodeTable *nt, const DsendSite *st, int k, int arg0,
@@ -23201,7 +23222,7 @@ static int dsend_build_arm(Compiler *c, NodeTable *nt, const DsendSite *st, int 
       nt_node_set_ref(nt, kc, "receiver", -1);
       nt_node_set_str(nt, kc, "name", cn);
       if (na >= 0) nt_node_set_ref(nt, kc, "arguments", na);
-      if (sblk >= 0) nt_node_set_ref(nt, kc, "block", sblk);
+      if (sblk >= 0) nt_node_set_ref(nt, kc, "block", dsend_call_block(nt, sblk));
       if (nt_int(nt, id, "block_arg", 0)) nt_node_set_int(nt, kc, "block_arg", 1);
       nt_node_set_int(nt, kc, "kernel_recv", 1);
       nt_node_set_int(nt, kc, "dyn_arm", 1);
@@ -23234,7 +23255,7 @@ static int dsend_build_arm(Compiler *c, NodeTable *nt, const DsendSite *st, int 
   /* (a literal block no method of the name runs is no part of its arm, as at a written call) */
   else if (sblk >= 0 && nt_kind(nt, sblk) == NK_BlockNode && unused_block_name(cn)) arm_unused_blk = 1;
   else if (sblk >= 0 && !drop_blk && !(drops = dsend_writer_drops_block(c, id, recv, sblk, cn)))
-    nt_node_set_ref(nt, call, "block", st->bi_blk || kyield ? dsend_arm_block_for(c, nt, id, sblk, cn) : sblk);
+    nt_node_set_ref(nt, call, "block", st->bi_blk || kyield ? dsend_arm_block_for(c, nt, id, sblk, cn) : dsend_call_block(nt, sblk));
   if (nt_int(nt, id, "block_arg", 0)) nt_node_set_int(nt, call, "block_arg", 1);
   nt_node_set_str(nt, call, "name", cn);
   if ((st->class_only & 1u && sp_streq(cn, "name")) || (st->class_only & 2u && sp_streq(cn, "superclass")) ||
@@ -23258,7 +23279,7 @@ static int dsend_build_arm(Compiler *c, NodeTable *nt, const DsendSite *st, int 
   enum_send_copy_take(nt, call);
   if (na >= 0) nt_node_set_ref(nt, call, "arguments", na);
   if (st->computed && nt_ref(nt, id, "block") >= 0 && !drop_blk && !arm_unused_blk && !drops && nt_ref(nt, call, "block") < 0)
-    nt_node_set_ref(nt, call, "block", nt_ref(nt, id, "block"));
+    nt_node_set_ref(nt, call, "block", dsend_call_block(nt, sblk));
   /* (a Symbol literal's to_proc is its lambda, as a written one is, desugar_sym_to_proc_lambda_at, whose
      parameters take the boxed values a call of the send's value passes; Symbol#to_proc is public) */
   int first = nt->count, stp = desugar_sym_to_proc_lambda_at(c, NULL, call);
@@ -23270,7 +23291,7 @@ static int dsend_build_arm(Compiler *c, NodeTable *nt, const DsendSite *st, int 
   else nt_set_send_blind(nt, call, 1);
   if (!stp) nt_set_ignore_visibility(nt, call, !nt_vis_enforce(nt, call) && nt_ignore_visibility(nt, id));
   int kc = nt_ref(nt, call, "dsend_kernel_else");
-  if (kc >= 0 && nt_ref(nt, call, "block") >= 0) nt_node_set_ref(nt, kc, "block", nt_ref(nt, call, "block"));
+  if (kc >= 0 && nt_ref(nt, call, "block") >= 0) nt_node_set_ref(nt, kc, "block", dsend_call_block(nt, nt_ref(nt, call, "block")));
   arms[(*narm)++] = call;
   return 1;
 }
@@ -23300,7 +23321,7 @@ static void dsend_build_mm_arm(Compiler *c, NodeTable *nt, const DsendSite *st, 
   nt_node_set_str(nt, mm, "name", "method_missing");
   nt_node_set_ref(nt, mm, "receiver", st->recv);
   nt_node_set_ref(nt, mm, "arguments", mna);
-  if (st->sblk >= 0) nt_node_set_ref(nt, mm, "block", st->sblk);
+  if (st->sblk >= 0) nt_node_set_ref(nt, mm, "block", dsend_call_block(nt, st->sblk));
   if (nt_int(nt, id, "block_arg", 0)) nt_node_set_int(nt, mm, "block_arg", 1);
   nt_node_set_int(nt, mm, "dsend_mm", 1);
   nt_node_set_int(nt, mm, "dsend_mm_names", st->fwd_name ? 2 : st->computed || use_is_picked ? 3 : 1);
@@ -23387,6 +23408,62 @@ static void dsend_hoist_recv_and_finalize(Compiler *c, NodeTable *nt, const Dsen
   free(aw);
 }
 
+static int any_class_to_proc(Compiler *c);
+/* Whether converting some `&x` may run a to_proc of the program's */
+static int block_conversion_may_act(Compiler *c) {
+  return an_user_defines_method(c, "to_proc") || any_class_to_proc(c);
+}
+
+/* The block argument of a send by a run-time name, held ahead of the send:
+
+     recv.send(name, arg, &x)   ->   (__dsval_N = x; __dsblk_N = __dsval_N; recv.send(name, arg, &__dsblk_N))
+
+   with what acts in the receiver and the arguments held ahead of it, in order (fwd_hoist_callable). CRuby converts
+   `&x` once, after the arguments and before it looks the method up. The calls the send may make (its arms, their
+   Kernel functions, method_missing's) are built over the send's own operands, so none of them can make a conversion
+   that acts: it goes into the value of a write made here, before any call is, and every call reads what it gave
+   (dsend_held_write). A variable is read where the call stands unless its conversion may run the program's code, or
+   its type, which says so, is not known yet. */
+static int dsend_hold_block(Compiler *c, int id) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int blk = nt_call_block_arg(nt, id), ex = blk >= 0 ? nt_ref(nt, blk, "expression") : -1;
+  if (ex < 0 || dsend_reads(nt, ex, dsend_blk_prefix) || dsend_own_block(c, id, blk)) return 0;
+  NodeKind xk = nt_kind(nt, ex);
+  TyKind xt = infer_type(c, ex);
+  if (nt_is_lvar_or_ivar_read_kind(xk) && xt != TY_UNKNOWN && !block_conversion_may_act(c)) return 0;
+  if (xk == NK_SymbolNode || xk == NK_NilNode || xk == NK_LambdaNode ||
+      (xk == NK_CallNode && (xt == TY_PROC || xt == TY_METHOD))) return 0;
+  if (nt_safe_nav(nt, id) && nt_ref(nt, id, "receiver") >= 0) {
+    fwd_split_safe_nav(c, id);
+    return 1;
+  }
+  int base = nt->count, encl = c->nscope[id], *ahead = NULL, n = 0;
+  fwd_hoist_callable(c, id, blk, "__dsval", &ex, TY_UNKNOWN, 1, 1, &ahead, &n);
+  ahead = sp_xrealloc(ahead, sizeof(int) * (size_t)(n + 2));
+  char bn[128];
+  snprintf(bn, sizeof bn, "%s%s", dsend_blk_prefix, comp_node_tag(c, id));
+  scope_local_intern(comp_scope_of(c, id), bn);
+  ahead[n++] = ast_lvar_write(nt, bn, ex);
+  nt_node_set_ref(nt, blk, "expression", ast_lvar_read(nt, bn));
+  comp_stamp_new_scope(c, base, encl);
+  fwd_wrap_call(c, id, ahead, n);
+  free(ahead);
+  return 1;
+}
+/* See analyze_internal.h. */
+int dsend_held_write(Compiler *c, int id, int blk, int converted) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int ex = nt_ref(nt, blk, "expression");
+  if (ex < 0 || !dsend_reads(nt, ex, dsend_blk_prefix)) return DSEND_NOT_HELD;
+  if (!is_send_family(nt_str(nt, id, "name")) || nt_int(nt, id, "dyn_arm", 0)) return DSEND_HELD_ELSEWHERE;
+  const char *vn = nt_str(nt, ex, "name");
+  int seq = nt_parents(nt)[id], n = 0;
+  const int *st = seq >= 0 && nt_kind(nt, seq) == NK_StatementsNode ? nt_arr(nt, seq, "body", &n) : NULL;
+  if (n < 3 || st[n - 1] != id || nt_kind(nt, st[n - 2]) != NK_LocalVariableWriteNode ||
+      !sp_streq(nt_str(nt, st[n - 2], "name"), vn)) return DSEND_HELD_ELSEWHERE;
+  return converted ? st[n - 2] : st[n - 3];
+}
+
 static int desugar_dynamic_send_inner(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count, changed = 0;
@@ -23466,6 +23543,7 @@ static int desugar_dynamic_send_inner(Compiler *c) {
     if (!nt_int(nt, id, "dsend_first_type", 0) && (late || (st.computed && dsend_name_is_slice(c, argv[0]))))
       nt_node_set_int(nt, id, "dsend_first_type", 1 + (int)infer_type(c, recv));
     if (late) continue;
+    if (dsend_hold_block(c, id)) { changed = 1; continue; }
     st.fwd_name = !st.computed && st.splat_src < 0 && an_missing_name_param(c, argv[0]);
     dsend_mm_blocks_free(&mm_blocks);
     int inner = dtb_helper_of(c, id);
@@ -28154,6 +28232,17 @@ static int boxed_class_conversion(Compiler *c, int id, const char *vn, int conv)
   return fwd_if(nt, both, ast_stmts(nt, st, 2), ast_stmts(nt, &conv, 1));
 }
 
+/* Put the conversion conv of call id's block argument where it runs once: into the write a send holds its block in
+   (held), else into a temp ahead of the call */
+static int put_block_conversion(Compiler *c, int id, int blk, int held, const char *prefix, int conv, int base, TyKind ty) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  if (held < 0) return hoist_block_arg_temp(c, id, blk, prefix, conv, base, ty, 1);
+  nt_node_set_ref(nt, held, "value", conv);
+  comp_stamp_new_scope(c, base, c->nscope[id]);
+  lv_set_type(scope_local_intern(comp_scope_of(c, id), nt_str(nt, held, "name")), ty);
+  return 1;
+}
+
 int desugar_to_proc_block_arg(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = to_proc_gives_no_proc(c);
@@ -28167,6 +28256,13 @@ int desugar_to_proc_block_arg(Compiler *c) {
     if (blk < 0) continue;
     int ex = nt_ref(nt, blk, "expression");
     if (ex < 0) continue;
+    /* (a send's held block is converted in its write, once for every call the send may make) */
+    int held = dsend_held_write(c, id, blk, 1);
+    if (held == DSEND_HELD_ELSEWHERE) continue;
+    if (held >= 0) {
+      ex = nt_ref(nt, held, "value");
+      if (!dsend_reads(nt, ex, dsend_val_prefix)) continue;
+    }
     const char *exty = nt_type(nt, ex);
     NodeKind exk = nt_kind(nt, ex);
     if (!exty || exk == NK_SymbolNode) continue;  /* &:sym lowers separately */
@@ -28176,7 +28272,7 @@ int desugar_to_proc_block_arg(Compiler *c) {
        #to_proc: converted once, at run time, as CRuby converts `&x`
        (__blk_conv: a Proc, a Method, a Symbol or nil as it is, an object
        through its #to_proc). The held conversion is not converted again. */
-    if (ct == TY_POLY && (an_user_defines_method(c, "to_proc") || class_conv) &&
+    if (ct == TY_POLY && block_conversion_may_act(c) &&
         !(exk == NK_LocalVariableReadNode && nt_str(nt, ex, "name") &&
           strncmp(nt_str(nt, ex, "name"), "__tpconv_", 9) == 0)) {
       int base = nt->count;
@@ -28188,7 +28284,7 @@ int desugar_to_proc_block_arg(Compiler *c) {
         conv = boxed_class_conversion(c, id, nt_str(nt, ex, "name"), conv);
         if (conv < 0) continue;
       }
-      if (hoist_block_arg_temp(c, id, blk, "__tpconv", conv, base, TY_POLY, 1)) {
+      if (put_block_conversion(c, id, blk, held, "__tpconv", conv, base, TY_POLY)) {
         c->uses_blk_conv = 1;
         changed = 1;
       }
@@ -28246,7 +28342,7 @@ int desugar_to_proc_block_arg(Compiler *c) {
       val = fwd_if(nt, ast_call_args(nt, ast_lvar_read(nt, vn), "respond_to?", ask, 2),
                    ast_stmts(nt, &tpcall, 1), ast_stmts(nt, &no, 1));
     }
-    if (hoist_block_arg_temp(c, id, blk, "__tproc", val, base, TY_PROC, 1)) changed = 1;
+    if (put_block_conversion(c, id, blk, held, "__tproc", val, base, TY_PROC)) changed = 1;
   }
   free(calls);
   return changed;
@@ -29066,6 +29162,7 @@ static int fwd_hoist_temp(Compiler *c, int id, int k, int e, int *stm, int *ns) 
   nt_node_set_ref(nt, w, "value", e);
   nt_node_set_str(nt, r, "name", tn);
   scope_local_intern(comp_scope_of(c, id), tn);
+  cls_fact_same(c, r, e);   /* (the classes e may be, which the pass that settled them saw at e) */
   stm[(*ns)++] = w;
   return r;
 }

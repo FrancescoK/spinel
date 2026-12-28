@@ -1119,6 +1119,11 @@ int narrow_site_boxed_block_params(Compiler *c);
 /* Prefix call id with n statements. stm has room for the call at stm[n]. */
 void fwd_wrap_call(Compiler *c, int id, int *stm, int n);
 int desugar_to_proc_block_arg(Compiler *c);
+/* Call id's block argument blk, where a send by a run-time name holds it (dsend_hold_block): for the send itself the
+   write whose value a pass may rewrite, the operand's as the program wrote it or, with `converted`, the one the send's
+   calls read; DSEND_HELD_ELSEWHERE for a call the send may make, which converts nothing itself; else DSEND_NOT_HELD. */
+enum { DSEND_NOT_HELD = -1, DSEND_HELD_ELSEWHERE = -2 };
+int dsend_held_write(Compiler *c, int id, int blk, int converted);
 int desugar_proc_expr_block_arg(Compiler *c);
 int desugar_to_hash_splat(Compiler *c);
 int desugar_kernel_array_conv(Compiler *c);

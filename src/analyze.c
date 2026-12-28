@@ -49886,6 +49886,11 @@ static int splat_disp_new_call(Compiler *c, const SplatDispPlan *P, int copy_loc
   return cl;
 }
 
+/* The block an arm's call takes: a block argument of the arm's own, which a pass may rewrite for that call alone; a
+   written block is the one block, where the arms may share it */
+static int splat_disp_arm_block(NodeTable *nt, const SplatDispPlan *P, int own) {
+  return own || nt_kind(nt, P->blk) == NK_BlockArgumentNode ? nt_clone_subtree(nt, P->blk) : P->blk;
+}
 /* Build the fallback (else) arm for lengths outside lo..hi: either a kept
    splat call (variadic == 2) or the ArgumentError / NotImplementedError raise. */
 static int splat_disp_build_else_arm(Compiler *c, SplatDispPlan *P, const int *fargs) {
@@ -49910,7 +49915,7 @@ static int splat_disp_build_else_arm(Compiler *c, SplatDispPlan *P, const int *f
     }
     int arm = splat_disp_new_call(c, P, 0, 1);
     nt_node_set_ref(nt, arm, "arguments", ast_args(nt, args, P->argc));
-    nt_node_set_ref(nt, arm, "block", P->odyn ? (P->bxh >= 0 ? nt_clone_subtree(nt, P->blk) : P->blk) : -1);
+    nt_node_set_ref(nt, arm, "block", P->odyn && P->blk >= 0 ? splat_disp_arm_block(nt, P, 0) : -1);
     if (nt_int(nt, id, "tf_wait", 0) == 1 && nt_ref(nt, arm, "block") >= 0) nt_node_set_int(nt, arm, "tf_wait", 1);
     return arm;
   }
@@ -49988,9 +49993,9 @@ static int splat_disp_build_len_arm(Compiler *c, const SplatDispPlan *P, const i
   int cl = splat_disp_new_call(c, P, 1, 1);
   nt_node_set_ref(nt, cl, "block",
                   P->fwd_blk && !(P->del_blk && m != 1) ? nt_clone_subtree(nt, P->blk) :
-                  P->vob ? (m == 0 ? P->blk : P->vob_test && P->bxl ? nt_clone_subtree(nt, P->blk) : -1) :
+                  P->vob ? (m == 0 ? splat_disp_arm_block(nt, P, 0) : P->vob_test && P->bxl ? nt_clone_subtree(nt, P->blk) : -1) :
                   P->blk >= 0 && (m == 1 || P->odyn || P->dyn_blk || P->ctor >= 0) ?
-                  (P->bxh >= 0 || P->dyn_blk || P->ctor_convert ? nt_clone_subtree(nt, P->blk) : P->blk) : -1);
+                  splat_disp_arm_block(nt, P, P->dyn_blk || P->ctor_convert) : -1);
   if (nt_int(nt, id, "tf_wait", 0) == 1 && nt_ref(nt, cl, "block") >= 0) nt_node_set_int(nt, cl, "tf_wait", 1);
   nt_node_set_ref(nt, cl, "arguments", m > 0 ? ast_args(nt, args, m) : -1);
   if (m == 1 && nt_ref(nt, cl, "block") < 0 && !nt_int(nt, cl, "dyn_arm", 0) &&
@@ -53670,7 +53675,9 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
     /* a builtin that never calls its block (`a.push(7, &f)`, `h.store(k, v,
        &f)`) only checks the operand, which the call does on the value itself */
     if (k == NK_CallNode && psb_block_unused(c, id)) continue;
-    int ex = nt_ref(nt, ba, "expression");
+    int held = dsend_held_write(c, id, ba, 0);
+    if (held == DSEND_HELD_ELSEWHERE) continue;
+    int ex = held >= 0 ? nt_ref(nt, held, "value") : nt_ref(nt, ba, "expression");
     if (ex < 0) continue;
     /* a super's arguments run ahead of a block expression that acts: they
        are held in temps ahead of it (desugar_block_arg_order holds no
@@ -53827,20 +53834,27 @@ static int desugar_poly_symbol_block_arg(Compiler *c) {
       stm[ns++] = w2;
       passed = bn;
     }
+    lv_set_type(scope_local_intern(sc, vn), syms.n > 0 || syms.dyn ? TY_POLY : TY_SYMBOL);
+    if (syms.n > 0 || syms.dyn) lv_set_type(scope_local_intern(sc, bn), TY_POLY);
+    psb_syms_free(&syms);
+    changed = 1;
+    if (held >= 0) {   /* (a send's held block: its calls read what the write gives) */
+      stm[ns++] = psb_local(nt, "LocalVariableReadNode", passed);
+      nt_node_set_ref(nt, held, "value", ast_paren(nt, ast_stmts(nt, stm, ns)));
+      nt_node_set_int(nt, ba, "psb_done", 1);
+      comp_stamp_scope_from(c, first, id);
+      continue;
+    }
     nt_node_set_ref(nt, ba, "expression", psb_local(nt, "LocalVariableReadNode", passed));
     nt_node_set_int(nt, ba, "psb_done", 1);
     int nc = bo_shallow_copy(nt, id);
-    if (nc < 0) { psb_syms_free(&syms); continue; }
+    if (nc < 0) continue;
     stm[ns++] = nc;
     int stmts = ast_stmts(nt, stm, ns);
     /* the node keeps its id, line and file: the parentheses */
     nt_node_reset_keep_loc(nt, id, "ParenthesesNode");
     nt_node_set_ref(nt, id, "body", stmts);
     comp_stamp_scope_from(c, first, id);
-    lv_set_type(scope_local_intern(sc, vn), syms.n > 0 || syms.dyn ? TY_POLY : TY_SYMBOL);
-    if (syms.n > 0 || syms.dyn) lv_set_type(scope_local_intern(sc, bn), TY_POLY);
-    psb_syms_free(&syms);
-    changed = 1;
   }
   free(calls);
   return changed;
