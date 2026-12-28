@@ -45,7 +45,7 @@ static void lir_dump_place(const LirPlan *plan, int v, Buf *out) {
 static void lir_dump_term(const LirFunc *fn, const LirTerm *term, Buf *out) {
   static const char *const names[] = {
     [LIR_OPEN] = "open", [LIR_JUMP] = "jump", [LIR_BRANCH] = "branch", [LIR_RETURN] = "return",
-    [LIR_RETURN_VOID] = "return", [LIR_UNREACHABLE] = "unreachable",
+    [LIR_RETURN_VOID] = "return",
   };
   buf_printf(out, "    %s", names[term->kind]);
   if (term->value >= 0) lir_dump_values(&term->value, 1, out);
@@ -288,7 +288,6 @@ static void lir_print_end(LirPrinter *pr, int b) {
       buf_puts(out, ";\n");
       return;
     case LIR_RETURN_VOID: buf_puts(out, "    return;\n"); return;
-    case LIR_UNREACHABLE: buf_puts(out, "    SP_UNREACHABLE();\n"); return;
     case LIR_OPEN: return;
     case LIR_BRANCH: {
       int flip = lir_leaves_on_false(term, b);
@@ -328,9 +327,6 @@ static void lir_find_labels(LirPrinter *pr) {
 static const char *lir_zero(int type) {
   return type == LIR_INT ? "0" : type == LIR_FLOAT ? "0.0" : type == LIR_BOOL ? "false" : "NULL";
 }
-static int lir_holder_type(const LirPrinter *pr, int h) {
-  return h < pr->fn->nlocals ? pr->fn->locals[h].type : pr->plan->home_types[h - pr->fn->nlocals];
-}
 /* Every C local is declared ahead of the steps, so that no goto passes a
    declaration, and holds nil or zero from there. Those the frame names get
    it where the frame is set up, before which nothing reads them: they stay
@@ -338,7 +334,7 @@ static int lir_holder_type(const LirPrinter *pr, int h) {
 static void lir_print_declarations(LirPrinter *pr) {
   const LirFunc *fn = pr->fn;
   for (int h = 0; h < fn->nlocals + pr->plan->nhomes; h++) {
-    int type = lir_holder_type(pr, h);
+    int type = lir_holder_type(pr->fn, pr->plan, h);
     if (h < fn->nlocals && fn->locals[h].is_param) continue;
     buf_printf(pr->out, "    %s ", fn->types[type].c_name);
     lir_print_name(pr, h);

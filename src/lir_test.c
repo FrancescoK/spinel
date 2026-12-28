@@ -103,7 +103,7 @@ static const char *lir_misuse_builder(LirFunc *fn, int which) {
   int b = lir_block(fn, NULL, 0), v = lir_const_int(fn, b, 1, -1);
   switch (which) {
     case 0: lir_return_void(fn, b, -1); lir_poll(fn, b, "sp_poll()", -1); return "a step is put after the end of its block";
-    case 1: lir_return_void(fn, b, -1); lir_unreachable(fn, b, -1); return "a step is put after the end of its block";
+    case 1: lir_return_void(fn, b, -1); lir_return_void(fn, b, -1); return "a step is put after the end of its block";
     case 2: lir_poll(fn, b + 1, "sp_poll()", -1); return "a step is put in a block that does not exist";
     case 3: lir_local(fn, LIR_VOID, "lv_x", 0); return "a type is not one of the method's";
     case 4: lir_set_ret_type(fn, LIR_NO_TYPE); return "a type is not one of the method's";
@@ -548,6 +548,68 @@ static void lir_test_cold_frame(LirTally *t) {
     lir_func_free(fn);
   }
 }
+/* A collection ahead of a frame empties nothing the frame's block, or one
+   after it, writes, though a collection follows the write:
+     b0  make(1), flag ? b1 : b3
+     b1  the write of `kept`, make(1), flag ? b2 : b3
+     b2  return kept
+     b3  return nil
+   `kept` is a step's value, a parameter of a block b1 jumps to, or a local
+   read before it is written, which the frame has cleared. */
+static void lir_test_late_frame(LirTally *t) {
+  static const char *const forms[] = { "a step's value after a late frame", "a parameter after a late frame", "a local a late frame clears" };
+  for (int form = 0; form < 3; form++) {
+    LirFunc *fn = lir_new_method();
+    int flag = lir_local(fn, LIR_BOOL, "lv_flag", 1), loc = lir_local(fn, POINTER, "lv_loc", 0);
+    int make = lir_callee(fn, "sp_make", POINTER, (int[]){ LIR_INT }, 1, 0);
+    for (int b = 0; b < 4; b++) lir_block(fn, NULL, 0);
+    int one = lir_const_int(fn, 0, 1, -1);
+    lir_call(fn, 0, make, &one, 1, -1);
+    lir_branch(fn, 0, lir_load(fn, 0, flag, -1), 1, 3, -1);
+    int at = 1, kept = -1;
+    one = lir_const_int(fn, 1, 1, -1);
+    if (form == 2) kept = lir_load(fn, 1, loc, -1);
+    else kept = lir_call(fn, 1, make, &one, 1, -1);
+    if (form == 1) {
+      int type = POINTER;
+      at = lir_block(fn, &type, 1);
+      lir_jump(fn, 1, at, &kept, 1);
+      kept = fn->blocks[at].first_param;
+      one = lir_const_int(fn, at, 1, -1);
+    }
+    int again = lir_call(fn, at, make, &one, 1, -1);
+    if (form == 2) lir_store(fn, at, loc, again, -1);
+    lir_branch(fn, at, lir_load(fn, at, flag, -1), 2, 3, -1);
+    lir_return(fn, 2, kept, -1);
+    lir_return(fn, 3, lir_const_nil(fn, 3, POINTER, -1), -1);
+    lir_expect(t, forms[form], lir_verify(fn), NULL);
+    LirPlan *plan = lir_plan(fn);
+    lir_expect(t, forms[form], lir_check_plan(fn, plan), NULL);
+    lir_expect(t, forms[form], plan->nframe && plan->frame_block == 1 ? "late" : "not late", "late");
+    lir_plan_free(plan);
+    lir_func_free(fn);
+  }
+}
+/* A local the frame clears is not read ahead of it. */
+static void lir_test_read_before_frame(LirTally *t) {
+  LirFunc *fn = lir_new_method();
+  int loc = lir_local(fn, POINTER, "lv_loc", 0);
+  int make = lir_callee(fn, "sp_make", POINTER, (int[]){ LIR_INT }, 1, 0);
+  for (int b = 0; b < 3; b++) lir_block(fn, NULL, 0);
+  lir_branch(fn, 0, lir_is_nil(fn, 0, lir_load(fn, 0, loc, -1), -1), 1, 2, -1);
+  int one = lir_const_int(fn, 1, 1, -1);
+  lir_store(fn, 1, loc, lir_call(fn, 1, make, &one, 1, -1), -1);
+  lir_call(fn, 1, make, &one, 1, -1);
+  lir_return(fn, 1, lir_load(fn, 1, loc, -1), -1);
+  lir_return(fn, 2, lir_const_nil(fn, 2, POINTER, -1), -1);
+  lir_expect(t, "a read ahead of the frame", lir_verify(fn), NULL);
+  LirPlan *plan = lir_plan(fn);
+  lir_expect(t, "a read ahead of the frame", lir_check_plan(fn, plan), NULL);
+  plan->frame_block = 1;
+  lir_expect(t, "a frame set up after a read", lir_check_plan(fn, plan), "a C local the frame clears is read before it is set up");
+  lir_plan_free(plan);
+  lir_func_free(fn);
+}
 /* An expression is cut where it would nest too deep. */
 static void lir_test_nesting(LirTally *t) {
   LirFunc *fn = lir_func_new("deep");
@@ -744,7 +806,7 @@ static void lir_test_spelling(LirTally *t) {
   for (int op = LIR_EQ; op <= LIR_GE; op++)
     lir_store(fn, 0, b, lir_binop(fn, 0, (LirBinop)op, lir_load(fn, 0, i, -1), lir_const_int(fn, 0, 0, -1), -1), -1);
   lir_store(fn, 0, b, lir_binop(fn, 0, LIR_NE, lir_load(fn, 0, b, -1), lir_const_bool(fn, 0, 0, -1), -1), -1);
-  lir_unreachable(fn, 0, -1);
+  lir_return_void(fn, 0, -1);
   lir_expect_c(t, "how operators and constants are spelled", fn, NULL,
     " {\n"
     "    sp_int _lt0 = 0;\n"
@@ -787,7 +849,7 @@ static void lir_test_spelling(LirTally *t) {
     "    lv_b = (lv_i > 0LL);\n"
     "    lv_b = (lv_i >= 0LL);\n"
     "    lv_b = (lv_b != false);\n"
-    "    SP_UNREACHABLE();\n"
+    "    return;\n"
     "}\n");
   lir_func_free(fn);
 }
@@ -805,6 +867,8 @@ int lir_self_test(void) {
   lir_test_plans(&t);
   lir_test_loop_root(&t);
   lir_test_cold_frame(&t);
+  lir_test_late_frame(&t);
+  lir_test_read_before_frame(&t);
   lir_test_nesting(&t);
   lir_test_broken_plans(&t);
   lir_test_print(&t);

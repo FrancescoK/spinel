@@ -13082,12 +13082,15 @@ static int while_in_region(Compiler *c, int id) {
   hc_region_free(&r);
   return ok;
 }
+int while_pass_polls(Compiler *c, int id, int nest) {
+  return loop_pass_polls(c, nt_ref(c->nt, id, "statements"), !while_counted(c, id), nest + 1);
+}
 WhilePolls while_polls(Compiler *c, int id, int nest) {
   if (poll_in_pure(c, id)) return WHILE_PASSES;
   int pure = poll_pure_loop(c, id), sees = pure && loop_rescue_sees_interrupt(c, id);
   if (pure && !sees) return WHILE_REGION;
   if (poll_chunk_loop(c, id) && (sees || nest == 0 || !while_counted(c, id))) return WHILE_RUNS;
-  return loop_pass_polls(c, nt_ref(c->nt, id, "statements"), !while_counted(c, id), nest + 1) &&
+  return while_pass_polls(c, id, nest) &&
          !nt_loop_post(c->nt, id) && while_run_step(c, id) && while_in_region(c, id) ? WHILE_STEPS : WHILE_PASSES;
 }
 static void emit_while(Compiler *c, int id, Buf *b, int indent, int is_until) {
