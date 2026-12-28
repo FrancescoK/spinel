@@ -506,6 +506,48 @@ static void lir_test_loop_root(LirTally *t) {
     lir_func_free(fn);
   }
 }
+/* A frame that only one arm needs is set up there, ahead of a loop in it:
+     b0  flag ? b1 : b4
+     b1  jump b2
+     b2  flag ? b3 : b4
+     b3  a = make(1), b = make(1), r = pick(a, b), jump b2
+     b4  return node
+   With `early`, a pointer is kept over a collection in b0 as well. */
+static void lir_test_cold_frame(LirTally *t) {
+  for (int early = 0; early < 2; early++) {
+    LirFunc *fn = lir_new_method();
+    int node = lir_local(fn, POINTER, "lv_node", 1), flag = lir_local(fn, LIR_BOOL, "lv_flag", 1);
+    int make = lir_callee(fn, "sp_make", POINTER, (int[]){ LIR_INT }, 1, 0);
+    int pick = lir_callee(fn, "sp_pick", POINTER, (int[]){ POINTER, POINTER }, 2, 0);
+    for (int b = 0; b < 5; b++) lir_block(fn, NULL, 0);
+    if (early) lir_poll(fn, 0, "sp_poll()", -1);
+    lir_branch(fn, 0, lir_load(fn, 0, flag, -1), 1, 4, -1);
+    lir_jump(fn, 1, 2, NULL, 0);
+    lir_branch(fn, 2, lir_load(fn, 2, flag, -1), 3, 4, -1);
+    int one = lir_const_int(fn, 3, 1, -1);
+    int a = lir_call(fn, 3, make, &one, 1, -1), b = lir_call(fn, 3, make, &one, 1, -1);
+    lir_call(fn, 3, pick, (int[]){ a, b }, 2, -1);
+    lir_jump(fn, 3, 2, NULL, 0);
+    if (early) lir_return(fn, 4, lir_load(fn, 4, node, -1), -1);
+    else lir_return(fn, 4, lir_const_nil(fn, 4, POINTER, -1), -1);
+    lir_expect(t, "a frame in an arm", lir_verify(fn), NULL);
+    LirPlan *plan = lir_plan(fn);
+    lir_expect(t, "a frame in an arm", lir_check_plan(fn, plan), NULL);
+    lir_expect(t, "where the frame is set up", plan->frame_block == (early ? 0 : 1) ? "there" : "elsewhere", "there");
+    plan->frame_block = 3;
+    lir_expect(t, "a frame set up in a loop", lir_check_plan(fn, plan), "the frame is set up in a loop");
+    plan->frame_block = 4;
+    lir_expect(t, "a frame set up too late", lir_check_plan(fn, plan), "a C local the frame names is written before it is set up");
+    plan->frame_block = 5;
+    lir_expect(t, "a frame set up nowhere", lir_check_plan(fn, plan), "the frame is set up in a block that does not exist");
+    if (early) {
+      plan->frame_block = 1;
+      lir_expect(t, "a frame an arm goes round", lir_check_plan(fn, plan), "the frame names a parameter after a collection");
+    }
+    lir_plan_free(plan);
+    lir_func_free(fn);
+  }
+}
 /* An expression is cut where it would nest too deep. */
 static void lir_test_nesting(LirTally *t) {
   LirFunc *fn = lir_func_new("deep");
@@ -597,13 +639,16 @@ static void lir_test_print(LirTally *t) {
   lir_expect_c(t, "the C of a loop", fn, lir_note_line,
     " {\n"
     "    SP_GC_SAVE();\n"
-    "    struct { sp_gc_frame_hdr h; void **p[1]; } _gcf = {{0, 1}}; SP_GC_ROOT_FRAME(_gcf);\n"
+    "    struct { sp_gc_frame_hdr h; void **p[1]; } _gcf;\n"
     "    sp_float lv_half = 0.0;\n"
     "    sp_Node * _lt0 = NULL;\n"
     "    sp_int _lt1 = 0;\n"
-    "    sp_Node * _lt2 = NULL;\n"
+    "    sp_Node * _lt2;\n"
     "    sp_int _lt3 = 0;\n"
+    "    _gcf.h = (sp_gc_frame_hdr){0, 1};\n"
+    "    _lt2 = NULL;\n"
     "    _gcf.p[0] = SP_GC_ENTRY_PTR(_lt2);\n"
+    "    SP_GC_ROOT_FRAME(_gcf);\n"
     "#1\n"
     "    _lt0 = lv_node;\n"
     "    _lt2 = _lt0;\n"
@@ -759,6 +804,7 @@ int lir_self_test(void) {
   lir_test_order(&t);
   lir_test_plans(&t);
   lir_test_loop_root(&t);
+  lir_test_cold_frame(&t);
   lir_test_nesting(&t);
   lir_test_broken_plans(&t);
   lir_test_print(&t);

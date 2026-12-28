@@ -250,8 +250,9 @@ typedef struct {
   int *home;                 /* by value: the C local a LIR_HELD one is kept in, else -1 */
   int *home_types;           /* by C local */
   int nhomes;
-  int *frame;                /* what the root frame, set up at the method's start, names: a local by its number, a C local past the locals' */
+  int *frame;                /* what the root frame names: a local by its number, a C local past the locals' */
   int nframe;
+  int frame_block;           /* the block that sets the frame up as it starts; every read the frame serves comes after */
 } LirPlan;
 /* Where the values of a method lir_verify passed are kept, and which locals
    and values the collector has to be told of. */

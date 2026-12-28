@@ -63,7 +63,9 @@ void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out) {
   for (int i = 0; i < fn->nlocals; i++)
     buf_printf(out, "  %s %s: %s\n", fn->locals[i].is_param ? "param" : "local", fn->locals[i].c_name, lir_type_text(fn, fn->locals[i].type));
   if (plan && plan->nframe) {
-    buf_puts(out, "  frame:");
+    buf_puts(out, "  frame");
+    if (plan->frame_block) buf_printf(out, " in b%d", plan->frame_block);
+    buf_puts(out, ":");
     for (int i = 0; i < plan->nframe; i++) {
       if (plan->frame[i] < fn->nlocals) buf_printf(out, " %s", fn->locals[plan->frame[i]].c_name);
       else buf_printf(out, " _lt%d", plan->frame[i] - fn->nlocals);
@@ -103,6 +105,7 @@ typedef struct {
   Buf *out;
   const LirStep **step_of;   /* by value: the step that defines it, NULL for a parameter */
   unsigned char *labelled;   /* by block: a goto names it */
+  unsigned char *framed;     /* by holder: the frame names it, and clears it where it is set up */
   int *source;               /* by C local: the one an edge's copies still have to fill it from, or -1 */
   int *readers;              /* by C local: how many of those copies read it */
   int *work;
@@ -325,26 +328,38 @@ static void lir_find_labels(LirPrinter *pr) {
 static const char *lir_zero(int type) {
   return type == LIR_INT ? "0" : type == LIR_FLOAT ? "0.0" : type == LIR_BOOL ? "false" : "NULL";
 }
+static int lir_holder_type(const LirPrinter *pr, int h) {
+  return h < pr->fn->nlocals ? pr->fn->locals[h].type : pr->plan->home_types[h - pr->fn->nlocals];
+}
 /* Every C local is declared ahead of the steps, so that no goto passes a
-   declaration, and holds nil or zero from there, as the frame may be read
-   before the first write. */
+   declaration, and holds nil or zero from there. Those the frame names get
+   it where the frame is set up, before which nothing reads them: they stay
+   in memory, and a way round the frame would pay for the write. */
 static void lir_print_declarations(LirPrinter *pr) {
   const LirFunc *fn = pr->fn;
   for (int h = 0; h < fn->nlocals + pr->plan->nhomes; h++) {
-    int type = h < fn->nlocals ? fn->locals[h].type : pr->plan->home_types[h - fn->nlocals];
+    int type = lir_holder_type(pr, h);
     if (h < fn->nlocals && fn->locals[h].is_param) continue;
     buf_printf(pr->out, "    %s ", fn->types[type].c_name);
     lir_print_name(pr, h);
-    buf_printf(pr->out, " = %s;\n", lir_zero(type));
+    if (pr->framed[h]) buf_puts(pr->out, ";\n");
+    else buf_printf(pr->out, " = %s;\n", lir_zero(type));
   }
 }
 static void lir_print_frame(LirPrinter *pr) {
   const LirPlan *plan = pr->plan;
+  buf_printf(pr->out, "    _gcf.h = (sp_gc_frame_hdr){0, %d};\n", plan->nframe);
   for (int i = 0; i < plan->nframe; i++) {
+    if (pr->framed[plan->frame[i]]) {
+      buf_puts(pr->out, "    ");
+      lir_print_name(pr, plan->frame[i]);
+      buf_puts(pr->out, " = NULL;\n");
+    }
     buf_printf(pr->out, "    _gcf.p[%d] = SP_GC_ENTRY_PTR(", i);
     lir_print_name(pr, plan->frame[i]);
     buf_puts(pr->out, ");\n");
   }
+  buf_puts(pr->out, "    SP_GC_ROOT_FRAME(_gcf);\n");
 }
 const char *lir_print(const LirFunc *fn, const LirPlan *plan, LirLineFn *line, void *context, Buf *out) {
   size_t nhomes = (size_t)plan->nhomes + 1;
@@ -358,20 +373,25 @@ const char *lir_print(const LirFunc *fn, const LirPlan *plan, LirLineFn *line, v
   for (int b = 0; b < fn->nblocks; b++)
     for (int i = 0; i < fn->blocks[b].nsteps; i++)
       if (fn->blocks[b].steps[i].value >= 0) pr.step_of[fn->blocks[b].steps[i].value] = &fn->blocks[b].steps[i];
+  pr.framed = sp_xcalloc((size_t)fn->nlocals + nhomes, 1);
+  for (int i = 0; i < plan->nframe; i++) {
+    int h = plan->frame[i];
+    pr.framed[h] = h >= fn->nlocals || !fn->locals[h].is_param;
+  }
   lir_find_labels(&pr);
   buf_puts(out, " {\n");
   if (plan->nframe) {
     buf_puts(out, "    SP_GC_SAVE();\n");
-    buf_printf(out, "    struct { sp_gc_frame_hdr h; void **p[%d]; } _gcf = {{0, %d}}; SP_GC_ROOT_FRAME(_gcf);\n", plan->nframe, plan->nframe);
+    buf_printf(out, "    struct { sp_gc_frame_hdr h; void **p[%d]; } _gcf;\n", plan->nframe);
   }
   lir_print_declarations(&pr);
   for (int b = 0; b < fn->nblocks; b++) {
     if (pr.labelled[b]) buf_printf(out, "  _lb%d:;\n", b);
-    if (b == 0) lir_print_frame(&pr);
+    if (plan->nframe && b == plan->frame_block) lir_print_frame(&pr);
     for (int i = 0; i < fn->blocks[b].nsteps; i++) lir_print_step(&pr, &fn->blocks[b].steps[i]);
     lir_print_end(&pr, b);
   }
   buf_puts(out, "}\n");
-  free(pr.step_of); free(pr.labelled); free(pr.source); free(pr.readers); free(pr.work);
+  free(pr.step_of); free(pr.framed); free(pr.labelled); free(pr.source); free(pr.readers); free(pr.work);
   return pr.err;
 }
