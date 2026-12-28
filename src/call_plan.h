@@ -3373,6 +3373,21 @@ typedef struct {
 /* Does call `id` reach one (*out)? iec and emc are the classes the emitter
    evaluates the call on (an instance_eval'd block's, a copied method's), or -1. */
 int cplan_bare_top_def(Compiler *c, int id, int iec, int emc, CplanBareTop *out);
+/* Does call `id` run its method with no test ahead of it: none of the method's
+   visibility, of whether the name is there yet, or of the receiver's class,
+   and is it no call the compiler refuses? */
+int cplan_call_unguarded(Compiler *c, int id);
+/* Does the program leave the method `name` of Integer, Float, true, false and
+   nil as it is: nothing of it defines, binds or undefines one (nor `==`, which
+   `!=` asks), and it has no method_missing? */
+int cplan_scalar_name_kept(Compiler *c, const char *name);
+/* Is call `id` arithmetic (`+ - * / %` and `-@`) or a comparison that runs the
+   builtin operator on plain Integers, Floats and booleans, no value of which
+   can be nil? */
+int cplan_scalar_operator(Compiler *c, int id);
+/* Is call `id` a `nil?` or a `!` every object answers by whether it is nil, or
+   nil or false? */
+int cplan_object_test(Compiler *c, int id);
 /* Does a bare call of `snm` inside singleton class body `sclass_node` reach a
    program method (top-level def, Object/Kernel/Module/Class/BasicObject
    reopening or mixin, or singleton def/extend/define_singleton_method inside
