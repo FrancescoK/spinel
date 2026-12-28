@@ -271,6 +271,13 @@ const char *lir_print(const LirFunc *fn, const LirPlan *plan, LirLineFn *line, v
 /* The method for a reader, with where each value is kept if there is a plan. */
 void lir_dump(const LirFunc *fn, const LirPlan *plan, Buf *out);
 
+/* ---- a method of the program (src/lir_lower.c) ----
+   Write method s's C function, signature and all, through steps, where they
+   hold all of it. Answers 0, having written nothing, where they do not.
+   in_root_context: the method takes the root stack from its caller if it has
+   a frame. */
+int lir_emit_method(Compiler *c, Scope *s, int in_root_context, Buf *out);
+
 /* --check-lir: the checks above, against methods built to pass them and
    to fail them (src/lir_test.c). Answers how many went wrong. */
 int lir_self_test(void);

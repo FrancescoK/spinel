@@ -707,6 +707,9 @@ static void usage(void) {
     "              the program, and exit (debug)\n"
     "  --check-value-pos  Check the value-position iterator's limits and exit (debug)\n"
     "  --check-value-origin  Check the value-origin memoization and DAG invariants and exit (debug)\n"
+    "  --lir       Write simple methods through typed steps in basic blocks (src/lir.h),\n"
+    "              the rest as without it (experimental)\n"
+    "  --dump-lir  --lir, and print the steps of each method, or why it has none (debug)\n"
     "  --check-lir  Run the self-tests of the typed steps a method is printed from (src/lir.h)\n"
     "              and exit (debug)\n"
     "  --dump-implied-calls  Print the methods CRuby calls for each node of the program\n"
@@ -1732,6 +1735,8 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     /* keep the per-root registration (one cleanup-attribute root per local)
        instead of the per-function root frame: the same bisecting hatch. */
     else if (sp_streq(a, "--no-root-frame")) { g_no_root_frame = 1; i++; }
+    else if (sp_streq(a, "--lir")) { g_opt_lir = 1; i++; }
+    else if (sp_streq(a, "--dump-lir")) { g_opt_lir = g_lir_dump = 1; i++; }
     else if (sp_streq(a, "--force")) { g_force_overwrite = 1; i++; }
     else if (sp_streq(a, "--inline-hot"))    { g_inline_hot = 1; i++; }
     /* Compile without forcing the small leaf methods inline: a smaller binary

@@ -23,6 +23,8 @@ int builtin_ops_arity_check(void);
 
 /* Driver-configured codegen knobs (codegen.c / codegen_util.c) */
 extern int g_no_root_elision;
+extern int g_opt_lir;        /* --lir: write a method through typed steps where they hold it (lir.h) */
+extern int g_lir_dump;       /* --dump-lir: ...and its steps, or why it has none, to stderr */
 extern int g_no_root_frame;
 extern int g_opt_level;
 /* RUBY_DESCRIPTION for the compiled program, in the `ruby -v` shape:
