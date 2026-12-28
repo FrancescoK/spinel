@@ -1404,7 +1404,7 @@ static int an_program_has_struct(Compiler *c) {
 }
 
 /* See call_plan.h. */
-int an_poly_scan_block_builtin(Compiler *c, int id) {
+int an_poly_str_block_builtin(Compiler *c, int id) {
   const char *nm = id >= 0 ? nt_str(c->nt, id, "name") : NULL;
   if (!nm) return 0;
   if (!an_user_defines_or_reads(c, nm)) return 1;

@@ -32069,12 +32069,17 @@ static int fwd_yield_arity_and_types(Compiler *c, NodeTable *nt, int id, int blk
     return 1;
   }
   if (sp_streq(name, "match")) {
-    int md_recv = rt == TY_POLY && cls_fact_may_hold_builtin(c, recv, CORE_MATCHDATA);
-    if ((rt == TY_STRING || ty_is_strsub(c, rt) ||
-         (rt == TY_REGEX && !cplan_builtin_reopened_defines(c, name)) ||
-         (rt == TY_POLY && !cplan_builtin_reopened_defines(c, name) && !an_user_defines_or_reads(c, name))) &&
-        !recv_may_reach_program_method(c, id, rt, name)) {
-      pty[0] = md_recv ? TY_POLY : TY_MATCHDATA;
+    int builtin;
+    if (rt == TY_POLY)
+      /* (the emitter's own question of a boxed match. The candidates may still grow in the optimistic rounds) */
+      builtin = !cplan_builtin_reopened_defines(c, name) && an_poly_str_block_builtin(c, id) &&
+                !(g_infer_optimistic && program_defines_method_named(c, name));
+    else
+      builtin = (rt == TY_STRING || ty_is_strsub(c, rt) ||
+                 (rt == TY_REGEX && !cplan_builtin_reopened_defines(c, name))) &&
+                !recv_may_reach_program_method(c, id, rt, name);
+    if (builtin) {
+      pty[0] = rt == TY_POLY && cls_fact_may_hold_builtin(c, recv, CORE_MATCHDATA) ? TY_POLY : TY_MATCHDATA;
       return 1;
     }
   }

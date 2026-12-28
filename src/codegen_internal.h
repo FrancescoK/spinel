@@ -3082,6 +3082,10 @@ void emit_block_arg_check_staged(Compiler *c, int id, Buf *b);   /* codegen_call
    arguments: its conversion (a to_proc, the TypeError) as statements into b, ahead of the call, where the operand
    only reads or the arguments run nothing; 0 where both act. Nothing for one checked ahead already
    (emit_call_non_proc_block). */
+/* Hold the `&` argument `block` of a call as a rooted Proc temp inside the
+   call's expression, and answer the temp. An inlined body can resolve it to a
+   literal, a real proc parameter or no block at all (a NULL temp). */
+int emit_block_proc_temp(Compiler *c, int block, Buf *b);   /* codegen_call.c */
 int emit_ignored_block_arg(Compiler *c, int id, Buf *b);   /* codegen_call.c */
 void emit_block_given_test(Compiler *c, int id, Buf *b);   /* block_given?'s answer as a C condition (codegen_call_kernel.c) */
 int an_empty_container_kind(Compiler *c, int b);

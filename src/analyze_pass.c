@@ -37114,7 +37114,7 @@ static TyKind ibp_iter_elem_type(Compiler *c, const NodeTable *nt, int id, int b
     return TY_STRING;
   if (rt == TY_STRING && (sp_streq(name, "each_byte") || sp_streq(name, "bytes") || sp_streq(name, "codepoints")))
     return TY_INT;
-  if (rt == TY_POLY && is_scan_name(name) && an_poly_scan_block_builtin(c, id)) return TY_POLY;
+  if (rt == TY_POLY && is_scan_name(name) && an_poly_str_block_builtin(c, id)) return TY_POLY;
   if (rt == TY_STRING && sp_streq(name, "scan")) {
     TyKind scan_pt = scan_block_param_type(c, id);
     if (scan_pt == TY_POLY_ARRAY && block_param_name(c, block, 1)) {

@@ -464,6 +464,17 @@ int emit_call_regexp_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
 static void emit_match_block_tail(Compiler *c, int id, int tm, int tr2, Buf *b) {
   const NodeTable *nt = c->nt;
   int mblk = nt_ref(nt, id, "block");
+  /* (an `&` no forward made a literal block of: its callable is run, or the MatchData answered where it is nil) */
+  if (nt_kind(nt, mblk) == NK_BlockArgumentNode) {
+    char md[32]; snprintf(md, sizeof md, "_t%d", tm);
+    Buf box = {0};
+    emit_boxed_text(c, TY_MATCHDATA, md, &box);
+    buf_printf(b, "); SP_GC_ROOT(_t%d); ", tm);
+    int tp = emit_block_proc_temp(c, mblk, b);
+    buf_printf(b, "_t%d && _t%d ? sp_penum_call1(_t%d, %s) : %s; })", tm, tp, tp, box.p, box.p);
+    free(box.p);
+    return;
+  }
   int mbody = nt_ref(nt, mblk, "body");
   int mbn = 0; const int *mbb = mbody >= 0 ? nt_arr(nt, mbody, "body", &mbn) : NULL;
   buf_printf(b, "); sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d); if (_t%d) { ",
@@ -825,7 +836,6 @@ static int emit_str_lit_match_arms(Compiler *c, int id, const NodeTable *nt, con
       if (rpoly && cplan_boxed_own_arm(c, name, argc)) return -1;
       int mblk = nt_ref(nt, id, "block");
       if (mblk >= 0) {
-        if (nt_kind(nt, mblk) != NK_BlockNode) return -1;
         int tm = ++g_tmp, tr2 = ++g_tmp;
         buf_printf(b, "({ sp_MatchData *_t%d = (", tm);
         emit_string_matchdata_multi(c, recv, rt, re_pat_name(are), NULL, argc, argv, b);
@@ -893,7 +903,6 @@ static int emit_re_lit_match_recv_arm(Compiler *c, int id, const NodeTable *nt,
   if (rre < 0) return 0;
   int mblk = nt_ref(nt, id, "block");
   if (mblk >= 0) {
-    if (nt_kind(nt, mblk) != NK_BlockNode) return 0;
     /* /re/.match(str[, pos]) { |m| body } (#3642). */
     int tm = ++g_tmp, tr2 = ++g_tmp;
     buf_printf(b, "({ sp_MatchData *_t%d = (", tm);
@@ -922,7 +931,7 @@ static int emit_re_dyn_arg_arms(Compiler *c, int id, const NodeTable *nt, const 
 
   size_t pre_mark = g_pre->len;
   int mblk = nt_ref(nt, id, "block");
-  int dyn_block_match = mop == MOP_MATCH && mblk >= 0 && nt_kind(nt, mblk) == NK_BlockNode && !ty_is_numeric(rt);
+  int dyn_block_match = mop == MOP_MATCH && mblk >= 0 && !ty_is_numeric(rt);
   int position_call = (argc == 2 && mop == MOP_MATCH_P &&
                        (rt == TY_STRING || rt == TY_SYMBOL || rt == TY_POLY || rt == TY_UNKNOWN || rt == TY_REGEX)) ||
                       (mop == MOP_MATCH && !ty_is_numeric(rt) &&
@@ -994,7 +1003,6 @@ static int emit_re_dyn_arg_arms(Compiler *c, int id, const NodeTable *nt, const 
       break;
     case MOP_MATCH:
       if (mblk >= 0) {
-        if (nt_kind(nt, mblk) != NK_BlockNode) break;
         int tm = ++g_tmp, tr2 = ++g_tmp;
         buf_printf(b, "({ sp_MatchData *_t%d = (", tm);
         emit_string_matchdata_multi(c, recv, rt, rp.p, position_call ? &pattern_setup : NULL, argc, argv, b);
@@ -1082,7 +1090,6 @@ static int emit_re_dyn_recv_arms(Compiler *c, int id, const NodeTable *nt,
   case MOP_MATCH:
     if (argc >= 1 && nt_ref(nt, id, "block") >= 0) {
       int mblk = nt_ref(nt, id, "block");
-      if (nt_kind(nt, mblk) != NK_BlockNode) break;
       int tm = ++g_tmp, tr2 = ++g_tmp;
       buf_printf(b, "({ sp_MatchData *_t%d = (", tm);
       emit_re_recv_matchdata(c, rp.p, argc, argv, a0, b);
