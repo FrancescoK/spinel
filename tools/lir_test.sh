@@ -2,7 +2,8 @@
 # The programs of test/lir, compiled with --lir: each prints what CRuby does
 # (its .expected) in both overflow modes and with a collection at nearly
 # every allocation, and the methods its .steps names, no others, are the ones
-# written through typed steps. UPDATE=1 writes the .steps anew.
+# written through typed steps, each a decision of its own (src/decide.c) that a
+# list without it takes back. UPDATE=1 writes the .steps anew.
 cd "$(dirname "$0")/.." || exit 1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/spinel-lir.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
@@ -16,6 +17,11 @@ for rb in test/lir/*.rb; do
   grep -vxF -f "$tmp/refused" "$tmp/all" | sort > "$tmp/steps"
   [ -n "$UPDATE" ] && cp "$tmp/steps" "$base.steps"
   diff "$base.steps" "$tmp/steps" || fail "$rb: other methods go through steps"
+  bin/spinel --lir --decisions-log="$tmp/log.keys" -c "$rb" -o "$tmp/p.c" > "$tmp/log" 2>&1 || fail "$rb: no C with a log"
+  sed -n 's/^typed-steps@#//p' "$tmp/log.keys" | sort | diff "$base.steps" - || fail "$rb: the log names other methods"
+  : > "$tmp/none"
+  bin/spinel --dump-lir --decisions="$tmp/none" "$rb" -o "$tmp/p" > "$tmp/dump" 2>&1 && "$tmp/p" 2>&1 | diff "$rb.expected" - || fail "$rb, every decision denied"
+  [ "$(grep -c ': refused: ' "$tmp/dump")" = "$(wc -l < "$tmp/all" | tr -d ' ')" ] || fail "$rb: a denied method went through steps"
   for mode in raise wrap; do
     bin/spinel --lir --int-overflow=$mode "$rb" -o "$tmp/p" > "$tmp/log" 2>&1 || { cat "$tmp/log"; fail "$rb $mode: does not build"; continue; }
     "$tmp/p" 2>&1 | diff "$rb.expected" - || fail "$rb $mode"

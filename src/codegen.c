@@ -7049,7 +7049,7 @@ static void fi_build(Compiler *c) {
    class or a renamed top-level method spells differently. Class is the name
    the compiler knows the class by: its last constant, or the whole path
    joined by `__` (A__Foo) when two classes share that. */
-static const char *decide_method_site(Compiler *c, Scope *s) {
+const char *decide_method_site(Compiler *c, Scope *s) {
   static char *site = NULL; static size_t cap = 0;
   if (!g_decide_on) return "";
   if (!s->name) return "main";
@@ -10729,6 +10729,8 @@ static void emit_method(Compiler *c, Scope *s, Buf *b, int loop_callee) {
     cg_frame_leave(&sv_cg); free(ypr9.p);
     return;
   }
+  /* (what this function writes around a body from here on, a method through steps does without: lower_method_unfit
+     refuses each method that has any of it) */
   if (g_opt_lir && lir_emit_method(c, s, method_in_root_context(c, s, loop_callee), b)) {
     cg_frame_leave(&sv_cg); free(ypr9.p);
     return;
