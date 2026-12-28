@@ -425,7 +425,7 @@ SPINEL_HDRS += src/poll_plan.h
 SPINEL_OBJ  += build/csrc/poll_plan.o
 # A method as typed steps in basic blocks, and its self-tests (--check-lir).
 SPINEL_HDRS += src/lir.h
-SPINEL_OBJ  += build/csrc/lir.o build/csrc/lir_test.o
+SPINEL_OBJ  += build/csrc/lir.o build/csrc/lir_emit.o build/csrc/lir_test.o
 # FFI callback emission.
 SPINEL_OBJ  += build/csrc/codegen_call_ffi.o
 # --incremental: the hashes that name a unit and key its cached object.

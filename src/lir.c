@@ -566,3 +566,76 @@ const char *lir_verify(const LirFunc *fn) {
   free(order);
   return err;
 }
+
+/* ---- simplification ---- */
+
+/* A block that only leads on: whoever comes to it can go where it goes, with
+   the values it passes on, which it did not compute and so were there before
+   it on every way to it. */
+static int lir_leads_on(const LirFunc *fn, int b) {
+  const LirBlock *bb = &fn->blocks[b];
+  return b != 0 && !bb->nsteps && !bb->nparams && bb->term.kind == LIR_JUMP;
+}
+/* For each block that only leads on, the last such block on the way from it,
+   whose edge an edge to it can be replaced by; for any other, -1. Each block
+   is walked once. A ring of such blocks is an empty endless loop: the walk
+   stops at the block that closes it. */
+static int *lir_find_lasts(const LirFunc *fn) {
+  int *last = sp_xmalloc(sizeof(int) * (size_t)fn->nblocks);
+  int *way = sp_xmalloc(sizeof(int) * (size_t)fn->nblocks);
+  enum { UNKNOWN = -2, ON_THE_WAY = -3 };
+  for (int b = 0; b < fn->nblocks; b++) last[b] = lir_leads_on(fn, b) ? UNKNOWN : -1;
+  for (int b = 0; b < fn->nblocks; b++) {
+    int n = 0, at = b;
+    while (last[at] == UNKNOWN) {
+      last[at] = ON_THE_WAY;
+      way[n++] = at;
+      if (fn->blocks[at].term.edge.nargs) break;
+      at = fn->blocks[at].term.edge.target;
+    }
+    if (!n) continue;
+    int end = last[at] >= 0 ? last[at] : way[n - 1];
+    while (n) last[way[--n]] = end;
+  }
+  free(way);
+  return last;
+}
+/* `jump b(v)` to a block that only returns is the return itself. */
+static void lir_fold_return(const LirFunc *fn, LirTerm *term) {
+  if (term->kind != LIR_JUMP) return;
+  const LirBlock *to = &fn->blocks[term->edge.target];
+  if (to->nsteps || (to->term.kind != LIR_RETURN && to->term.kind != LIR_RETURN_VOID)) return;
+  int value = to->term.value, i = value - to->first_param;
+  if (value >= 0 && i >= 0 && i < to->nparams) value = lir_edge_args(fn, &term->edge)[i];
+  *term = (LirTerm){ .kind = to->term.kind, .value = value, .node = to->term.node };
+}
+/* Keep the reached blocks alone, in lir_block_order's order. */
+static void lir_reorder(LirFunc *fn) {
+  int n;
+  int *order = lir_block_order(fn, &n);
+  int *moved = sp_xmalloc(sizeof(int) * (size_t)fn->nblocks);
+  LirBlock *blocks = sp_xmalloc(sizeof(LirBlock) * (size_t)n);
+  for (int b = 0; b < fn->nblocks; b++) moved[b] = -1;
+  for (int i = 0; i < n; i++) { moved[order[i]] = i; blocks[i] = fn->blocks[order[i]]; }
+  for (int b = 0; b < fn->nblocks; b++) if (moved[b] < 0) free(fn->blocks[b].steps);
+  for (int i = 0; i < n; i++) {
+    LirTerm *term = &blocks[i].term;
+    if (term->kind == LIR_JUMP || term->kind == LIR_BRANCH) term->edge.target = moved[term->edge.target];
+    if (term->kind == LIR_BRANCH) term->other.target = moved[term->other.target];
+  }
+  free(fn->blocks); free(order); free(moved);
+  fn->blocks = blocks;
+  fn->nblocks = fn->cap_blocks = n;
+}
+void lir_simplify(LirFunc *fn) {
+  int *last = lir_find_lasts(fn);
+  for (int b = 0; b < fn->nblocks; b++) {
+    LirTerm *term = &fn->blocks[b].term;
+    if (term->kind != LIR_JUMP && term->kind != LIR_BRANCH) continue;
+    if (last[term->edge.target] >= 0) term->edge = fn->blocks[last[term->edge.target]].term.edge;
+    if (term->kind == LIR_BRANCH && last[term->other.target] >= 0) term->other = fn->blocks[last[term->other.target]].term.edge;
+  }
+  free(last);
+  for (int b = 0; b < fn->nblocks; b++) lir_fold_return(fn, &fn->blocks[b].term);
+  lir_reorder(fn);
+}
