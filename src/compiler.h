@@ -3162,6 +3162,10 @@ int        comp_class_mangled_name_exists(Compiler *c, const char *mangled); /* 
 /* The first-created class for a CORE_* slot, -1 if no class has been made
    or the slot is negative. */
 int        comp_core_class(const Compiler *c, int k);   /* CORE_* or a negative slot; -1 if none */
+/* The builtin classes a boxed receiver's Method answers by, and the one of them class k of the program reopens (its
+   index), or -1 */
+extern const char *const BAM_RECV_CLS[];
+int        bam_recv_cls_of(const Compiler *c, int k);
 const char *comp_queue_wrapper(const Compiler *c, int ci);   /* the builtin a class of builtins/queue.rb stands under; NULL for another class, one of the program's by that name too */
 int        comp_queue_base(const Compiler *c, const char *builtin);   /* the class of builtins/queue.rb under Queue or SizedQueue; -1 if the file is not loaded */
 /* Core slot of the class-object method this definition replaces, or -1. */

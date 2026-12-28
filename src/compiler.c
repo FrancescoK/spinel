@@ -2703,6 +2703,16 @@ void comp_class_set_def(Compiler *c, int k, int node) {
 int comp_core_class(const Compiler *c, int k) {
   return k < 0 ? -1 : c->core_cls[k];
 }
+const char *const BAM_RECV_CLS[] = {
+  "String", "Array", "Hash", "Integer", "Float", "Symbol", "Range", "TrueClass", "FalseClass", "NilClass", NULL
+};
+int bam_recv_cls_of(const Compiler *c, int k) {
+  for (int q = 0; k >= 0 && BAM_RECV_CLS[q]; q++) {
+    int slot = builtin_core_class_slot(BAM_RECV_CLS[q]);
+    if (slot >= 0 && comp_core_class(c, slot) == k) return q;
+  }
+  return -1;
+}
 /* See compiler.h */
 const char *comp_queue_wrapper(const Compiler *c, int ci) {
   const char *b = ci >= 0 && ci < c->nclasses ? queue_base_builtin(c->classes[ci].name) : NULL;

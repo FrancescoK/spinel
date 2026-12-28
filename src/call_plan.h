@@ -423,7 +423,8 @@ int cplan_reopen_def_public(Compiler *c, int site, int mi, const char *sym);
    lookup path at the capture, or -1 for no known override. */
 int cplan_capture_builtin_vis(Compiler *c, int site, const char *cls, const char *sym);
 /* How a Method of `sym` that node mn makes stands for each class of the
-   program a boxed receiver may be of at run time, in ascending class order:
+   program a boxed receiver may be of at run time, in ascending class order,
+   Object, whose def answers for any class with no arm, last:
    CP_CARM_METHOD the def's scope the capture meets there (call_target's
    capture on the class); CP_CARM_ENTRY the scope of a version entry, where
    the capture finds one a run-time test of its cells picks (the arms of
@@ -462,6 +463,7 @@ typedef struct {
   /* (the program's exception classes that lack the name, and those that define it: their objects have the
      builtin exception's box, so the runtime's surface test cannot tell them apart; nexc_miss and nexc_has) */
   int *exc_miss, nexc_miss, *exc_has, nexc_has;
+  int *core_has, ncore_has;   /* the builtin classes the program reopens with a def of the name, whose values have it */
 } CplanCaptureGuard;
 CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const char *sym);
 /* The method scope call `id` runs when it asks for `name`: on cls's

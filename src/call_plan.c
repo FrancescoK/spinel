@@ -7950,6 +7950,10 @@ CplanClassArm *cplan_capture_class_arms(Compiler *c, int mn, const char *sym, in
   }
   free(base);
   if (framed) elab_plan_leave(c);
+  /* (Object's def answers for each value of a class no other arm names: the last arm) */
+  int oc = comp_core_class(c, CORE_OBJECT);
+  for (int i = 0; oc >= 0 && i < *n - 1; i++)
+    if (r[i].cls == oc) { CplanClassArm o = r[i]; r[i] = r[i + 1]; r[i + 1] = o; }
   return r;
 }
 /* (the class whose accessor lists answer cls's `name` on its chain, a
@@ -19411,7 +19415,7 @@ CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const ch
   else if (!nt_int(c->nt, def, "bam_obj_may_lack", 0)) return g;
   if (builtin_object_method_known(sym) || object_instance_method_name(sym)) return g;
 
-  int n, cap = 0, mcap = 0, hcap = 0, at = 0;
+  int n, cap = 0, mcap = 0, hcap = 0, ccap = 0, at = 0;
   CplanClassArm *arms = cplan_capture_class_arms(c, id, sym, &n);
   for (int k = 0; k < c->nclasses; k++) {
     int has = 0;
@@ -19426,7 +19430,14 @@ CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const ch
         g.exc_has[g.nexc_has++] = k;
       }
     }
-    if (at < n && arms[at].cls == k) { at++; continue; }
+    if (at < n && arms[at].cls == k) {
+      at++;
+      if (g.builtin && bam_recv_cls_of(c, k) >= 0) {
+        SP_VEC_ENSURE(g.core_has, ccap, g.ncore_has + 1, 4);
+        g.core_has[g.ncore_has++] = k;
+      }
+      continue;
+    }
     const ClassInfo *ci = &c->classes[k];
     if (comp_class_is_module(c, ci) || ci->core_slot >= 0 || ci->rt_family || ci->is_struct ||
         ci->is_data || ci->is_anon_struct || ci->is_builtin_const) continue;

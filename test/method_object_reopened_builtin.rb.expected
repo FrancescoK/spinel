@@ -1,0 +1,36 @@
+[String, 1, [[:req, :a]], UnboundMethod, [:s, 0]]
+[Object, -2, [[:req, :a], [:opt, :b]], UnboundMethod, [:o, 1]]
+[Object, -2, [[:req, :a], [:opt, :b]], UnboundMethod, [:o, 2]]
+[Object, -2, [[:req, :a], [:opt, :b]], UnboundMethod, [:o, 3]]
+[Object, -2, [[:req, :a], [:opt, :b]], UnboundMethod, [:o, 4]]
+[TrueClass, 1, [[:req, :x]], UnboundMethod, [:t, 5]]
+[Object, -2, [[:req, :a], [:opt, :b]], UnboundMethod, [:o, 6]]
+[Object, -2, [[:req, :a], [:opt, :b]], false]
+[TrueClass, 1, [[:req, :x]], true]
+TrueClass
+Object
+1
+-2
+[[:t, 1], [[:t, 2]]]
+[[:o, 1], [[:o, 2]]]
+[[:s, 1], [[:s, 2]]]
+[[:o, 1], [[:o, 2]]]
+"s17"
+"i17"
+"t17"
+"f17"
+[NameError, "undefined method 'only' for class 'String'", :only]
+1
+[NameError, "undefined method 'only' for class 'Symbol'", :only]
+[NameError, "undefined method 'only' for class 'NilClass'", :only]
+[NameError, "undefined method 'only' for class 'Float'", :only]
+1
+[NameError, "undefined method 'only' for class 'FalseClass'", :only]
+[NameError, "undefined method 'only' for class 'FalseClass'", :only]
+1
+[:ps, 1]
+[NameError, "method 'pv' for class 'Integer' is private", :pv]
+[NameError, "method 'pv' for class 'TrueClass' is private", :pv]
+[:pf, 1]
+[:pf, 1]
+[NameError, "method 'pv' for class 'TrueClass' is private", :pv]

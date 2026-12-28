@@ -11196,6 +11196,8 @@ static int bam_def_may_reach_builtin(Compiler *c, const char *sym, int classes) 
       continue;
     }
     if (!classes && (k == comp_core_class(c, CORE_CLASS_REOPEN) || k == module_reopen_class(c))) continue;
+    /* (a reopened builtin's is its own values', which the capture plan knows: CplanCaptureGuard.core_has) */
+    if (!classes && bam_recv_cls_of(c, k) >= 0) continue;
     /* (with `classes`, a module's def is a method some object has, whoever mixes it in) */
     if (!classes && comp_class_is_module(c, &c->classes[k]) ? bam_module_may_reach_builtin(c, k) : !bam_plain_class(c, k))
       return 1;
@@ -12910,11 +12912,10 @@ static int bam_bool_builtin_name(const char *sym) {
   return builtin_object_method_known(sym);
 }
 /* Must a true or false receiver's Method of the program's def (scope rd) be
-   left to the boxed lookup? Where the name is a builtin's too, Object and
-   the receiver's class both define it, or the def takes a block, the
-   wrapper's call would not be the def's. */
+   left to the boxed lookup? Where Object and the receiver's class both
+   define the name, or the def takes a block, the wrapper's call would not be
+   the def's. */
 static int bam_bool_def_unfit(Compiler *c, const char *sym, int rd) {
-  if (bam_bool_builtin_name(sym)) return 1;
   /* (a `&b` def of Object's takes the boxed self, and builds; the class's own does not) */
   if (c->scopes[rd].blk_param && c->scopes[rd].class_id != comp_core_class(c, CORE_OBJECT)) return 1;
   int object_def = 0, bool_def = 0;
@@ -12925,6 +12926,22 @@ static int bam_bool_def_unfit(Compiler *c, const char *sym, int rd) {
     else if (is_boolean_class_name(c->classes[k->class_id].name)) bool_def = 1;
   }
   return object_def && bool_def;
+}
+/* The program's def a capture id of sym on a true or false value takes, with
+   bcls the one class recv is known to have, or NULL: -1 where there is none,
+   BAM_BY_VALUE where the value tells which def it is (a builtin's name too,
+   which the other class may keep), or its wrapper takes the boxed value. */
+enum { BAM_BY_VALUE = -2 };
+static int bam_bool_def(Compiler *c, int id, const char *bcls, const char *sym) {
+  int t = cplan_builtin_reopen_def(c, id, bcls ? bcls : "TrueClass", sym, NULL);
+  int f = bcls ? t : cplan_builtin_reopen_def(c, id, "FalseClass", sym, NULL);
+  if (t < 0 && f < 0) return -1;
+  return t != f || bam_bool_builtin_name(sym) || bam_bool_def_unfit(c, sym, t) ? BAM_BY_VALUE : t;
+}
+/* The class a true or false receiver is known to have, by its literal or the one its local holds; or NULL */
+static const char *bam_bool_class(Compiler *c, int recv, const char *sym) {
+  const char *k = bool_value_class(c->nt, recv);
+  return k || bam_bool_builtin_name(sym) ? k : bool_value_class(c->nt, local_sole_write(c, recv));
 }
 
 typedef struct {
@@ -12994,6 +13011,9 @@ static TyKind bam_prescan_recv_type(Compiler *c, int id, int r, int *reader_out)
       local_proc_literal_param_of(c, comp_scope_of(c, r), nt_str(nt, r, "name")) >= 0)
     rt = TY_POLY;
   if (bam_block_param_rewritten(c, r)) rt = TY_POLY;
+  /* (true and false are of two classes: a def only the value tells is the boxed receiver's to find) */
+  const char *sym = rt == TY_BOOL ? method_sym_arg(c, id) : NULL;
+  if (sym && bam_bool_def(c, id, bam_bool_class(c, r, sym), sym) == BAM_BY_VALUE) rt = TY_POLY;
   if (ty_is_array(rt) && bam_enum_yielder_read(c, r)) rt = TY_POLY;
   if (rt == TY_CLASS && sp_streq(nt_str(nt, id, "name"), "method")) {
     if ((*reader_out = bam_class_value_reflects(c, id, r))) rt = TY_POLY;
@@ -13397,9 +13417,7 @@ static int bam_resolve_builtin_meta(Compiler *c, int id, int recv, const char *b
                    : rt == TY_RANGE || rt == TY_STR_RANGE || rt == TY_FLOAT_RANGE ? "Range" : rt == TY_TIME ? "Time"
                    : rt == TY_ENUMERATOR ? "Enumerator"
                    : rt == TY_BOOL ? "Object" : rt == TY_NIL ? "NilClass" : p->sub_bcls;
-  const char *bool_cls = rt == TY_BOOL ? bool_value_class(nt, recv) : NULL;
-  if (rt == TY_BOOL && !bool_cls && !bam_bool_builtin_name(sym))
-    bool_cls = bool_value_class(nt, local_sole_write(c, recv));
+  const char *bool_cls = rt == TY_BOOL ? bam_bool_class(c, recv, sym) : NULL;
   p->bclasses = rt == TY_BOOL ? (bool_cls ? bool_cls : "TrueClass FalseClass") : bcls;
   int bool_op = rt == TY_BOOL && is_bit_op(sym);
   const char *op_owner = !bcls || bool_op || builtin_method_known(bcls, sym) ||
@@ -13419,14 +13437,12 @@ static int bam_resolve_builtin_meta(Compiler *c, int id, int recv, const char *b
       (call_target(c, id, -1, sym, CT_TOP | CT_CAPTURE, &rml) >= 0 || rml.kind == ML_OBJECT))
     return 0;
   if (bcls && !bool_op && !p->bown) {
-    int rd = cplan_builtin_reopen_def(c, id, rt != TY_BOOL ? bcls : bool_cls ? bool_cls : "TrueClass", sym, NULL);
-    if (rt == TY_BOOL && !bool_cls && rd != cplan_builtin_reopen_def(c, id, "FalseClass", sym, NULL)) rd = -1;
+    int rd = rt == TY_BOOL ? bam_bool_def(c, id, bool_cls, sym) : cplan_builtin_reopen_def(c, id, bcls, sym, NULL);
     if (rd >= 0 && nt_int(nt, id, "public_capture", 0) && !cplan_reopen_def_public(c, id, rd, sym)) {
       /* (a guarded include's copy, which the class may not have there: public where its module's is) */
       int gm = bam_guarded_copy_module(c, rd, sym);
       if (gm < 0 || cplan_method_vis(c, id, gm, sym, 0, NULL) != SP_VIS_PUBLIC) rd = -1;
     }
-    if (rd >= 0 && rt == TY_BOOL && bam_bool_def_unfit(c, sym, rd)) rd = -1;
     if (rd < 0 && !bpriv) return 0;
     /* (a guarded include's copy, `class String; include M if c`: the capture raises CRuby's NameError where the
        include has not run, bam_guarded_copy_capture) */
@@ -13547,7 +13563,9 @@ static int bam_compute_arity(Compiler *c, int id, int reader_id, BamPlan *p) {
       (p->sites == 2 || p->sites == BAM_VARIADIC))
     nfwd = p->sites;
   if (p->passed && !p->binop) {
-    int f = p->have_arity && p->sym_arity >= 0 ? p->sym_arity : reader_id ? 0 : BAM_VARIADIC;
+    /* (a builtin's count sizes no wrapper that may call a method of the name the program defines) */
+    int users = (p->rt == TY_POLY || p->rt == TY_EXCEPTION) && an_user_defines_method(c, sym);
+    int f = p->have_arity && p->sym_arity >= 0 && !users ? p->sym_arity : reader_id ? 0 : BAM_VARIADIC;
     nfwd = nfwd == -1 || nfwd == f ? f : BAM_VARIADIC;
   }
   /* (a capture no call site is traced to may be called where it is not in sight, so its wrapper takes any count;
@@ -13570,7 +13588,7 @@ static int bam_compute_arity(Compiler *c, int id, int reader_id, BamPlan *p) {
       for (int k = 0; arm && k < ks->nparams; k++)
         if (ks->pnames[k] && !strncmp(ks->pnames[k], "__fwd", 5)) fwd = 1;
       if (fwd && params_synthesized(c, ks)) { nfwd = p->sites; p->sites_kw = 0; break; }
-      if (c->classes[ks->class_id].name && builtin_table_known(c->classes[ks->class_id].name)) continue;
+      if (ks->def_node >= 0 && nt_int(nt, ks->def_node, "node_bi", 0)) continue;   /* (the compiler's own, not the program's) */
       int kpn = ks->def_node >= 0 ? nt_ref(nt, ks->def_node, "parameters") : -1, kkn = 0;
       if (kpn >= 0) nt_arr(nt, kpn, "keywords", &kkn);
       const char *krn = ks->kwrest_idx >= 0 ? ks->pnames[ks->kwrest_idx] : NULL;

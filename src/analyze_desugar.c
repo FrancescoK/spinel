@@ -32564,7 +32564,10 @@ int desugar_value_callable_forwards(Compiler *c) {
       nt_node_set_str(nt, ex, "name", tn);
       nt_node_set_ref(nt, blk, "expression", ex);
     }
-    int proc_clone = fi.anon ? -1 : nt_clone_subtree(nt, ex);
+    /* (the callable written moves into the block, a copy only where a branch or another arm holds it too: a copy
+       would leave the written reads outside every body, where a local's look like ones no write reaches) */
+    int held = fill_nilable || fi.blk_nilable || cmp_nilable || may_hash || nt_str(nt, id, "dyn_name") != NULL;
+    int proc_clone = fi.anon ? -1 : held ? nt_clone_subtree(nt, ex) : ex;
     if (!fi.anon && proc_clone < 0) { free(ahead); continue; }
     if (may_hash) {
       proc_clone = block_conversion_call(nt, proc_clone);

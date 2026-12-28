@@ -1,0 +1,37 @@
+[-2, TrueClass, :m, [[:req, :a], [:opt, :b]]]
+[1, FalseClass, :m, [[:req, :a]]]
+[-2, Integer, :m, [[:req, :a], [:rest, :r]]]
+[-2, Symbol, :m, [[:req, :a], [:key, :k]]]
+[-3, NilClass, :m, [[:req, :a], [:req, :b], [:opt, :c]]]
+[1, String, :m, [[:req, :x]]]
+[2, Array, :m, [[:req, :x], [:req, :y]]]
+[-2, Hash, :m, [[:req, :x], [:opt, :y], [:rest, :z]]]
+[1, O, :m, [[:req, :q]]]
+[:t, 9]
+[:f, 9]
+[:i, 9]
+[:y, 9, 1]
+[:s, 9]
+[:o, 9]
+[:y, 9, 4]
+[[:t, 1]]
+[[:f, 1]]
+[[:i, 1]]
+undefined method 'm' for class 'Float'
+[:f, 3]
+1
+FalseClass
+[[:f, 4]]
+undefined method 'one' for class 'FalseClass'
+[:t, 3]
+-2
+TrueClass
+[[:t, 4]]
+[1]
+[[1]]
+[2, 1]
+[1]
+[[1]]
+[true]
+[true, false]
+[false]
