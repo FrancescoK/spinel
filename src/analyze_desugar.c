@@ -70981,9 +70981,9 @@ typedef struct {
 } MmPass;
 
 /* A builtin class one of whose methods an undef may have taken where the call runs: the hook of the program's that takes
-   the call there (-1: it raises NoMethodError), and the tests of the run's cells for the undef and for the hook (-1:
-   proved, none needed) */
-typedef struct { int cls, hook, guard, hook_guard; } MmGone;
+   the call there (-1: it raises NoMethodError), the tests of the run's cells for the undef and for the hook (-1:
+   proved, none needed), and the name the class lacks (the call's, or the == a != calls) */
+typedef struct { int cls, hook, guard, hook_guard; const char *name; } MmGone;
 enum { MM_GONE_MAX = 16 };
 
 typedef struct {
@@ -71323,17 +71323,21 @@ static int mm_collect_set_misses(Compiler *c, MmPass *mp, MmSite *s, const ClsSe
   return 1;
 }
 
-/* Note builtin class core where the receiver may be an instance of it and an undef may have taken the call's name. A
-   block literal stays with the call the builtin answers, as only a hook's copy of the call needs it. */
-static void mm_collect_gone(Compiler *c, MmSite *s, int core) {
+/* The method a builtin's method nm calls on its receiver first, whose undef stops nm as well: BasicObject#!= asks == */
+static const char *mm_asked_first(const char *nm) { return sp_streq(nm, "!=") ? "==" : NULL; }
+/* Note builtin class core where the receiver may be an instance of it and an undef may have taken method name, the
+   call's or one it asks. A block literal stays with the call the builtin answers, as only a hook's copy of the call
+   needs it. */
+static void mm_collect_gone(Compiler *c, MmSite *s, int core, const char *name) {
   int cls = comp_core_class(c, core), hook, undef;
   if (cls < 0 || cls >= c->nclasses || core == CORE_OBJECT || core == CORE_BASIC_OBJECT || comp_class_is_module(c, &c->classes[cls]) ||
-      s->ngone >= MM_GONE_MAX || !cplan_builtin_may_undef(c, core, s->nm) || !cls_fact_may_hold_builtin(c, s->r, core) ||
-      !cplan_builtin_missing(c, s->id, core, s->nm, &hook, &undef)) return;
+      s->ngone >= MM_GONE_MAX || mm_gone(s, cls) || !cplan_builtin_may_undef(c, core, name) ||
+      !cls_fact_may_hold_builtin(c, s->r, core) || !cplan_builtin_missing(c, s->id, core, name, &hook, &undef)) return;
+  if (!sp_streq(name, s->nm) && call_target(c, s->id, cls, s->nm, 0, NULL) >= 0) return;   /* (the program's own `!=` asks no ==) */
   /* (a hook of another builtin's is the method_missing arms') */
-  if (hook >= 0 && (core != CORE_STRING || (s->blk >= 0 && nt_kind(c->nt, s->blk) == NK_BlockNode))) return;
-  MmGone g = { cls, hook, -1, -1 };
-  if (undef < 0 && (g.guard = cplan_builtin_undef_guard(c, s->id, core, s->nm)) < 0) return;
+  if (hook >= 0 && (core != CORE_STRING || !sp_streq(name, s->nm) || (s->blk >= 0 && nt_kind(c->nt, s->blk) == NK_BlockNode))) return;
+  MmGone g = { cls, hook, -1, -1, name };
+  if (undef < 0 && (g.guard = cplan_builtin_undef_guard(c, s->id, core, name)) < 0) return;
   if (hook >= 0) g.hook_guard = cplan_string_hook_guard(c, s->id, hook);
   s->gone[s->ngone++] = g;
 }
@@ -71382,8 +71386,11 @@ static int mm_collect_recv_misses(Compiler *c, MmPass *mp, MmSite *s) {
     else if (builtin_class_of_type(rt)) bcores[0] = core_of_type(rt);
   }
   if (mp->parent && mp->parent[id] >= 0) {
-    if (rt == TY_POLY) for (int core = 0; core < CORE_N; core++) mm_collect_gone(c, s, core);
-    else for (int bi = 0; bi < 2 && bcores[bi] >= 0; bi++) mm_collect_gone(c, s, bcores[bi]);
+    const char *names[] = { nm, mm_asked_first(nm) };
+    for (int ni = 0; ni < 2 && names[ni]; ni++) {
+      if (rt == TY_POLY) for (int core = 0; core < CORE_N; core++) mm_collect_gone(c, s, core, names[ni]);
+      else for (int bi = 0; bi < 2 && bcores[bi] >= 0; bi++) mm_collect_gone(c, s, bcores[bi], names[ni]);
+    }
   }
   if (s->object_answers && !s->ngone) return 0;
   if (!ty_is_object(rt) && rt != TY_POLY) {
@@ -71565,7 +71572,7 @@ static int mm_build_split_expr(Compiler *c, MmPass *mp, MmSite *s, int hold, con
     }
     if (dispatch < 0 || g->hook_guard >= 0) {
       int er = mm_recv_clone(nt, id, r, hold, held, clones, ncl);
-      int missing = mm_builtin_raise(c, id, er, g->cls, nm, mm_copy(nt, a), mm_copy(nt, blk));
+      int missing = mm_builtin_raise(c, id, er, g->cls, g->name, mm_copy(nt, a), mm_copy(nt, blk));
       dispatch = dispatch < 0 ? missing : mm_if_call(nt, id, g->hook_guard, dispatch, missing, NULL);
     }
     replacement = mm_if_call(nt, id, gone_pred[i], dispatch, replacement, es < 0 ? &es : NULL);
@@ -71716,7 +71723,8 @@ int desugar_missing_method_calls(Compiler *c) {
     /* (no method_missing of the program's: only a String call that an undef
        may make miss is split, and every other call keeps its plan, as the
        pass's early return had it before String's misses were planned) */
-    if (!mp.mm_any && !cplan_string_may_undef(c, s.nm) && !elab_name_has_undef(c, s.nm)) continue;
+    const char *asked = mm_asked_first(s.nm);
+    if (!mp.mm_any && !cplan_string_may_undef(c, s.nm) && !elab_name_has_undef(c, s.nm) && !(asked && elab_name_has_undef(c, asked))) continue;
     /* (a defined? operand is not run: it answers for the name as written) */
     if (!mp.parent) mp.parent = an_parent_map(nt);
     { int d = mp.parent ? mp.parent[id] : -1;
@@ -78772,14 +78780,6 @@ static int builtin_op_changed_scan(Compiler *c, const char *op) {
   free(own);
   return hit;
 }
-/* n read twice: n and a clone when it is pure, else two reads of a local
-   `__ow<role>_N` that a write appended to pre[] assigns n to */
-static void ow_twice(Compiler *c, NodeTable *nt, int id, int n, char role, int *pre, int *npre,
-                     int *first, int *second) {
-  if (ix_pure(nt, n)) { *first = n; *second = nt_clone_subtree(nt, n); return; }
-  char tn[64]; snprintf(tn, sizeof tn, "__ow%c_%s", role, comp_node_tag(c, id));
-  int w = nt_new_node(nt, "LocalVariableWriteNode");
-  *first = nt_new_node(nt, "LocalVariableReadNode");
 /* See analyze_internal.h. */
 int builtin_op_changed(Compiler *c, OpChanged *memo, const char *op) {
   int m = 0;
@@ -78792,6 +78792,14 @@ int builtin_op_changed(Compiler *c, OpChanged *memo, const char *op) {
   }
   return memo->ans[m];
 }
+/* n read twice: n and a clone when it is pure, else two reads of a local
+   `__ow<role>_N` that a write appended to pre[] assigns n to */
+static void ow_twice(Compiler *c, NodeTable *nt, int id, int n, char role, int *pre, int *npre,
+                     int *first, int *second) {
+  if (ix_pure(nt, n)) { *first = n; *second = nt_clone_subtree(nt, n); return; }
+  char tn[64]; snprintf(tn, sizeof tn, "__ow%c_%s", role, comp_node_tag(c, id));
+  int w = nt_new_node(nt, "LocalVariableWriteNode");
+  *first = nt_new_node(nt, "LocalVariableReadNode");
   *second = nt_new_node(nt, "LocalVariableReadNode");
   if (w < 0 || *first < 0 || *second < 0) { *first = *second = -1; return; }
   nt_node_set_str(nt, w, "name", tn); nt_node_set_int(nt, w, "depth", 0);
@@ -79578,9 +79586,7 @@ int desugar_reopened_op_write(Compiler *c) {
   };
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count, changed = 0;
-  /* the answer per operator, asked once: a scan of every class body per
-     operator-write would grow with the program twice over */
-  char memo_op[24][8]; int memo_ans[24], nmemo = 0;
+  OpChanged changed_ops = { .n = 0 };
   char *rn = NULL, *wn = NULL;   /* this round's copies, freed by the next */
   for (int id = 0; id < n0; id++) {
     NodeKind k = nt_kind(nt, id);
