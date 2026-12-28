@@ -3424,8 +3424,9 @@ bop-arity-check-test: $(SPINEL)
 
 # What src/lir.h promises, on methods built to keep and to break it.
 .PHONY: lir-test
-lir-test: $(SPINEL)
+lir-test: $(SPINEL) $(SP_RT_LIB)
 	@$(SPINEL) --check-lir
+	@sh tools/lir_test.sh
 gate-props: lir-test
 
 # A row of a method CRuby has only with a library names that library (CRuby's method tables).
