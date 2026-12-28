@@ -481,18 +481,24 @@ static void lower_effect(Lowering *l, int id) {
 
 /* ---- methods ---- */
 
-/* Is the program one whose methods hold what the steps have no kind for? */
-static int lower_program_plain(Compiler *c) {
-  return !g_promote_mode && !g_debug && !g_no_root_elision && !g_no_root_frame && !g_cgp.uses_threads &&
-         !g_cgp.uses_finalizers && !dedit_on(c);
+/* What the program's methods hold that the steps have no kind for, or NULL. */
+static const char *lower_program_unfit(Compiler *c) {
+  if (g_promote_mode) return "a program whose Integers may become Bignums";
+  if (g_debug || g_no_root_elision || g_no_root_frame) return "a build that keeps every value where a debugger looks";
+  if (g_cgp.uses_threads || g_cgp.uses_finalizers) return "a program with threads or finalizers";
+  return dedit_on(c) ? "a program that asks where it was called from" : NULL;
 }
-/* ...and method si one whose C function is its body alone, with no frame, no
-   record and no environment of its own beside the collector's? */
-static int lower_method_plain(Compiler *c, int si) {
+/* ...and what method si has beside its body and the collector's frame. What
+   emit_method writes around a body for any other reason belongs here. */
+static const char *lower_method_unfit(Compiler *c, int si) {
   const Scope *s = &c->scopes[si];
-  return lower_plain_function(c, si) && !s->blk_param && !s->cs_synth && !s->ret_rbs_cont && !s->ret_rbs_seeded &&
-         !s->upl_id && !s->env_host && !s->has_env_child && !s->is_ext_entry && !scope_has_begin(c, si) &&
-         !scope_creates_returning_proc(c, si) && !method_leaves_pp(c, s);
+  if (!lower_plain_function(c, si) || s->is_ext_entry) return "a method that is not one plain function";
+  if (s->blk_param) return "a block parameter";
+  if (s->cs_synth) return "a body the compiler made";
+  if (s->ret_rbs_cont || s->ret_rbs_seeded) return "a value checked at the return";
+  if (s->env_host || s->has_env_child) return "a method that shares its locals";
+  if (s->upl_id || method_leaves_pp(c, s)) return "a method that records that it runs";
+  return scope_has_begin(c, si) || scope_creates_returning_proc(c, si) ? "a method a jump comes back to" : NULL;
 }
 static LirFunc *lower_method(Lowering *l) {
   Compiler *c = l->c;
@@ -556,8 +562,9 @@ static void lower_broken(const Lowering *l, const char *what) {
 /* See lir.h. */
 int lir_emit_method(Compiler *c, Scope *s, int in_root_context, Buf *out) {
   Lowering l = { .c = c, .si = (int)(s - c->scopes), .leave = -1, .next = -1 };
-  if (!lower_program_plain(c) || !lower_method_plain(c, l.si)) return 0;
-  LirFunc *fn = lower_method(&l);
+  l.refused = lower_program_unfit(c);
+  if (!l.refused) l.refused = lower_method_unfit(c, l.si);
+  LirFunc *fn = l.refused ? NULL : lower_method(&l);
   LirPlan *plan = NULL;
   if (!l.refused) {
     const char *err = lir_verify_structure(fn);
@@ -567,6 +574,7 @@ int lir_emit_method(Compiler *c, Scope *s, int in_root_context, Buf *out) {
     if ((err = lir_check_plan(fn, plan))) lower_broken(&l, err);
     /* (one a loop calls takes the root stack from its caller, which the printer has no form for) */
     if (in_root_context && plan->nframe) lower_refuse(&l, "a frame set up by the caller");
+    else if (!decide_fn("typed-steps", decide_method_site(c, s), NULL)) lower_refuse(&l, "a method the decision list leaves out");
   }
   if (g_lir_dump) {
     Buf text = {0};
@@ -583,7 +591,7 @@ int lir_emit_method(Compiler *c, Scope *s, int in_root_context, Buf *out) {
     if (err) lower_broken(&l, err);
   }
   lir_plan_free(plan);
-  lir_func_free(fn);
+  if (fn) lir_func_free(fn);
   free(l.locals); free(l.callees);
   return !l.refused;
 }

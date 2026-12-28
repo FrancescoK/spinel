@@ -969,6 +969,7 @@ file, no compiler, a bad option). This is a contract.
 | `gc-save` | a method whose roots are all elided drops its root-stack save and restore; denied, it keeps them |
 | `root-context` | a loop calls a known method with a GC root frame and passes the worker-local root stack addresses |
 | `root-frame` | a method, proc, Fiber or END body roots through one frame (`--no-root-frame`); denied, each root is pushed |
+| `typed-steps` | a method is written through typed steps (`--lir`, without which it is never asked: `make lir-test` covers it); denied, it is written as without the flag |
 | `inline-force` | a hot small method is forced inline (`--no-inline-hot`); denied, the C compiler decides |
 | `pd-hoist` | a poly dispatch's switch is moved out of line, into a function its call sites share (`SPINEL_NO_PD_HOIST`); denied, it stays inline at the call |
 | `pow-int` | an Integer power's run-time exponent is proved non-negative, so the power stays a plain Integer; denied, the power is boxed and answers by the exponent's sign (a Rational for a negative one) |
