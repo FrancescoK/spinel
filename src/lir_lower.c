@@ -421,8 +421,9 @@ static int lower_value(Lowering *l, int id, int type) {
     case NK_TrueNode:  v = lir_const_bool(l->fn, l->block, 1, id); break;
     case NK_FalseNode: v = lir_const_bool(l->fn, l->block, 0, id); break;
     case NK_StringNode: {
-      int own = lower_node_type(l, id);
-      if (l->refused || !repr_frozen_literal(l->c, id)) return lower_refuse(l, "a String literal that is made anew");
+      if (!repr_frozen_literal(l->c, id)) return lower_refuse(l, "a String literal that is made anew");
+      int own = lower_type(l, repr_storage(l->c, TY_STRING));   /* (its object, not the bytes its node stands for) */
+      if (l->refused) return -1;
       const char *bytes = nt_str(nt, id, "content");
       v = lir_const_str(l->fn, l->block, own, bytes ? bytes : "", bytes ? (int)nt_str_len(nt, id, "content") : 0, id);
       break;
