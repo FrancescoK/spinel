@@ -11633,7 +11633,19 @@ sp_RbVal sp_poly_hash_merge_blk(sp_RbVal recv, sp_RbVal other, sp_Proc *blk, con
   return sp_poly_hash_merge_source(recv, other, blk, name);
 }
 
-sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
+sp_RbVal sp_enum_pack_of(sp_RbVal v) {
+  if (!sp_yielded_packed(SP_PAIR_EACH, v) || sp_poly_is_pack(v)) return v;
+  SP_GC_ROOT_RBVAL(v);
+  sp_PolyArray *r = sp_PolyArray_new_pack(); SP_GC_ROOT(r);
+  sp_int n = sp_poly_length(v);
+  for (sp_int i = 0; i < n; i++) sp_PolyArray_push(r, sp_poly_arr_get(v, i));
+  return sp_box_poly_array(r);
+}
+sp_Enumerator *sp_enum_of_pairs(sp_Enumerator *e) {
+  e->yields_pair = SP_PAIR_EACH;
+  return e;
+}
+sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk, int view) {
   SP_GC_ROOT(e); SP_GC_ROOT(blk);
   int pair = e->yields_pair;
   sp_Enumerator *run = sp_enum_prepare_run(e); SP_GC_ROOT(run);
@@ -11657,7 +11669,8 @@ sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
       if (step != SP_ENUM_RUN_YIELD) { if (step == SP_ENUM_RUN_RETURN) r = out; break; }
       /* a step of several values: a one-parameter block takes the first,
          any other takes them spread, as a block's parameters bind a yield */
-      if (sp_yielded_packed(pair, out) && blk->arity != 1) {
+      if (view != SP_STEP_FIRST) feed = sp_penum_call1(blk, view == SP_STEP_PACK ? sp_enum_step_pack(pair, out) : sp_enum_step_item(pair, out));
+      else if (sp_yielded_packed(pair, out) && blk->arity != 1) {
         _sp_proc_poly_ret = sp_box_nil();
         sp_proc_call_spread(blk, sp_poly_is_empty_step(out) ? sp_box_poly_array(sp_PolyArray_new()) : out, 0);
         feed = _sp_proc_poly_ret;
@@ -27316,7 +27329,7 @@ sp_RbVal sp_poly_enum_proc_add(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVal (*a
     /* a generator's each hands the block's value back to its y.yield */
     int each_op = op == SP_PENUM_EACH && blk ? sp_enum_collector_op(recv) : -1;
     if (each_op == SP_ENUM_GEN_OP || each_op == SP_ENUM_FIND_IFNONE_OP)
-      return sp_enum_gen_each((sp_Enumerator *)recv.v.p, blk);
+      return sp_enum_gen_each((sp_Enumerator *)recv.v.p, blk, SP_STEP_FIRST);
     first_of_pair = sp_poly_yields_pair(recv) && blk && blk->arity == 1 &&
       (op == SP_PENUM_MAP || op == SP_PENUM_FIND_INDEX || op == SP_PENUM_COUNT ||
        op == SP_PENUM_ANY || op == SP_PENUM_ALL || op == SP_PENUM_NONE || op == SP_PENUM_ONE);

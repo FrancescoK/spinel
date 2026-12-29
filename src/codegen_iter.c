@@ -7885,6 +7885,7 @@ static int iter_poly_each_bind_params(Compiler *c, int block, const char *p0, in
       snprintf(src, sizeof src, "(_t%d ? sp_box_nil() : sp_enum_step_item(_t%d, _t%d))",
                item_empty_tmp, forwarded_pair, traw);
     }
+    else if (forwarded_pair) snprintf(src, sizeof src, "sp_enum_step_pack(_t%d, %s)", forwarded_pair, elem);
     else snprintf(src, sizeof src, "%s", elem);
     emit_indent(b, indent + 1);
     emit_block_param_from_boxed(c, p0, e0t, src, e0lv, b);
@@ -7894,6 +7895,16 @@ static int iter_poly_each_bind_params(Compiler *c, int block, const char *p0, in
   emit_indent(b, indent + 1);
   buf_printf(b, "if (sp_enum_is_walker(_t%d)) (void)sp_poly_each_elem(_t%d, _t%d);\n", ta, ta, ti);
   return 0;
+}
+
+/* How the block of a walk takes a step of several values as its one parameter, where the walk is a Proc's: as the walk
+   emitted in place binds it (iter_emit_poly_each_walk). */
+static const char *walk_step_view(Compiler *c, int id, int block) {
+  Scope *s = comp_scope_of(c, id);
+  int item = 0;
+  if (!s || !s->name || strncmp(s->name, "__enum_", 7) != 0 || !block_param_name(c, block, 0) || block_param_name(c, block, 1) ||
+      block_lone_rest(c, block)) return "SP_STEP_FIRST";
+  return builtin_yield_self_pair(c, id, &item) != TY_UNKNOWN && !item ? "SP_STEP_PACK" : "SP_STEP_ITEM";
 }
 
 /* poly_val.each / each_pair / each_key / each_value / each_with_index / reverse_each */
@@ -7928,7 +7939,7 @@ static int iter_emit_poly_each_walk(Compiler *c, int id, Buf *b, int indent, con
     emit_collector_test(b, top, memo_walk);
     buf_printf(b, "{ sp_Proc *_t%d = %s; SP_GC_ROOT(_t%d); ", tproc, pb.p ? pb.p : "NULL", tproc);
     if (twres) buf_printf(b, "_t%d = ", twres);
-    buf_printf(b, "sp_enum_collector_each(_t%d, _t%d, _t%d); }\n", ta, top, tproc);
+    buf_printf(b, "sp_enum_collector_each(_t%d, _t%d, _t%d, %s); }\n", ta, top, tproc, walk_step_view(c, id, block));
     emit_indent(b, indent); buf_puts(b, "else {\n");
     free(pb.p);
   }
@@ -8623,7 +8634,7 @@ static void emit_stream_collector(Compiler *c, int block, int te, int tres, Buf 
   emit_collector_test(b, top, 1);
   buf_printf(b, "{ sp_Proc *_t%d = %s; SP_GC_ROOT(_t%d); ", tproc, pb.p ? pb.p : "NULL", tproc);
   if (tres) buf_printf(b, "_t%d = ", tres);
-  buf_printf(b, "sp_enum_collector_each(sp_box_obj(_t%d, SP_BUILTIN_ENUMERATOR), _t%d, _t%d); }\n", te, top, tproc);
+  buf_printf(b, "sp_enum_collector_each(sp_box_obj(_t%d, SP_BUILTIN_ENUMERATOR), _t%d, _t%d, SP_STEP_FIRST); }\n", te, top, tproc);
   emit_indent(b, indent); buf_puts(b, "else {\n");
   free(pb.p);
 }

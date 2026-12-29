@@ -8138,8 +8138,10 @@ static int emit_internal_enum_helper_call(Compiler *c, int id, int recv, const c
       int ts = ++g_tmp;
       buf_puts(b, "({ "); emit_root_boxed_node(c, argv[1], ts, " ", b);
       if (repr_of(c, argv[1]).kind == RK_BOXED) emit_walk_check(c, id, ts, nt_str(nt, argv[2], "value"), b);
-      buf_puts(b, "sp_enum_set_insp("); emit_expr(c, argv[0], b);
-      buf_printf(b, ", _t%d, ", ts);
+      /* (each_with_index's steps are two values, given as their pair) */
+      int pairs = sp_streq(nt_str(nt, argv[2], "value"), "each_with_index");
+      buf_puts(b, pairs ? "sp_enum_set_insp(sp_enum_of_pairs(" : "sp_enum_set_insp("); emit_expr(c, argv[0], b);
+      buf_printf(b, "%s, _t%d, ", pairs ? ")" : "", ts);
       emit_str_literal(b, nt_str(nt, argv[2], "value"));
       buf_puts(b, ", 0, sp_box_nil()); })");
       return 1;

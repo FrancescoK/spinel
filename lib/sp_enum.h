@@ -45,6 +45,14 @@ static inline sp_RbVal sp_enum_step_item(int pair, sp_RbVal v) {
   if (pair == SP_PAIR_PACKED) return sp_yield_one(v);
   return pair == SP_PAIR_EACH ? sp_yield_array_item(v) : v;
 }
+/* ...and as the pack of them, which says itself that they were several values. */
+SP_COLD sp_RbVal sp_enum_pack_of(sp_RbVal v);
+static inline sp_RbVal sp_enum_step_pack(int pair, sp_RbVal v) {
+  return pair == SP_PAIR_EACH ? sp_enum_pack_of(v) : v;
+}
+/* How a block's one parameter takes a step of several values: the first of them (a program's block), or, in a builtin's
+   walk, all of them as their pack or as one Array. */
+enum { SP_STEP_FIRST, SP_STEP_PACK, SP_STEP_ITEM };
 
 typedef struct {
   sp_PolyArray *items; sp_int cursor;   /* materialized mode (items != NULL) */
