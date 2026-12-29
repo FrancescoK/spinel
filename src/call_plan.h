@@ -4662,6 +4662,8 @@ int cplan_splat_mutator_user_reachable(Compiler *c, int id, const char *name);
    or attr_reader in its chain)? Used to prove a side-effect-free call on a
    builtin receiver cannot run user code. */
 int cplan_builtin_reopened_defines(Compiler *c, const char *nm);
+/* Does the program define or alias instance method name on class ci's chain, a mixin's or a root reopening's too? */
+int cplan_name_redefined(Compiler *c, int ci, const char *name);
 
 /* Whether the program gives the builtin class `cn` (e.g. CORE_ARRAY or
    CORE_HASH) a non-builtin `[]=` of its own (a reopen, or a module it

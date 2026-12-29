@@ -288,6 +288,9 @@ int an_empty_container_disagrees(int kind, TyKind other);
 TyKind an_unify_value(Compiler *c, TyKind other, int v);
 TyKind an_jump_value_ty(Compiler *c, int v);
 int an_or_empty_hash_fallback(Compiler *c, int node);
+int call_args_need_list(const NodeTable *nt, const int *av, int n);
+int call_args_as_list(Compiler *c, int id);
+int fwd_split_safe_nav(Compiler *c, int id);
 int an_chunk_family_to_a(Compiler *c, int id);
 const char *an_regex_lit_src(Compiler *c, int nid);
 /* str_in is declared in types.h. */

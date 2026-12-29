@@ -9317,7 +9317,9 @@ static int minmax_n_branch(Compiler *c, LowerCtx *lc, int id, int recv, const ch
     if (path < 0) return -2;
     owners[no++] = path;
   }
-  if (!any) return -1;
+  /* (a class with a method_missing and no Enumerable takes the call there, and one with a to_a would answer the
+     lowering's: neither has the builtin) */
+  if (!any && !prog_defines_method_named(nt, "method_missing") && !prog_defines_method_named(nt, "to_a")) return -1;
   NodeKind rk = nt_kind(nt, recv);
   if (rk == NK_ArrayNode) return -1;
   /* (any other receiver than a variable, self or a constant is read once, into a local of its own) */
@@ -10307,6 +10309,23 @@ static int minmax_mark_breaks(NodeTable *nt, int blk, const char *flag) {
   return m.n;
 }
 
+/* Are the n arguments av a `**` alone or several with a splat among them? How many they are, only their list says. */
+int call_args_need_list(const NodeTable *nt, const int *av, int n) {
+  return n > 1 ? nt_argv_has(nt, av, n, NT_ARG_SPLAT) : n == 1 && kwh_only_spreads(nt, av[0]);
+}
+/* The arguments of call id that need one (call_args_need_list) as the list they make, `f(*[*a, k: 1])`, which a method
+   that reads one argument at most takes by its length. 1 when made. */
+int call_args_as_list(Compiler *c, int id) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n = 0, base = nt->count;
+  const int *av = nt_call_args(nt, id, &n);
+  if (!call_args_need_list(nt, av, n)) return 0;
+  int list = ast_array(nt, av, n), sp = nt_new_node(nt, "SplatNode");
+  nt_node_set_ref(nt, sp, "expression", list);
+  nt_node_set_ref(nt, id, "arguments", ast_args(nt, &sp, 1));
+  comp_stamp_scope_from(c, base, id);
+  return 1;
+}
 /* max(n) { cmp } / min(n) { cmp }: the n extremes by the comparator --
    sort { cmp } then take from the appropriate end (max descends). A block
    argument read off a local, a constant or a Symbol literal (`&pr`,
@@ -10317,7 +10336,10 @@ static int lower_minmax_n_block(Compiler *c, LowerCtx *lc, int id, const char *n
   if (!is_minmax_query(nm) || nt_ref(nt, id, "block") < 0) return 0;
   int margs = nt_ref(nt, id, "arguments");
   int man = 0;
-  if (margs >= 0) nt_arr(nt, margs, "arguments", &man);
+  const int *mav = margs >= 0 ? nt_arr(nt, margs, "arguments", &man) : NULL;
+  /* (more than one, with a splat among them, are the one splat of the list they make, once the receiver is known
+     to have no method of its own for them: call_args_as_list) */
+  int listed = man > 1 && nt_argv_has(nt, mav, man, NT_ARG_SPLAT);
   int mblk = nt_ref(nt, id, "block");
   const char *mbty = mblk >= 0 ? nt_type(nt, mblk) : NULL;
   NodeKind mbk = nt_kind(nt, mblk);
@@ -10332,13 +10354,15 @@ static int lower_minmax_n_block(Compiler *c, LowerCtx *lc, int id, const char *n
      first: a Range or a Hash has no reverse.)
      A count written as itself, `max(n)`, is read the same way, as `[n]`:
      `[1, 2].max(0) { raise }` is [] and max(nil) is a bare max too. */
-  if (man != 1 || !mbty ||
+  if ((man != 1 && !listed) || !mbty ||
       !(mbk == NK_BlockNode || (mbk == NK_BlockArgumentNode && nt_ref(nt, mblk, "expression") >= 0)) ||
       nt_int(nt, id, "minmax_kept", 0) || (recv < 0 && (recv = minmax_bare_self(c, lc, id, nm)) < 0))
     return 0;
   int own = minmax_n_branch(c, lc, id, recv, nm);
   if (own == -2) return 1;
-  if (own >= 0) { id = own; mblk = nt_ref(nt, id, "block"); margs = nt_ref(nt, id, "arguments"); }
+  if (own >= 0) { id = own; mblk = nt_ref(nt, id, "block"); }
+  call_args_as_list(c, id);
+  margs = nt_ref(nt, id, "arguments");
   int sortc = an_interpose_recv_call(c, id, "sort", -1);
   if (sortc < 0) return 1;
   nt_node_set_ref(nt, sortc, "block", mblk);
@@ -10406,6 +10430,8 @@ static int lower_minmax_n_block(Compiler *c, LowerCtx *lc, int id, const char *n
       nt_node_set_ref(nt, nt_ref(nt, none, "receiver"), "receiver", ast_lvar_read(nt, rn));
       isnil = ast_call(nt, ast_lvar_read(nt, rn), "nil?", -1);
     }
+    /* (the calls under the test are plain ones, whose first takes its count by the list's length) */
+    nt_set_safe_nav(nt, id, 0);
   }
   else if (rrk != NK_SelfNode) {
     rhold = ast_lvar_write(nt, rn, rr);
@@ -42104,22 +42130,24 @@ static void splat_printf_as_format(Compiler *c, int id, const int *argv, int arg
   comp_stamp_nodes_from(c, base, id);
   comp_node_set_class(c, kr, comp_class_ref_from_core(c, CORE_KERNEL));
 }
-/* Does a class call id's receiver may hold answer the name with a method of
-   the program's, as the call's lookup meets it at the site (call_target)? */
+/* May the call id, of name, run the program's code: a method, an alias or a method_missing of a class its receiver may
+   be, as the call's lookup meets it at the site, or a builtin class's reopened one? */
 static int quant_recv_class_answers(Compiler *c, int id, const char *name) {
   int nk = 0;
   const int *ks = poly_recv_classes(c, id, &nk);
   for (int i = 0; i < (ks ? nk : c->nclasses); i++) {
     int k = ks ? ks[i] : i;
-    if (k >= 0 && k < c->nclasses && call_target(c, id, k, name, 0, NULL) >= 0) return 1;
+    if (k >= 0 && k < c->nclasses && (cplan_name_redefined(c, k, name) || cplan_has_method_missing(c, id, k, 0))) return 1;
   }
-  return 0;
+  return cplan_builtin_reopened_defines(c, name);
 }
 /* `r.none?(*a) { }` (any?, all?, one?) whose length dispatch declined, a
    method of the program of the name taking a rest: an empty list is the
    block's form and any other the pattern's, where CRuby leaves the block
    unused. The block's form is the call of its own a written one is, so
      (t = r; s = [*a]; s.empty? ? t.none? { } : t.none?(*s) { })
+   and where a method of the program may answer beside the builtins, whose arm of a splat takes no block, a list of one
+   is the written pattern's call, t.none?(s[0]) { }:
    the second call marked qsplat_nonempty: a builtin value's arm per count
    there is the pattern's (emit_poly_builtin_default_spread), and the
    program's method takes the list and the block as written. Left whole,
@@ -42129,7 +42157,9 @@ static int quant_splat_block_split(Compiler *c, int id, const int *argv, int arg
   const char *cnm = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver"), blk = nt_ref(nt, id, "block");
   if (!cnm || !is_quantifier(cnm) || argc != 1 || nt_kind(nt, argv[0]) != NK_SplatNode || recv < 0 || blk < 0 ||
-      nt_safe_nav(nt, id) || nt_int(nt, id, "qsplat_nonempty", 0) || !quant_recv_class_answers(c, id, cnm)) return 0;
+      nt_safe_nav(nt, id) || nt_int(nt, id, "qsplat_nonempty", 0)) return 0;
+  /* (a builtin value's call has no use for the block beside a pattern) */
+  int answers = quant_recv_class_answers(c, id, cnm);
   /* (a `&` operand that runs code runs once, after the list: left whole) */
   if (nt_kind(nt, blk) == NK_BlockArgumentNode) {
     int bx = nt_ref(nt, blk, "expression");
@@ -42150,8 +42180,8 @@ static int quant_splat_block_split(Compiler *c, int id, const int *argv, int arg
   int lst = own_rest ? ex : sd_hold(c, nt, sc, id, "sqa", -1, ast_array(nt, &argv[0], 1), pre, &npre);
   int empty = sd_bcall(nt, "empty?", nt_clone_subtree(nt, lst), NULL, 0);
   int fwd_own = (nt_kind(nt, blk) == NK_BlockNode && nt_int(nt, blk, "fwd_yield", 0)) || an_call_blk_is_own_param(c, id);
-  int arms[2];
-  for (int k = 0; k < 2; k++) {
+  int arms[3];   /* (the block's, the list's, a list of one's) */
+  for (int k = 0; k < 2 + answers; k++) {
     int cl = nt_new_node(nt, "CallNode");
     nt_node_set_str(nt, cl, "name", cnm);
     if (nt_str(nt, id, "orig_name")) nt_node_set_str(nt, cl, "orig_name", nt_str(nt, id, "orig_name"));
@@ -42159,7 +42189,7 @@ static int quant_splat_block_split(Compiler *c, int id, const int *argv, int arg
     if (nt_vis_enforce(nt, id)) nt_set_vis_enforce(nt, cl, 1);
     nt_node_set_int(nt, cl, "dyn_arm", nt_int(nt, id, "dyn_arm", 0));
     nt_node_set_ref(nt, cl, "receiver", spl_recv_clone(c, nt, recv, frecv));
-    nt_node_set_ref(nt, cl, "block", k == 0 ? blk : nt_clone_subtree(nt, blk));
+    nt_node_set_ref(nt, cl, "block", k == 0 ? blk : answers ? nt_clone_subtree(nt, blk) : -1);
     if (k == 0) {
       nt_node_set_ref(nt, cl, "arguments", -1);
       /* the block's form is the call the site's copy of the Enumerable
@@ -42172,23 +42202,26 @@ static int quant_splat_block_split(Compiler *c, int id, const int *argv, int arg
       enum_send_copy_take(nt, cl);
     }
     else {
-      int spn = nt_new_node(nt, "SplatNode");
-      nt_node_set_ref(nt, spn, "expression", nt_clone_subtree(nt, lst));
-      int an = nt_new_node(nt, "ArgumentsNode");
-      nt_node_set_arr(nt, an, "arguments", &spn, 1);
-      nt_node_set_ref(nt, cl, "arguments", an);
-      nt_node_set_int(nt, cl, "qsplat_nonempty", 1);
+      int first = ast_int(nt, 0);
+      int arg = k == 1 ? nt_new_node(nt, "SplatNode") : sd_bcall(nt, "[]", nt_clone_subtree(nt, lst), &first, 1);
+      if (k == 1) nt_node_set_ref(nt, arg, "expression", nt_clone_subtree(nt, lst));
+      nt_node_set_ref(nt, cl, "arguments", ast_args(nt, &arg, 1));
+      if (k == 1) nt_node_set_int(nt, cl, "qsplat_nonempty", 1);
     }
     /* (the method's own block handed on, nil where its caller gave none:
        the call is then the blockless one, as CRuby makes `r.none?(&nil)`,
        where the literal a forward became yielded to no block) */
-    if (fwd_own) {
+    if (fwd_own && nt_ref(nt, cl, "block") >= 0) {
       int bare = nt_clone_subtree(nt, cl);
       nt_node_set_ref(nt, bare, "block", -1);
       an_blockless_arm_name(nt, bare, id);
       cl = an_own_fwd_block_never_given(c, id) ? bare : sd_if(nt, sd_bcall(nt, "block_given?", -1, NULL, 0), cl, bare);
     }
     arms[k] = cl;
+  }
+  if (answers) {
+    int one = ast_int(nt, 1);
+    arms[1] = sd_if(nt, sd_bcall(nt, "==", sd_bcall(nt, "length", nt_clone_subtree(nt, lst), NULL, 0), &one, 1), arms[2], arms[1]);
   }
   pre[npre++] = sd_if(nt, empty, arms[0], arms[1]);
   int paren = ast_paren(nt, ast_stmts(nt, pre, npre));
@@ -42296,12 +42329,24 @@ static void splat_bare_builtin_self(Compiler *c, int id, const char *name) {
 void expand_static_splat_args(Compiler *c, int from, int count) {
   NodeTable *nt = (NodeTable *)c->nt;
   MtabMark mt_pass = mtab_mark(c);
-  for (int id = from; id < count; id++) {
+  for (int at = from; at < count; at++) {
+    int id = at;
     mtab_pop(c, mt_pass);
     if (nt_kind(nt, id) != NK_CallNode || nt_int(nt, id, "spl_over", 0)) continue;
     mtab_push_in(c, id);   /* (what the call's name asks of the tables is the call's) */
-    int an = nt_ref(nt, id, "arguments");
+    int an = nt_ref(nt, id, "arguments"), nav = 0;
     if (an < 0) continue;
+    const int *av = nt_arr(nt, an, "arguments", &nav);
+    /* (`x.any?(*a, *b)` reads one value at most, or its block: the list's length says which) */
+    if (call_args_need_list(nt, av, nav) && nt_ref(nt, id, "receiver") >= 0 && nt_str(nt, id, "name") &&
+        (is_quantifier(nt_str(nt, id, "name")) ||
+         (nt_ref(nt, id, "block") >= 0 && splat_value_or_block_name(nt_str(nt, id, "name")))) &&
+        !prog_defines_method_named(nt, nt_str(nt, id, "name")) && !prog_defines_method_named(nt, "method_missing") &&
+        call_args_as_list(c, id)) {
+      /* (the dispatch on the list's length is a plain call's) */
+      if (nt_safe_nav(nt, id)) id = fwd_split_safe_nav(c, id);
+      an = nt_ref(nt, id, "arguments");
+    }
     int argc = 0; const int *argv0 = nt_arr(nt, an, "arguments", &argc);
     if (!argv0 || argc < 1 || argc > 24) continue;
     /* copied out: synthesizing a node can realloc the table and leave the
@@ -42464,7 +42509,7 @@ void expand_static_splat_args(Compiler *c, int from, int count) {
          operand as one more positional, empty or not: one of a name that
          takes no keywords spreads its send's held list instead,
          dsend_kwless_fallback, and is looked at again) */
-      if (n >= 0 && dsend_kwless_fallback(c, id)) { id--; continue; }
+      if (n >= 0 && dsend_kwless_fallback(c, id)) { at--; continue; }
       /* slice has no arity to expand to on purpose (see the table). Leave the
          splat as it stands rather than refusing the program: Hash#slice's
          emitter iterates it, which is what the call means. */

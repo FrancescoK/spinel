@@ -30447,9 +30447,8 @@ int cplan_blank_slate_lacks(Compiler *c, int id, int k, const char *name, int *m
   return 1;
 }
 
-/* Does the program define or alias instance method name on class ci's chain (a version of a history there, a mixin's
-   or a root reopening's too)? */
-static int builtin_name_redefined(Compiler *c, int ci, const char *name) {
+/* See call_plan.h (a version of a history there counts). */
+int cplan_name_redefined(Compiler *c, int ci, const char *name) {
   ElabVersion vs[VER_MAX_ARMS];
   int nv = elab_chain_versions(c, ci, 0, name, vs, VER_MAX_ARMS);
   if (nv < 0 || nv >= VER_MAX_ARMS) return 1;
@@ -30494,7 +30493,7 @@ int cplan_builtin_missing(Compiler *c, int id, int core, const char *name, int *
          a place where the program's def does not run, so its point proves nothing, and the answer stays with the
          run, *undef -1. Where the program defines the name too, the run's cells do not tell the undef apart, and
          the old answer stays) */
-      LoadPoint dp = def >= 0 && (def < c->parsed_nodes || builtin_name_redefined(c, ci, name)) ? elab_point_of(c, def)
+      LoadPoint dp = def >= 0 && (def < c->parsed_nodes || cplan_name_redefined(c, ci, name)) ? elab_point_of(c, def)
                                                                                                  : (LoadPoint){ -1, -1, -1 };
       own = dp.region >= 0 && (elab_own_undef_at(c, ci, name, dp) || elab_own_removed_at(c, ci, name, dp)) &&
             !elab_method_recorded_after(c, ci, name, dp);

@@ -14963,6 +14963,50 @@ static int desugar_class_value_builtin_cmethod_run(Compiler *c) {
   return changed;
 }
 
+static void cow_fact_like(NodeTable *nt, int node, int recv);
+/* The lowering, by sort, of `t.max(n) { }` or `t.max(*a) { }`, asked at a call made after the load, which asks it of
+   a written one. An arm of a send stays the arm, by its dyn_name. */
+static void minmax_lower_at(Compiler *c, int id) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  char *dn = nt_str(nt, id, "dyn_name") ? sp_xstrdup(nt_str(nt, id, "dyn_name")) : NULL;
+  int arm = (int)nt_int(nt, id, "dyn_arm", 0), fwd = (int)nt_int(nt, id, "dyn_fwd", 0), base = nt->count;
+  /* (the copies of the receiver hold what it holds: a class with a method_missing is found by it) */
+  int r = nt_ref(nt, id, "receiver");
+  if (!nt_int(nt, r, "fact_like", 0)) cow_fact_like(nt, r, r);
+  lower_row_visit_at(c, LW_ENUM_CHAIN_SHAPES, id);
+  expand_static_splat_args(c, base, nt->count);
+  if (arm) nt_node_set_int(nt, id, "dyn_arm", arm);
+  if (dn) nt_node_set_str(nt, id, "dyn_name", dn);
+  if (fwd) nt_node_set_int(nt, id, "dyn_fwd", fwd);
+  free(dn);
+}
+static int minmax_with_block(const NodeTable *nt, int id) {
+  return nt_kind(nt, id) == NK_CallNode && is_minmax_query(nt_str(nt, id, "name")) &&
+         nt_ref(nt, id, "receiver") >= 0 && nt_ref(nt, id, "block") >= 0;
+}
+/* ...of each of the calls from..to that has a count, as the length of a splat gives it, or a lone splat no length was
+   asked of (expand_static_splat_args): the lowering reads its length. */
+static void minmax_lower_counts(Compiler *c, int from, int to) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  for (int j = from; j < to; j++) {
+    int n = 0;
+    if (minmax_with_block(nt, j)) nt_call_args(nt, j, &n);
+    if (n == 1) minmax_lower_at(c, j);
+  }
+}
+/* The splats of the calls from..to by their length, and a min's or a max's with a block after them. Several arguments
+   with a splat among them, or a lone `**`, are one list, which the lowering reads. */
+static void minmax_expand(Compiler *c, int from, int to, int base) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  for (int j = from; j < to; j++) {
+    int n = 0;
+    const int *av = minmax_with_block(nt, j) ? nt_call_args(nt, j, &n) : NULL;
+    if (av && call_args_need_list(nt, av, n)) minmax_lower_at(c, j);
+  }
+  expand_static_splat_args(c, from, to);
+  if (from < base) minmax_lower_counts(c, from, to);
+  minmax_lower_counts(c, base, nt->count);
+}
 int desugar_public_send_recv(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = 0;
@@ -15071,13 +15115,13 @@ int desugar_public_send_recv(Compiler *c) {
     comp_stamp_scope_from(c, base, id);
     /* (a builtin subclass's maker, `Row.send(:new, 1)`: as the written call was, by the pass that ran before) */
     an_rewrite_sent_subclass_new(c, id);
-    expand_static_splat_args(c, id, id + 1);
     /* `r.send(:max, n) { cmp }` is max(n) with a block now, which the load
        stage's lowering serves (by sort) and the call's emitter does not:
        the lowering is asked at the call, as at a written one */
     /* (and so is the transform the bang forms splice back with replace) */
-    if ((((sp_streq(namebuf, "max") || sp_streq(namebuf, "min")) ||
-          sp_streq(namebuf, "transform_values!") || sp_streq(namebuf, "transform_keys!")) && nt_ref(nt, id, "block") >= 0) ||
+    if (is_minmax_query(namebuf)) minmax_expand(c, id, id + 1, base);
+    else expand_static_splat_args(c, id, id + 1);
+    if (((sp_streq(namebuf, "transform_values!") || sp_streq(namebuf, "transform_keys!")) && nt_ref(nt, id, "block") >= 0) ||
         sp_streq(namebuf, "transform_keys"))
       lower_row_visit_at(c, LW_ENUM_CHAIN_SHAPES, id);
     changed = 1;
@@ -18233,7 +18277,6 @@ static int dsend_drop_vis_block(Compiler *c) {
     }
   return changed;
 }
-static int fwd_split_safe_nav(Compiler *c, int id);
 static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix, int *ex, TyKind ty, int order,
                                int ahead_all, int **ahead, int *nahead);
 static int fwd_hoist_temp(Compiler *c, int id, int k, int e, int *stm, int *ns);
@@ -20217,28 +20260,7 @@ static void dsend_hoist_recv_and_finalize(Compiler *c, NodeTable *nt, const Dsen
   }
   if (st->computed || narm > 0) nt_node_set_int(nt, id, "dyn_send_complete", 1);
   comp_stamp_nodes_from(c, base, id);
-  expand_static_splat_args(c, base, nt->count);
-
-  int an = 0; const int *av = nt_arr(nt, id, "dyn_send_arms", &an);
-  int *aw = an > 0 ? sp_xmalloc(sizeof(int) * (size_t)an) : NULL;
-  if (an > 0) memcpy(aw, av, sizeof(int) * (size_t)an);
-  for (int k = 0; k < an; k++) {
-    int a = aw[k], jn = 0;
-    const char *an_nm = nt_str(nt, a, "dyn_name");
-    if (nt_kind(nt, a) != NK_CallNode || !an_nm || !nt_str(nt, a, "name") ||
-        !(sp_streq(an_nm, "max") || sp_streq(an_nm, "min")) || !sp_streq(nt_str(nt, a, "name"), an_nm) ||
-        nt_ref(nt, a, "block") < 0) continue;
-    const int *jv = nt_call_args(nt, a, &jn);
-    if (jn != 1 || nt_kind(nt, jv[0]) == NK_SplatNode) continue;
-    char *dn = sp_xstrdup(an_nm);
-    int dfwd = (int)nt_int(nt, a, "dyn_fwd", 0);
-    lower_row_visit_at(c, LW_ENUM_CHAIN_SHAPES, a);
-    nt_node_set_int(nt, a, "dyn_arm", 1);
-    nt_node_set_str(nt, a, "dyn_name", dn);
-    if (dfwd) nt_node_set_int(nt, a, "dyn_fwd", dfwd);
-    free(dn);
-  }
-  free(aw);
+  minmax_expand(c, base, nt->count, base);
 }
 
 static int any_class_to_proc(Compiler *c);
@@ -28764,7 +28786,7 @@ static int fwd_enum_copy_call(const NodeTable *nt, int id) {
 
 /* `v&.m(args, &e)` whose e runs code, as `v.nil? ? nil : v.m(args, &e)`, v read once: the forward puts e ahead of the
    call, and for a nil v neither e nor an argument runs. The call v.m(args, &e) */
-static int fwd_split_safe_nav(Compiler *c, int id) {
+int fwd_split_safe_nav(Compiler *c, int id) {
   NodeTable *nt = (NodeTable *)c->nt;
   int base = nt->count, encl = c->nscope[id], owner = id, rv = nt_ref(nt, id, "receiver"), stm[3], ns = 0, r = rv;
   while (nt_kind(nt, rv) == NK_CallNode && (nt_str(nt, rv, "enum_hop") || nt_str(nt, rv, "enum_recv")) && nt_ref(nt, rv, "receiver") >= 0) {
@@ -44189,6 +44211,18 @@ static int spl_find_marked(const NodeTable *nt, int n, const char *key) {
   for (NtChildIter ci = nt_children(nt, n); r < 0 && nt_child_next(nt, &ci, &ch); ) r = spl_find_marked(nt, ch, key);
   return r;
 }
+/* The raise, marked key, of the dispatch disp on a splat's length: what its last else holds. (An arm may hold a dispatch
+   of its own.) */
+static int spl_disp_raise(const NodeTable *nt, int disp, const char *key) {
+  int n = disp;
+  while (n >= 0 && nt_kind(nt, n) == NK_IfNode) {
+    int sub = nt_ref(nt, n, "subsequent"), sn = 0;
+    int es = sub >= 0 && nt_kind(nt, sub) == NK_ElseNode ? nt_ref(nt, sub, "statements") : -1;
+    const int *ev = es >= 0 ? nt_arr(nt, es, "body", &sn) : NULL;
+    n = ev && sn == 1 ? ev[0] : -1;
+  }
+  return spl_find_marked(nt, n, key);
+}
 /* The call of the first arm of a dispatch on a splat's length
    (splat_dispatch_on_length), whose count is the fewest: under the test of a
    block it may be given, the call with the block. */
@@ -44217,7 +44251,7 @@ int desugar_callable_index_splat(Compiler *c) {
     if (at < 0 || nt_kind(nt, disp) != NK_IfNode) continue;
     int first = spl_disp_first_call(nt, disp);
     int recv = first >= 0 ? nt_ref(nt, first, "receiver") : -1;
-    int rz = spl_find_marked(nt, disp, "sdl_idx_raise");
+    int rz = spl_disp_raise(nt, disp, "sdl_idx_raise");
     int size = rz >= 0 ? spl_find_marked(nt, rz, "sdl_idx_given") : -1;
     if (recv < 0 || size < 0) continue;
     TyKind rt = infer_type(c, recv);
@@ -44314,7 +44348,7 @@ int desugar_boxed_splat_arity_raise(Compiler *c) {
   for (int disp = 0, n0 = nt->count; disp < n0; disp++) {
     if (!nt_int(nt, disp, "sdl_disp", 0) || nt_kind(nt, disp) != NK_IfNode) continue;
     int fixed = (int)nt_int(nt, disp, "sdl_disp", 0) - 1;
-    int rz = spl_find_marked(nt, disp, "sdl_raise");
+    int rz = spl_disp_raise(nt, disp, "sdl_raise");
     int size = rz >= 0 ? spl_find_marked(nt, rz, "sdl_given") : -1;
     int first = spl_disp_first_call(nt, disp);
     int recv = first >= 0 ? nt_ref(nt, first, "receiver") : -1;
@@ -44763,16 +44797,10 @@ int desugar_builtin_splat_forward(Compiler *c) {
          (lr_unplaced), which places them there */
       nt_pass_flag_set(nt, j, NT_PF_NODE_IN_PLACE);
     }
-    /* (a boxed receiver's arm `t.max(a[0], &b)` is max(n) with a block,
-       which the load stage's lowering serves, by sort, and no boxed route
-       does: the lowering is asked at the arm, as at a written one) */
-    if (boxed && (sp_streq(nm, "max") || sp_streq(nm, "min")))
-      for (int j = base, n1 = nt->count; j < n1; j++) {
-        int jn = 0;
-        if (nt_kind(nt, j) != NK_CallNode || !nt_str(nt, j, "name") || !sp_streq(nt_str(nt, j, "name"), nm)) continue;
-        (void)nt_call_args(nt, j, &jn);
-        if (nt_ref(nt, j, "block") >= 0 && jn == 1) lower_row_visit_at(c, LW_ENUM_CHAIN_SHAPES, j);
-      }
+    /* (an arm `t.max(a[0], &b)` is max(n) with a block, which the load
+       stage's lowering serves, by sort, and no emitter does: the lowering
+       is asked at the arm, as at a written one) */
+    if (is_minmax_query(nm)) minmax_lower_counts(c, base, nt->count);
     changed = 1;
   }
   return changed;

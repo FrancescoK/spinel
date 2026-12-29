@@ -1,0 +1,41 @@
+true
+true
+false
+false
+true
+true
+[ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]
+false
+true
+false
+true
+false
+false
+true
+true
+[ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]
+true
+false
+true
+true
+false
+false
+true
+true
+[ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]
+false
+true
+[NoMethodError, "undefined method 'any?' for an instance of Integer"]
+[NoMethodError, "undefined method 'any?' for an instance of Integer"]
+[NoMethodError, "undefined method 'any?' for an instance of Integer"]
+[NoMethodError, "undefined method 'any?' for an instance of Integer"]
+[NoMethodError, "undefined method 'all?' for an instance of Integer"]
+[NoMethodError, "undefined method 'all?' for an instance of Integer"]
+[NoMethodError, "undefined method 'all?' for an instance of Integer"]
+[NoMethodError, "undefined method 'none?' for an instance of Integer"]
+[NoMethodError, "undefined method 'one?' for an instance of Integer"]
+false
+true
+false
+true
+true

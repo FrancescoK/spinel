@@ -1,0 +1,21 @@
+[:any?, [], 4]
+[:any?, [1], 4]
+[:own, [], true]
+[:own, [1], true]
+false
+false
+true
+true
+[:none?, [], 4]
+[:none?, [1], 4]
+true
+true
+false
+false
+[:all?, [], 4]
+[:all?, [1], 4]
+[:set, [], true]
+[:set, [1], true]
+true
+false
+[:any?, [1, 2], 4]
