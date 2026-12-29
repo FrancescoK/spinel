@@ -1,0 +1,35 @@
+[Only]
+NoMethodError
+[Integer, Integer]
+[7, 8]
+[Integer, Integer]
+[1, 2]
+[Integer, Integer]
+[1, 2]
+[Integer]
+[1]
+[Integer, Integer]
+[1, 2]
+[Integer, Integer]
+[1, 2]
+[Integer]
+NoMethodError
+NoMethodError
+NoMethodError
+1
+[1]
+1
+[1]
+1
+[1]
+1
+[1]
+1
+[1]
+NoMethodError
+NoMethodError
+[NoMethodError, "undefined method 'to_a' for an instance of Only"]
+[NoMethodError, "undefined method 'min' for an instance of Only"]
+[NoMethodError, "undefined method 'include?' for an instance of Only"]
+[NoMethodError, "undefined method 'each_slice' for an instance of Only"]
+[NoMethodError, "undefined method 'inject' for an instance of Only"]

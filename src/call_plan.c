@@ -43119,7 +43119,8 @@ CplanClassHook cplan_to_a_hook(Compiler *c, int host, int op, int cid, char *err
     if (ar_mi >= 0 && !c->scopes[ar_mi].is_cmethod && call_static_arity_error(c, &c->scopes[ar_mi], 0, NULL, dst, dcap))
       return none;
   }
-  if (c->classes[cid].is_data) return none;
+  /* (a class with an #each and no Enumerable has no to_a: `[*x]` holds x) */
+  if (c->classes[cid].is_data || !comp_enum_behind(c, cid)) return none;
   return cplan_enum_helper_hook(c, cid, "__enum_to_a");
 }
 
