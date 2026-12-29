@@ -1,0 +1,14 @@
+NoMethodError: undefined method 'each' for nil
+NoMethodError: undefined method 'delete_if' for nil
+NoMethodError: undefined method 'each' for nil
+NoMethodError: undefined method 'delete_if' for nil
+NoMethodError: undefined method 'each' for an instance of Integer
+NoMethodError: undefined method 'delete_if' for an instance of Integer
+NoMethodError: undefined method 'each' for an instance of Integer
+NoMethodError: undefined method 'delete_if' for an instance of Integer
+ArgumentError: wrong number of arguments (given 1, expected 0)
+ArgumentError: wrong number of arguments (given 1, expected 0)
+ArgumentError: wrong number of arguments (given 1, expected 0)
+ArgumentError: wrong number of arguments (given 1, expected 0)
+NoMethodError: undefined method 'delete_if' for an instance of Range
+NoMethodError: undefined method 'delete_if' for an instance of Range

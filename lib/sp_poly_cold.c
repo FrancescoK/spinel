@@ -20109,12 +20109,14 @@ void sp_poly_iter_check(sp_RbVal v, const char *m) { v = sp_arr_res(v);
   /* a Float range cannot be enumerated (from Float, or from NilClass when it
      is beginless), and neither can a beginless Integer one: CRuby's
      TypeError, where the walk below started at the stored extreme */
-  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_FLOAT_RANGE && v.v.p)
-    sp_frange_iter_raise(*(sp_FloatRange *)v.v.p, strcmp(m, "reverse_each") == 0 ? 2 : 0);
+  int from_float = v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_FLOAT_RANGE && v.v.p;
+  int from_nil = v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_RANGE && v.v.p && ((sp_Range *)v.v.p)->nobeg &&
+                 sp_range_step(*(sp_Range *)v.v.p) > 0;
+  /* (nor has a Range a delete_if or a map! to refuse it in) */
+  if ((from_float || from_nil) && !sp_poly_responds_builtin(v, m)) sp_raise_poly_nomethod(m, v);
+  if (from_float) sp_frange_iter_raise(*(sp_FloatRange *)v.v.p, strcmp(m, "reverse_each") == 0 ? 2 : 0);
   if (strcmp(m, "reverse_each") == 0) sp_rev_end_check(v);
-  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_RANGE && v.v.p &&
-      ((sp_Range *)v.v.p)->nobeg && sp_range_step(*(sp_Range *)v.v.p) > 0)
-    sp_range_nil_begin_raise();
+  if (from_nil) sp_range_nil_begin_raise();
   /* a boxed index search's or gsub's Enumerator: this walk does not compute its result */
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p && strcmp(m, "each") == 0)
     sp_enum_index_search_each_raise(v.v.p);

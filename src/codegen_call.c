@@ -18749,7 +18749,9 @@ static int emit_enum_proc_call(Compiler *c, int id, int recv, TyKind rt, const c
     emit_root_rbval(&expr, tn, rb.p ? rb.p : "sp_box_nil()", " ");
     Buf check = {0};
     emit_walk_count_check(c, name, tn, argc, argv, &expr, &check);
-    if (may_make) buf_printf(&expr, "if (_t%d) ", proc);
+    /* (with no block, a value that has no such method raises its NoMethodError ahead of the count) */
+    if (may_make && check.p) buf_printf(&expr, "if (!_t%d) sp_poly_walk_check(_t%d, \"%s\"); else ", proc, tn, name);
+    else if (may_make) buf_printf(&expr, "if (_t%d) ", proc);
     if (sp_streq(name, "to_a") || sp_streq(name, "to_h"))
       buf_printf(&expr, "if ((_t%d.tag != SP_TAG_NIL && _t%d.tag != SP_TAG_OBJ) || sp_rbval_is_string(_t%d)) ", tn, tn, tn);
     /* (a String's sum is its checksum, which the walk answers) */

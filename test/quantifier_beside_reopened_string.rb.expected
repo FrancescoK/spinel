@@ -1,0 +1,8 @@
+true
+true
+:string
+:string
+undefined method 'any?' for an instance of Symbol
+undefined method 'any?' for an instance of Integer
+undefined method 'any?' for nil
+undefined method 'any?' for an instance of Float

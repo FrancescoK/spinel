@@ -8076,6 +8076,9 @@ int emit_predicate_expr(Compiler *c, int id, Buf *b) {
     }
     emit_indent(g_pre, g_indent);
     emit_poly_iter_obj_reject_as(c, id, trecv, name, enum_walk_name(c, id, recv, name), g_pre);
+    /* (a value with no walk at all, a Symbol where the program gives String the name, has no members to count) */
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "if (!sp_rbval_is_array(_t%d)) sp_poly_iter_check(_t%d, \"%s\");\n", trecv, trecv, enum_walk_name(c, id, recv, name));
     emit_indent(g_pre, g_indent);
     emit_poly_iter_obj_normalize(c, id, trecv, g_pre);
     emit_walk_arity_raise(c, id, recv, name, trecv, g_indent, g_pre);
