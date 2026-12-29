@@ -1,0 +1,6 @@
+195
+2
+"AB"
+[NoMethodError, "undefined method 'none' for an instance of String"]
+195
+[97, 98]

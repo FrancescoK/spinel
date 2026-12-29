@@ -18295,7 +18295,7 @@ static void dsend_hold_operands(Compiler *c, int id, int last) {
     int blk = nt_ref(nt, id, "block");
     nt_node_set_ref(nt, blk, "expression", fwd_hoist_temp(c, id, DSA_TEMP + 1 + argc, nt_ref(nt, blk, "expression"), stm, &ns));
   }
-  nt_node_set_arr(nt, nt_ref(nt, id, "arguments"), "arguments", av, argc);
+  nt_node_set_ref(nt, id, "arguments", ast_args(nt, av, argc));
   comp_stamp_new_scope(c, base, encl);
   fwd_wrap_call(c, id, stm, ns);
   if (nilt >= 0) {
@@ -25940,7 +25940,9 @@ static int fwd_part_hoists(Compiler *c, int x, int read) {
    `tmp = [*e]`, as CRuby expands it there, whatever reads it: the
    conversion may change its Array through another name. A last, lone one
    passes its Array, which the call reads.
-   stm has room for the writes (fwd_arg_slots). */
+   stm has room for the writes (fwd_arg_slots). The argument that reads the
+   temps is a node of its own: another arm of the call may hold a's, where
+   the temps are not written. */
 static int fwd_arg_slots(const NodeTable *nt, int a) {
   int en = 0;
   if (nt_kind(nt, a) == NK_KeywordHashNode) nt_arr(nt, a, "elements", &en);
@@ -25957,23 +25959,31 @@ static int fwd_arg_hoist(Compiler *c, int id, int k, int a, int early, int late,
       nt_node_set_ref(nt, sp, "expression", ex);
       ex = ast_array(nt, &sp, 1);
     }
+    a = nt_clone_node(nt, a);
     nt_node_set_ref(nt, a, "expression", fwd_hoist_temp(c, id, k, ex, stm, ns));
     return a;
   }
   if (ak == NK_KeywordHashNode) {
-    int en = 0; const int *el = nt_arr(nt, a, "elements", &en);
+    int en = 0, held = 0; const int *ev = nt_arr(nt, a, "elements", &en);
+    int *el = sp_xmalloc(sizeof(int) * (size_t)(en ? en : 1));
+    memcpy(el, ev, sizeof(int) * (size_t)en);
     for (int e = 0; e < en; e++) {
-      if (nt_kind(nt, el[e]) == NK_AssocSplatNode) {   /* `**opts`: its hash */
-        int v = nt_ref(nt, el[e], "value");
-        if (fwd_part_hoists(c, v, e < early ? 2 : late)) nt_node_set_ref(nt, el[e], "value", fwd_hoist_temp(c, id, k * 64 + 2 * e, v, stm, ns));
-        continue;
-      }
-      if (nt_kind(nt, el[e]) != NK_AssocNode) continue;
-      int key = nt_ref(nt, el[e], "key"), val = nt_ref(nt, el[e], "value");
-      if (fwd_part_hoists(c, key, e < early || (e == early && bo_may_act(c, val)) ? 2 : late))
-        nt_node_set_ref(nt, el[e], "key", fwd_hoist_temp(c, id, k * 64 + 2 * e, key, stm, ns));
-      if (fwd_part_hoists(c, val, e < early ? 2 : late)) nt_node_set_ref(nt, el[e], "value", fwd_hoist_temp(c, id, k * 64 + 2 * e + 1, val, stm, ns));
+      int pair = nt_kind(nt, el[e]) == NK_AssocNode;
+      if (!pair && nt_kind(nt, el[e]) != NK_AssocSplatNode) continue;
+      int key = pair ? nt_ref(nt, el[e], "key") : -1, val = nt_ref(nt, el[e], "value");   /* (`**opts`: its hash) */
+      int hk = pair && fwd_part_hoists(c, key, e < early || (e == early && bo_may_act(c, val)) ? 2 : late);
+      int hv = fwd_part_hoists(c, val, e < early ? 2 : late);
+      if (!hk && !hv) continue;
+      el[e] = nt_clone_node(nt, el[e]);
+      if (hk) nt_node_set_ref(nt, el[e], "key", fwd_hoist_temp(c, id, k * 64 + 2 * e, key, stm, ns));
+      if (hv) nt_node_set_ref(nt, el[e], "value", fwd_hoist_temp(c, id, k * 64 + 2 * e + pair, val, stm, ns));
+      held = 1;
     }
+    if (held) {
+      a = nt_clone_node(nt, a);
+      nt_node_set_arr(nt, a, "elements", el, en);
+    }
+    free(el);
     return a;
   }
   return fwd_part_hoists(c, a, early > 0 ? 2 : late) ? fwd_hoist_temp(c, id, k, a, stm, ns) : a;
@@ -26048,9 +26058,9 @@ static void fwd_hoist_callable(Compiler *c, int id, int blk, const char *prefix,
   free(acts); free(expands);
   for (int k = 0; k < ac; k++)
     if (aidx[k] == 0) {   /* (a call's arguments sit together) */
-      int qn = 0, qa = nt_ref(nt, acall[k], "arguments");
-      nt_arr(nt, qa, "arguments", &qn);
-      nt_node_set_arr(nt, qa, "arguments", nav + k, qn);
+      int qn = 0;
+      nt_call_args(nt, acall[k], &qn);
+      if (memcmp(nav + k, av + k, sizeof(int) * (size_t)qn)) nt_node_set_ref(nt, acall[k], "arguments", ast_args(nt, nav + k, qn));
     }
   free(chain); free(av); free(acall); free(aidx); free(nav);
   stm[ns++] = w;

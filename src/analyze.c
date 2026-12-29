@@ -9269,6 +9269,16 @@ static int minmax_owner_path(NodeTable *nt, const int *par, int at, int cp) {
   nt_node_set_ref(nt, n, "parent", pc);
   return n;
 }
+/* The copy n of the operand o, of the call minmax_n_branch puts in both its arms: where the call is itself an arm of a
+   send by a run-time name, which runs its operands ahead of the arms, the copy reads what o was held in
+   (dsend_bind_copies). */
+static void minmax_copy_of(NodeTable *nt, int o, int n) {
+  if (o < 0 || n < 0) return;
+  if (!nt_int(nt, n, "dsend_copy_of", 0)) nt_node_set_int(nt, n, "dsend_copy_of", o + 1);
+  NtChildIter io = nt_children(nt, o), in = nt_children(nt, n);
+  int co, cn;
+  while (nt_child_next(nt, &io, &co) && nt_child_next(nt, &in, &cn)) minmax_copy_of(nt, co, cn);
+}
 static int minmax_n_branch(Compiler *c, LowerCtx *lc, int id, int recv, const char *nm) {
   NodeTable *nt = (NodeTable *)c->nt;
   int owners[16], no = 0, any = 0;
@@ -9316,6 +9326,10 @@ static int minmax_n_branch(Compiler *c, LowerCtx *lc, int id, int recv, const ch
   snprintf(hn, sizeof hn, "__minmax_recv_%s", comp_node_tag(c, id));
   int lowered = nt_clone_subtree(nt, id), kept = nt_clone_subtree(nt, id);
   nt_node_set_int(nt, kept, "minmax_kept", 1);
+  if (nt_int(nt, id, "dyn_arm", 0)) {
+    minmax_copy_of(nt, nt_ref(nt, id, "arguments"), nt_ref(nt, lowered, "arguments"));
+    minmax_copy_of(nt, nt_ref(nt, id, "arguments"), nt_ref(nt, kept, "arguments"));
+  }
   if (held) {
     nt_node_set_ref(nt, lowered, "receiver", ast_lvar_read(nt, hn));
     nt_node_set_ref(nt, kept, "receiver", ast_lvar_read(nt, hn));
@@ -41762,6 +41776,7 @@ static int splat_disp_new_call(Compiler *c, const SplatDispPlan *P, int copy_loc
   if (nt_vis_enforce(nt, id)) nt_set_vis_enforce(nt, cl, 1);
   if (nt_int(nt, id, "dyn_arm", 0) && nt_self_receiver_made(nt, id)) nt_node_set_int(nt, cl, "self_made", 1);
   if (copy_dyn) nt_node_set_int(nt, cl, "dyn_arm", nt_int(nt, id, "dyn_arm", 0));
+  if (nt_int(nt, id, "minmax_kept", 0)) nt_node_set_int(nt, cl, "minmax_kept", 1);
   if (P->is_bcall) nt_mark_builtin_call(nt, cl);
   if (cplan_pin_scope(c, id) >= 0) cplan_ver_pin(c, cl, cplan_pin_scope(c, id));
   nt_node_set_ref(nt, cl, "receiver", spl_recv_clone(c, nt, P->recv, P->frecv));
@@ -44248,14 +44263,14 @@ static int desugar_mutator_recv_rebind(Compiler *c) {
     nt_node_set_ref(nt, w, "value", vr);
     int nc = bo_shallow_copy(nt, id);
     if (nc < 0) continue;
-    long long bl = nt_int(nt, base, "node_line", 0), bf = nt_int(nt, base, "node_file", 0),
-              bc = nt_int(nt, base, "node_col", 0);
-    nt_node_reset_keep_loc(nt, base, "LocalVariableReadNode");
-    nt_node_set_str(nt, base, "name", tn);
-    nt_node_set_int(nt, base, "rr_snapshot", 1);
-    nt_node_set_int(nt, vr, "node_line", bl);
-    nt_node_set_int(nt, vr, "node_file", bf);
-    nt_node_set_int(nt, vr, "node_col", bc);
+    nt_copy_loc(nt, vr, base);
+    /* (a read of its own, since the arms of a send have the one node for their receiver) */
+    int snap = nt_new_node(nt, "LocalVariableReadNode"), link = nc;
+    nt_copy_loc(nt, snap, base);
+    nt_node_set_str(nt, snap, "name", tn);
+    nt_node_set_int(nt, snap, "rr_snapshot", 1);
+    while (nt_ref(nt, link, "receiver") != base) link = nt_ref(nt, link, "receiver");
+    nt_node_set_ref(nt, link, "receiver", snap);
     scope_local_intern(sc, tn);
     int stm[2] = { w, nc };
     int stmts = ast_stmts(nt, stm, 2);
