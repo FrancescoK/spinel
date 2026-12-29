@@ -3629,7 +3629,7 @@ int emit_op_method_arity(Compiler *c, const BopCtx *x, Buf *b) {
       if (rp >= 0) {
         NodeKind rk = nt_kind(c->nt, rp);
         if (rk == NK_RestParameterNode) has_rest = 1;
-        else ok = 0;  /* e.g. ImplicitRestNode: leave unsupported */
+        else if (rk != NK_ImplicitRestNode) ok = 0;   /* (a define_method block's `|a, |` takes one) */
       }
       int kn = 0;
       const int *kws = nt_arr(c->nt, pn, "keywords", &kn);

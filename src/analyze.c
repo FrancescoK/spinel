@@ -6522,7 +6522,7 @@ static int data_new_recv_class(Compiler *c, int id, int recv) {
 /* Does the node sit straight in an ordinary class body, where a definer gives instances their method and leaves
    the class's `new` alone? A singleton class, a module (it may be extended), a def, a block or the top level leaves
    that open. */
-static int in_plain_class_body(const NodeTable *nt, const int *parent, int id) {
+int in_plain_class_body(const NodeTable *nt, const int *parent, int id) {
   for (int p = parent[id]; p >= 0; p = parent[p]) {
     NodeKind k = nt_kind(nt, p);
     if (k == NK_ClassNode) {

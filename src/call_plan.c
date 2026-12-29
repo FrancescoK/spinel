@@ -21900,13 +21900,22 @@ static int cplan_class_op_kept(Compiler *c, int core, const char *cls, const cha
     if (builtin_owns_instance_method(a, op)) return 1;
   return !elab_main_answers(c, op);
 }
+/* the place of an operator in scalar_ops, CPLAN_NSCALAR_OPS for any other name */
+static int cplan_scalar_op_at(const char *name) {
+  int at = 0;
+  while (name && at < CPLAN_NSCALAR_OPS && !sp_streq(scalar_ops[at], name)) at++;
+  return name ? at : CPLAN_NSCALAR_OPS;
+}
 /* See call_plan.h. */
 int cplan_scalar_op_kept(Compiler *c, TyKind kind, const char *op) {
-  int at = 0, row = kind == TY_INT ? 0 : kind == TY_FLOAT ? 1 : kind == TY_BOOL ? 2 : -1;
-  while (op && at < CPLAN_NSCALAR_OPS && !sp_streq(scalar_ops[at], op)) at++;
-  if (!op || row < 0 || at == CPLAN_NSCALAR_OPS) return 0;
+  return cplan_scalar_op_at(op) < CPLAN_NSCALAR_OPS && cplan_scalar_method_kept(c, kind, op);
+}
+/* See call_plan.h. */
+int cplan_scalar_method_kept(Compiler *c, TyKind kind, const char *op) {
+  int at = cplan_scalar_op_at(op), row = kind == TY_INT ? 0 : kind == TY_FLOAT ? 1 : kind == TY_BOOL ? 2 : -1;
+  if (!op || row < 0) return 0;
   /* (the record is final once the analysis is: the answers are kept from there on, 1 more than each) */
-  unsigned char *kept = c->repr_sealed ? &cplan_memo(c)->op_kept[row][at] : NULL;
+  unsigned char *kept = c->repr_sealed && at < CPLAN_NSCALAR_OPS ? &cplan_memo(c)->op_kept[row][at] : NULL;
   if (kept && *kept) return *kept - 1;
   int ans = row == 0 ? cplan_class_op_kept(c, CORE_INTEGER, "Integer", op)
           : row == 1 ? cplan_class_op_kept(c, CORE_FLOAT, "Float", op)

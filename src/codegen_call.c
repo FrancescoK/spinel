@@ -3654,7 +3654,8 @@ int method_scope_arity(Compiler *c, int target, int *out) {
     int rp = nt_ref(nt, pn, "rest");
     if (rp >= 0) {
       NodeKind rk = nt_kind(nt, rp);
-      if (rk == NK_RestParameterNode) has_rest = 1; else return 0;
+      if (rk == NK_RestParameterNode) has_rest = 1;
+      else if (rk != NK_ImplicitRestNode) return 0;   /* (a define_method block's `|a, |` takes one) */
     }
     int kn = 0; const int *kws = nt_arr(nt, pn, "keywords", &kn);
     if (kn > 0) kw_block = 1;

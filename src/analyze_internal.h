@@ -505,8 +505,10 @@ int demr_user_method_ignores_block(Compiler *c, int er);
 /* Can no method of the program take `name`: no def of it or of method_missing, and no alias, define_method, attr_* or Struct / Data member that names it (or names a method only the run time knows)? */
 int an_name_binder_free(Compiler *c, const char *name);
 /* ...as how asks (NB_*): does no def (NB_NO_DEFS: no def counts), alias, define_method, attr_* or Struct / Data
-   member make a method `name`, nor a method_missing def take its calls (NB_MM: a method_missing counts)? */
-enum { NB_MM = 1, NB_NO_DEFS = 2 };
+   member make a method `name`, nor a method_missing def take its calls (NB_MM: a method_missing counts)?
+   NB_ELSEWHERE: only one that may define in a class other than the one whose body it stands in, or that it makes. */
+enum { NB_MM = 1, NB_NO_DEFS = 2, NB_ELSEWHERE = 4, NB_HOWS = 8 };
+int in_plain_class_body(const NodeTable *nt, const int *parent, int id);   /* analyze.c */
 int an_name_maker_free(Compiler *c, const char *name, unsigned how);
 /* Does no object have a method `name`: no core class has it, and the program can make it nowhere? (analyze.c) */
 int an_name_never_made(Compiler *c, const char *name);

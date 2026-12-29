@@ -393,7 +393,8 @@ static int poll_pure_node(Compiler *c, int n, int ret_ok, int stores) {
       if (nt_is_nonpos_arg_kind(ak)) return 0;
       if (!poll_pure_node(c, av[i], ret_ok, stores)) return 0;
     }
-    if (recv >= 0 && poll_scalar_ty(comp_ntype_settled(c, recv)) && poll_pure_op(nm))
+    if (recv >= 0 && poll_scalar_ty(comp_ntype_settled(c, recv)) && poll_pure_op(nm) &&
+        cplan_scalar_method_kept(c, comp_ntype_settled(c, recv), nm))
       return an <= 1 && poll_pure_node(c, recv, ret_ok, stores) && (an == 0 || poll_scalar_ty(comp_ntype_settled(c, av[0])));
     /* a Float power, and Math's functions of Floats: libm, which touches
        nothing of the runtime (an Integer power may grow into a Bignum) */

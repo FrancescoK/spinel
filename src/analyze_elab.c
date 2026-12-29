@@ -17391,6 +17391,14 @@ static int lr_walk_one(Compiler *c, const LrWalker *w, void *ud, int cls, int sg
   lr_memo_free(&seen);
   return rc;
 }
+/* ...and cls's prepends alone */
+static int lr_walk_prepends(Compiler *c, const LrWalker *w, void *ud, int cls) {
+  LrModMemo seen;
+  lr_memo_init(&seen);
+  int rc = !lr_class(c->lrec, cls) ? -1 : lr_walk_mixins_m(c, w, ud, cls, 0, 0, 0, &seen);
+  lr_memo_free(&seen);
+  return rc;
+}
 /* Object's methods are one table: the program's reopening of Object and main's top level define into it (own is asked
    each, the reopening first). Object's step is its reopening's prepends (a top-level `prepend` does not exist), that
    table, then the includes of the reopening and of main (a top-level include is an include into Object), latest first
@@ -18152,7 +18160,11 @@ static int lr_reopen_answers(Compiler *c, const char *cls, const char *name) {
     if (lr_reopened(r, a) || k >= LR_MAIN) {
       LrVers_ v = { c, name, NULL, 0, 0 };
       LrWalker w = { .own = lr_ro_own, .mixin = lr_vv_mixin, .tail_end = LR_TAIL_N };
-      if (k < LR_MAIN || lr_walk_one(c, &w, &v, k, 0, 0)) return 1;
+      /* (the modules included into the class that owns the name stand behind its table) */
+      if (k < LR_MAIN || (builtin_owns_instance_method(a, name)
+                            ? lr_walk_prepends(c, &w, &v, k) || lr_hist(r, k, 0, name, 0) || lr_opaque_defines_name(c, k, name, 1)
+                            : lr_walk_one(c, &w, &v, k, 0, 0)))
+        return 1;
     }
     if (builtin_owns_instance_method(a, name)) return 0;
   }
@@ -18226,14 +18238,15 @@ int elab_main_answers(Compiler *c, const char *name) {
 int elab_core_class_unrecorded(Compiler *c, int slot) {
   return comp_core_class(c, slot) >= 0 && lr_core(c->lrec, slot) < LR_MAIN;
 }
-/* ...and may such a singleton method define name there: does a binder call
-   or an alias of the program make a method of the name, or does a method
-   body hold a def of it (`def m = class_eval { def +(o) = 0 }`)? */
+/* ...and may such a singleton method define name there: does the program
+   make a method of the name by a binder call or an alias that may run on
+   that class (one straight in another class's body does not), or hold a def
+   of it in a method body (`def m = class_eval { def +(o) = 0 }`)? */
 int elab_core_singleton_may_define(Compiler *c, int slot, const char *name) {
   if (!elab_core_class_unrecorded(c, slot)) return 0;
-  if (!an_name_maker_free(c, name, NB_NO_DEFS)) return 1;
-  NT_FOREACH_KIND(c->nt, NK_DefNode, d)
-    if (sp_streq(nt_str(c->nt, d, "name"), name) && elab_in_method_body(c, d)) return 1;
+  if (!an_name_maker_free(c, name, NB_NO_DEFS | NB_ELSEWHERE)) return 1;
+  for (int s = an_scopes_named_first(c, name); s >= 0; s = an_scopes_named_next(c, name, s))
+    if (c->scopes[s].def_node >= 0 && elab_in_method_body(c, c->scopes[s].def_node)) return 1;
   return 0;
 }
 /* Does a reopening of a builtin the program makes hold a method entry or a

@@ -47931,18 +47931,21 @@ static int value_block_name_free_scan(Compiler *c, const char *name, unsigned ho
   static const char *const binders[] = { "define_method", "define_singleton_method", "alias_method", "attr",
                                          "attr_reader", "attr_accessor", "attr_writer", "new", "define", NULL };
   int attrs = attr_can_make(name);
+  const int *parent = how & NB_ELSEWHERE ? nt_parents_pin(nt) : NULL;
   NT_FOREACH_KIND(nt, NK_DefNode, d) {
     const char *dn = nt_str(nt, d, "name");
     if (dn && !nt_int(nt, d, "node_bi", 0) && ((!(how & NB_NO_DEFS) && sp_streq(dn, name)) || ((how & NB_MM) && is_method_missing_method(dn)))) return 0;
   }
   NT_FOREACH_KIND(nt, NK_AliasMethodNode, a)
-    if (!nt_int(nt, a, "node_bi", 0) && value_block_lit_is(nt, nt_ref(nt, a, "new_name"), name)) return 0;
+    if (!nt_int(nt, a, "node_bi", 0) && value_block_lit_is(nt, nt_ref(nt, a, "new_name"), name) &&
+        !(parent && in_plain_class_body(nt, parent, a))) return 0;
   NT_FOREACH_KIND(nt, NK_CallNode, k) {
     const char *cn = nt_str(nt, k, "name");
     if (!cn || nt_int(nt, k, "node_bi", 0)) continue;
     int w = 0;
     while (binders[w] && !sp_streq(binders[w], cn)) w++;
     if (!binders[w] || (w >= 3 && w <= 6 && !attrs)) continue;
+    if (parent && (w >= 7 || (nt_ref(nt, k, "receiver") < 0 && in_plain_class_body(nt, parent, k)))) continue;
     int an = 0; const int *av = call_args(nt, k, &an);
     /* Struct.new / Data.define name members; another `new` takes values */
     if (w >= 7) {
@@ -47972,7 +47975,7 @@ static struct {
   unsigned version;
   unsigned long edits;
   char **key;
-  signed char (*ans)[4];
+  signed char (*ans)[NB_HOWS];
   int n, cap;
 } vbn_memo;
 static void vbn_memo_reset(const NodeTable *nt) {
@@ -47984,7 +47987,7 @@ static signed char *vbn_memo_slot(const char *name) {
   if (vbn_memo.n * 2 >= vbn_memo.cap) {
     int ocap = vbn_memo.cap, ncap = ocap ? ocap * 2 : 64;
     char **ok = vbn_memo.key;
-    signed char (*oa)[4] = vbn_memo.ans;
+    signed char (*oa)[NB_HOWS] = vbn_memo.ans;
     vbn_memo.key = sp_xcalloc((size_t)ncap, sizeof *vbn_memo.key);
     vbn_memo.ans = sp_xmalloc((size_t)ncap * sizeof *vbn_memo.ans);
     vbn_memo.cap = ncap;
@@ -48011,7 +48014,7 @@ static int value_block_name_free(Compiler *c, const char *name, unsigned how) {
   const NodeTable *nt = c->nt;
   if (vbn_memo.nt != nt || vbn_memo.count != nt->count || vbn_memo.version != nt->version || vbn_memo.edits != nt->edits)
     vbn_memo_reset(nt);
-  signed char *a = &vbn_memo_slot(name)[how & 3];
+  signed char *a = &vbn_memo_slot(name)[how & (NB_HOWS - 1)];
   if (*a < 0) *a = (signed char)value_block_name_free_scan(c, name, how);
   return *a && !comp_name_reader_any(c, name);
 }

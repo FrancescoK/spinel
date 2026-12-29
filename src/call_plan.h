@@ -3402,6 +3402,8 @@ int cplan_call_unguarded(Compiler *c, int id);
    none of these. What the operand's class does (coerce) is the reader's to ask. The reopenings are those the load
    record holds: before it is made, any reopening ahead of the builtin's method answers no. */
 int cplan_scalar_op_kept(Compiler *c, TyKind kind, const char *op);
+/* ...and is the method of any name the builtin's own there (`abs`, `succ`)? */
+int cplan_scalar_method_kept(Compiler *c, TyKind kind, const char *name);
 /* Is call `id` arithmetic (`+ - * / %` and `-@`) or a comparison that runs the
    builtin operator on plain Integers, Floats and booleans, no value of which
    can be nil; or, for a local's operator write (`a += b`), is its operator? */
