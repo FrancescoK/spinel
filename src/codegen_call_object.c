@@ -868,9 +868,10 @@ static void emit_ie_nonobj_block(Compiler *c, int id, const NodeTable *nt, int r
   int niac; const int *niav = nt_call_args(nt, id, &niac);
   int nbody = nt_ref(nt, nblk, "body");
   int nbn = 0; const int *nbb = nbody >= 0 ? nt_arr(nt, nbody, "body", &nbn) : NULL;
-  /* A class method's own self keeps its ivars; any other non-object has no
-     ivar layout so reads yield nil and writes are refused. */
-  int own_self = nrt == TY_CLASS && nt_kind(nt, recv) == NK_SelfNode &&
+  /* A class method's own self keeps its ivars, and so does main at the top
+     level (`instance_exec { @x }`); any other non-object has no ivar layout
+     so reads yield nil and writes are refused. */
+  int own_self = (nrt == TY_CLASS || self_is_main(c, recv)) && nt_kind(nt, recv) == NK_SelfNode &&
                  !g_cg.self.ie_nil_ivars && g_cg.self.ie_class_id < 0;
   {
     int w = own_self ? -1 : ie_body_ivar_write(nt, nbody);

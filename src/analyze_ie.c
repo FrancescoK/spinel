@@ -221,6 +221,9 @@ static int ie_poly_class_ok(Compiler *c, int k) {
    (*need: the first). 0 when the body makes no such call. */
 int ie_poly_self_classes(Compiler *c, int call, const char *name, int body, int *out, int max,
                          const char **need) {
+  /* (main's own self is of no class of the program's, whatever ivars the block names) */
+  int on = nt_ref(c->nt, call, "receiver");
+  if (nt_kind(c->nt, on) == NK_SelfNode && self_is_main(c, on)) return 0;
   const char *names[64];
   int nodes[64];
   int nn = ie_self_call_names(c, body, names, nodes, 0, 64);
