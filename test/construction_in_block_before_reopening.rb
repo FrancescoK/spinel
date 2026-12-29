@@ -95,3 +95,49 @@ class Bare
   def initialize = @a = "later"
 end
 three.each { |x| (x.go rescue puts $!.message) }
+
+# ...and where a kept block constructs a class before a lambda defines its initialize
+kept_lam = Keep.new { Deferred.new.a }
+class Deferred
+  attr_reader :a
+end
+define_deferred = -> { class Deferred; def initialize = @a = "from_lambda"; end }
+p kept_lam.call
+define_deferred.call
+p kept_lam.call
+
+# ...and the same when an unplaced each block runs before the lambda defines initialize
+class DeferredEach
+  attr_reader :a
+end
+define_deferred_each = -> { class DeferredEach; def initialize = @a = "each_lambda"; end }
+late_def = Late.new
+[late_def, [1]].each { |x| x.each { |v| p DeferredEach.new.a } }
+late_def.go
+define_deferred_each.call
+late_def.go
+
+# ...and before one or two top-level reopenings define initialize
+kept_top = Keep.new { DeferredTop.new.a }
+class DeferredTop
+  attr_reader :a
+end
+p kept_top.call
+class DeferredTop
+  def initialize = @a = "top_reopen"
+end
+p kept_top.call
+
+kept_top2 = Keep.new { DeferredTop2.new.a }
+class DeferredTop2
+  attr_reader :a
+end
+p kept_top2.call
+class DeferredTop2
+  def initialize = @a = "v1"
+end
+p kept_top2.call
+class DeferredTop2
+  def initialize = @a = "v2"
+end
+p kept_top2.call

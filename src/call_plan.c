@@ -9188,17 +9188,18 @@ static int new_init_meets_none(Compiler *c, int id, int ci) { return new_hook_me
 static int new_hook_meets_none(Compiler *c, int id, int ci, const char *name) {
   const LrDef *ds[VER_MAX_ARMS];
   int framed = elab_plan_enter(c, id), none = 0;
-  int live = elab_class_live_at(c, ci, 1, elab_point_of(c, id));
+  int open = ct_after_point(c, id) || elab_in_unplaced_block(c, id);
   ElabWindow w;
-  if (live && elab_call_window(c, id, &w) == ELAB_YES && !w.never) {
-    if (ct_after_point(c, id)) elab_window_open(c, &w);
+  int live = open || elab_class_live_at(c, ci, 1, elab_point_of(c, id));
+  if (elab_call_window(c, id, &w) == ELAB_YES && !w.never) {
+    if (open) elab_window_open(c, &w);
     live = w.from.region != w.to.region || elab_class_live_at(c, ci, 1, (LoadPoint){ w.to.region, w.to.seq - 1, -1 });
   }
   if (live) {
-    int at = elab_call_method(c, id, ci, name, 0, 0);
+    int at = open ? ELAB_UNKNOWN : elab_call_method(c, id, ci, name, 0, 0);
     none = at == ELAB_NO;
     if (at == ELAB_UNKNOWN) {
-      int n = elab_call_span(c, id, ci, name, 0, ct_after_point(c, id), NULL, ds, VER_MAX_ARMS);
+      int n = elab_call_span(c, id, ci, name, 0, open, NULL, ds, VER_MAX_ARMS);
       none = n == ELAB_SPAN_ANY;
       for (int k = 0; k < n && k < VER_MAX_ARMS; k++) none |= !ds[k];
       if (!none && n == ELAB_SPAN_NO_WINDOW) {
@@ -9265,8 +9266,7 @@ static void hook_none_held(Compiler *c, int ci, const char *name, MethodLookup *
    none there (new_init_absent: BasicObject's runs, or the builtin
    exception's or record's own), else the window's version (the steps of
    cplan_implied_target past its row); an entry is not taken, as none is
-   made for initialize (ver_named_one). A site in a block whose run time
-   the record does not place keeps the table's (elab_in_unplaced_block).
+   made for initialize (ver_named_one).
    The question's own reads are the plan's (--method-table-check), whatever
    node is the frame where a reader asks it of site id; an answer that
    stands on the table for want of a proof is reported as call_target's
@@ -9325,7 +9325,7 @@ static int cplan_hook_target_ctor(Compiler *c, int id, int ci, const char *name,
      One where the record holds no version of the table's method, nv 0, as for
      a def a method body makes, keeps the table's: it may be made before the
      site runs) */
-  int vi = -1, absent = nv != 0 && new_init_absent(c, id, ci, name);
+  int vi = -1, unplaced = elab_in_unplaced_block(c, id), absent = !unplaced && nv != 0 && new_init_absent(c, id, ci, name);
   int meets_none = !absent && nv >= 1 && is_init && new_init_meets_none(c, id, ci);
   if (absent) {
     *m = (MethodLookup){ .kind = ML_NONE, .def_class = -1 };
@@ -9345,13 +9345,13 @@ static int cplan_hook_target_ctor(Compiler *c, int id, int ci, const char *name,
        before any version, new_init_none_note); not for an arm of a class the
        construction never builds, whose entry nothing reaches */
     int need_entry = (m->why == MLW_MANY && nv >= 2 && ver_ctor_note_wanted(c, id, ci, name, tm)) ||
-                     ((m->why == MLW_MANY || m->why == MLW_UNPLACED) && nv >= 1 && (body || meets_none));
+                     ((m->why == MLW_MANY || m->why == MLW_UNPLACED || unplaced) && nv >= 1 && (body || meets_none));
     const Scope *in = need_entry && c->ver_built ? comp_scope_of(c, id) : NULL;
     if (in && comp_scope_may_run(c, (int)(in - c->scopes)) && is_init) {
       if (ctor_ar == -3) ctor_ar = ver_ctor_count(c, id);
       if (ctor_ar != -2 && ver_ctor_may_build(c, id, ci)) {
         if (ver_entry_ix(c, VER_ENTRY_CHAIN, 0, ci, 0, name, ctor_ar, VF_NONE) < 0)
-          ver_absent_note(c, ci, 0, name, tm, ctor_ar, 0, !(meets_none || (m->why == MLW_UNPLACED && body)), VF_NONE);
+          ver_absent_note(c, ci, 0, name, tm, ctor_ar, 0, !(meets_none || ((unplaced || m->why == MLW_UNPLACED) && body)), VF_NONE);
       }
     }
   }
