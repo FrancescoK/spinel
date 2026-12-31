@@ -1691,6 +1691,30 @@ void cplan_to_ary_entries_free(Compiler *c);
 int cplan_index_writer(Compiler *c, int cls, int *cdef);
 /* Whether a directly typed attribute target dispatches to a descendant's writer. */
 int cplan_target_writer_switch(Compiler *c, int tgt, int cls, const char *name);
+/* Resolved setter target for a typed-object attribute write (`obj.x = v` or
+   `obj.x, ... = ...`): a user method scope (`CW_METHOD`), a synthesized
+   `attr_writer` field (`CW_ATTR`), a native method (`CW_NATIVE`), or none. */
+typedef enum { CW_NONE = 0, CW_METHOD, CW_ATTR, CW_NATIVE } CplanWriterKind;
+typedef struct {
+  CplanWriterKind kind;
+  int scope;      /* CW_METHOD: method scope index, else -1 */
+  int def_class;  /* CW_METHOD / CW_ATTR / CW_NATIVE: defining class, else -1 */
+  int native_idx; /* CW_NATIVE: native method index, else -1 */
+} CplanWriterTarget;
+CplanWriterTarget cplan_writer_target(Compiler *c, int site, int cls, const char *setter_name);
+/* Does class `cid`'s native method `name` (taking `argc` arguments) answer call
+   `id` with no Ruby method in `cid`'s chain shadowing it? */
+int cplan_native_method_unshadowed(Compiler *c, int id, int cid, const char *name, int argc);
+/* Does a bare class-body declaration word (`attr`, `private`, `include`, ...)
+   at call `id` resolve to a program-defined method on self (`self_cls` when
+   emitting a specific class, or -1) instead of acting as a declaration? */
+int cplan_bare_word_runs_own_def(Compiler *c, int id, const char *nm, int self_cls);
+/* Does call `id` of `name` on an instance of `cls` resolve to a yielding Ruby
+   method scope? */
+int cplan_call_targets_yielding(Compiler *c, int id, int cls, const char *name);
+/* Is `define_method` at call `id` shadowed by a user-defined `define_method`
+   on `cls` (or, when `check_descendants` is set, on any descendant of `cls`)? */
+int cplan_define_method_shadowed(Compiler *c, int id, int cls, int is_inst, int check_descendants);
 /* What storing into attribute or index target tgt (`o.x`, `a[i]` of a
    multiple assignment) does besides the store: CPS_CODE when it may call
    a method of the program -- a store on a receiver typed at run time, a

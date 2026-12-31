@@ -1,4 +1,3 @@
-#define SP_CODEGEN_ALLOW_CALL_TARGET
 #define SP_CODEGEN_ALLOW_SETTLED
 #define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
@@ -11613,7 +11612,7 @@ static int hc_iob_binding(Compiler *c, int id, TyKind t, const char *nm, int arg
   if (cid < 0 || cid >= c->nclasses || !c->classes[cid].is_native_class || !c->classes[cid].c_struct ||
       !sp_streq(c->classes[cid].c_struct, "sp_IOBuffer"))
     return 0;
-  return comp_native_method_find(c, cid, nm, argc, 0) >= 0 && call_target(c, id, cid, nm, CT_METHODS, NULL) < 0;
+  return cplan_native_method_unshadowed(c, id, cid, nm, argc);
 }
 /* `buf.get_value(:U8, i)`: a read emit_native_binding_call lowers inline --
    a literal type symbol whose read is a machine word, or a float (an
@@ -18187,19 +18186,19 @@ int sg_body_guards(Compiler *c, const Scope *s) {
   int why = s->def_node >= 0 ? (int)nt_int(c->nt, s->def_node, "sg_guarded", 0) : 0;
   if (!why || s->class_id < 0 || !c->classes[s->class_id].is_singleton_of || c->classes[s->class_id].is_value_type ||
       c->classes[s->class_id].parent < 0) return 0;
-  mtab_enter(c);   /* (asked of the def itself, in whichever call it is spliced) */
   int up1 = c->classes[s->class_id].parent;
-  int own = call_target(c, -1, up1, s->name, CT_METHODS | CT_SHARED, NULL) >= 0;
+  int own = cplan_table_method(c, up1, s->name, CT_METHODS | CT_SHARED) >= 0;
   if (!own && c->classes[s->class_id].sg_self) {   /* (an accessor a method gives its self: the class's own attr_*, or its method_missing) */
     char at[256];
     snprintf(at, sizeof at, "%s", s->name);
     size_t l = strlen(at);
     int w = l > 1 && at[l - 1] == '=';
     if (w) at[l - 1] = 0;
-    own = call_attr_target(c, -1, up1, at, (w ? CT_ATTR | CT_WRITER : CT_ATTR) | CT_SHARED, NULL) != 0 ||
-          call_target(c, -1, up1, "method_missing", CT_METHODS | CT_SHARED, NULL) >= 0;
+    mtab_enter(c);
+    own = call_attr_target(c, -1, up1, at, (w ? CT_ATTR | CT_WRITER : CT_ATTR) | CT_SHARED, NULL) != 0;
+    mtab_leave(c);
+    if (!own) own = cplan_table_method(c, up1, "method_missing", CT_METHODS | CT_SHARED) >= 0;
   }
-  mtab_leave(c);
   if (own) return why & SG_GUARD_PARAMS;
   int rec = 0, up = c->classes[s->class_id].parent;
   for (int k = c->classes[s->class_id].is_singleton_of - 1, n = 0; k >= 0 && !rec && n < c->nclasses; k = c->classes[k].parent, n++)
@@ -18586,8 +18585,8 @@ static void masgn_conv_o(Compiler *c, TyKind st, TyKind vt, const char *val, Buf
   (void)c;
 }
 static int masgn_attr_field(Compiler *c, int cls, const char *name,
-                            const MethodLookup *lookup, int *owner) {
-  *owner = lookup->kind == ML_ATTR && lookup->def_class >= 0 ? lookup->def_class : cls;
+                            const CplanWriterTarget *wt, int *owner) {
+  *owner = wt->kind == CW_ATTR && wt->def_class >= 0 ? wt->def_class : cls;
   HolderRef h;
   return holder_ivar_slot(c, *owner, name, IVS_INST | IVS_CLASS, &h) ? h.idx : -1;
 }
@@ -18602,23 +18601,20 @@ static int masgn_writer_takes_nil(Compiler *c, int tgt) {
   int recv = nm ? nt_ref(nt, tgt, "receiver") : -1;
   TyKind rt = recv >= 0 ? repr_of(c, recv).as_ty : TY_UNKNOWN;
   if (!ty_is_object(rt)) return 1;
-  MethodLookup ml = { .def_class = -1 };
   int crc = ty_object_class(rt);
-  int wmi = call_target(c, tgt, crc, nm, 0, &ml);
-  if (wmi >= 0) {
-    const LocalVar *wp = c->scopes[wmi].nparams >= 1 ? scope_local(&c->scopes[wmi], c->scopes[wmi].pnames[0]) : NULL;
+  CplanWriterTarget wt = cplan_writer_target(c, tgt, crc, nm);
+  if (wt.kind == CW_METHOD) {
+    const LocalVar *wp = c->scopes[wt.scope].nparams >= 1 ? scope_local(&c->scopes[wt.scope], c->scopes[wt.scope].pnames[0]) : NULL;
     return !wp || slot_is_oint(wp) || wp->type == TY_POLY;
   }
-  if (comp_native_method_find(c, crc, nm, 1, 0) >= 0) return 0;
+  if (wt.kind == CW_NATIVE && wt.def_class == crc) return 0;
   /* (no writer: the store is method_missing's call, whose argument is boxed) */
   if (masgn_ev_is_mm(nt, tgt)) return 1;
   const char *base = NULL;
   const char *ivn = NULL;
   if (!(base = setter_base(nm))) return 1;
   ivn = ivar_name_of(base);
-  MethodLookup wml = { .def_class = -1 };
-  call_target(c, -1, crc, base, CT_WRITER, &wml);
-  int wcls, ix = masgn_attr_field(c, crc, ivn, &wml, &wcls);
+  int wcls, ix = masgn_attr_field(c, crc, ivn, &wt, &wcls);
   TyKind ivt = ix >= 0 ? c->classes[wcls].ivar_types[ix] : TY_UNKNOWN;
   return ix < 0 || ivt == TY_POLY || (oint_kind(ivt) && ivar_has_nilbit(c, wcls, ix));
 }
@@ -18819,11 +18815,10 @@ static TyKind masgn_attr_slot_type(Compiler *c, int tgt) {
   const char *ivn = NULL;
   if (!ty_is_object(rt) || !(base = setter_base(name))) return TY_UNKNOWN;
   int cls = ty_object_class(rt);
-  MethodLookup writer = { .def_class = -1 };
-  if (call_target(c, tgt, cls, base, CT_WRITER, &writer) >= 0 || writer.kind != ML_ATTR)
-    return TY_UNKNOWN;
+  CplanWriterTarget wt = cplan_writer_target(c, tgt, cls, name);
+  if (wt.kind != CW_ATTR) return TY_UNKNOWN;
   ivn = ivar_name_of(base);
-  int owner, ix = masgn_attr_field(c, cls, ivn, &writer, &owner);
+  int owner, ix = masgn_attr_field(c, cls, ivn, &wt, &owner);
   return ix >= 0 ? c->classes[owner].ivar_types[ix] : TY_UNKNOWN;
 }
 /* Element i of multiple assignment mw's literal right side (*el), and the
@@ -19252,13 +19247,9 @@ static int masgn_writerless(Compiler *c, int tgt, int recv, TyKind rt, const cha
   }
   if (!ty_is_object(rt) || masgn_ev_is_mm(c->nt, tgt)) return 0;
   int crc = ty_object_class(rt);
-  char base[256]; snprintf(base, sizeof base, "%.*s", (int)(strlen(nm) - 1), nm);
-  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
-  if (call_target(c, -1, crc, nm, 0, &ml) >= 0 || comp_native_method_find(c, crc, nm, 1, 0) >= 0 ||
-      cplan_target_writer_switch(c, tgt, crc, nm))
-    return 0;
-  call_target(c, -1, crc, base, CT_WRITER, &wml);
-  return wml.kind != ML_ATTR;
+  if (cplan_target_writer_switch(c, tgt, crc, nm)) return 0;
+  CplanWriterTarget wt = cplan_writer_target(c, tgt, crc, nm);
+  return wt.kind == CW_NONE || (wt.kind == CW_NATIVE && wt.def_class != crc);
 }
 static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, const char *val, TyKind vt, int vt_h,
                          int val_t, int recv_tmp, int key_tmp, int src, int indent, Buf *b) {
@@ -19529,7 +19520,7 @@ static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, cons
           for (int j = 0; j < nk && !held; j++) held = ks[j] == k;
           WriterArm wa;
           if (!held || comp_class_is_module(c, &c->classes[k]) || writer_arm_of(c, -1, k, base, at, fresh, &wa) >= 0 ||
-              call_target(c, -1, k, METHOD_MISSING_NAME, CT_METHODS, NULL) < 0) continue;
+              cplan_table_method(c, k, METHOD_MISSING_NAME, CT_METHODS) < 0) continue;
           buf_printf(b, " case %d: {\n", k);
           /* (a receiver typed as a class whose descendant has the writer: the store's call takes it typed) */
           int rt_k = tv;
@@ -19553,17 +19544,13 @@ static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, cons
     if (masgn_ev_is_mm(nt, tgt)) return masgn_call_store_h(c, tgt, val, vt, vt_h, val_t, recv_tmp, key_tmp, indent, 0, b);
     int crc = ty_object_class(crt);
     char base[256]; snprintf(base, sizeof base, "%.*s", (int)(snl - 1), nm);
-    MethodLookup wml = { .def_class = -1 };
-    int wmi = call_target(c, tgt, crc, base, CT_WRITER, &wml);
-    int wr = wmi < 0 && wml.kind == ML_ATTR;
-    if (wmi < 0 && !wr) wmi = call_target(c, tgt, crc, nm, 0, &wml);
+    CplanWriterTarget wt = cplan_writer_target(c, tgt, crc, nm);
     masgn_recv_guard(c, crecv, recv_tmp, nm, indent, b);
     /* a writer a native class binds (`native_method :x=, [:float], ...`):
        its C function on the struct, the element converted to the argument
        its spec names (#9202) */
-    int nwi = (!wr && wmi < 0) ? comp_native_method_find(c, crc, nm, 1, 0) : -1;
-    if (nwi >= 0 && c->classes[crc].c_struct) {
-      const NativeMethod *nw = &c->native_methods[nwi];
+    if (wt.kind == CW_NATIVE && wt.def_class == crc && c->classes[crc].c_struct) {
+      const NativeMethod *nw = &c->native_methods[wt.native_idx];
       const char *spec = nw->nargs == 1 && !nw->rest ? nw->args[0] : NULL;
       TyKind aw = !spec || sp_streq(spec, "any") ? TY_POLY : sp_streq(spec, "text") ? TY_STRING : ffi_spec_to_ty(spec);
       if (!spec || aw == TY_UNKNOWN) { unsupported(c, id, "multiple assignment call target native writer"); return 1; }
@@ -19574,10 +19561,11 @@ static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, cons
       buf_puts(b, ");\n");
       return 1;
     }
-    if (wmi >= 0 && wml.def_class >= 0) {
+    if (wt.kind == CW_METHOD && wt.def_class >= 0) {
+      int wmi = wt.scope;
       LocalVar *wp = c->scopes[wmi].nparams >= 1 ? scope_local(&c->scopes[wmi], c->scopes[wmi].pnames[0]) : NULL;
       emit_indent(b, indent);
-      buf_printf(b, "%s((sp_%s *)", mc_method(c, &c->scopes[wmi]), c->classes[wml.def_class].c_name);
+      buf_printf(b, "%s((sp_%s *)", mc_method(c, &c->scopes[wmi]), c->classes[wt.def_class].c_name);
       emit_node_or_tmp(c, crecv, recv_tmp, b); buf_puts(b, ", ");
       masgn_conv_param(c, id, wp, vt, vt_h, val, b);
       buf_puts(b, ");\n");
@@ -19585,9 +19573,9 @@ static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, cons
     else {
       /* attr_writer convention: name matches the backing ivar */
       const char *ivn = ivar_name_of(base);
-      int wcls, ix = masgn_attr_field(c, crc, ivn, &wml, &wcls);
-      /* (no writer and no field: a nested target's store, which takes no method_missing call) */
-      if (ix < 0 && !wr) { unsupported(c, id, "multiple assignment call target no writer"); return 1; }
+      int wcls, ix = masgn_attr_field(c, crc, ivn, &wt, &wcls);
+      /* (no writer: a nested target's store, which takes no method_missing call) */
+      if (wt.kind != CW_ATTR) { unsupported(c, id, "multiple assignment call target no writer"); return 1; }
       TyKind ivt = ix >= 0 ? c->classes[wcls].ivar_types[ix] : vt;
       int ivt_h = ix >= 0 ? repr_storage_is_handle(ivt) : vt_h;
       int mark_cid = ix >= 0 ? wcls : crc;
@@ -21675,28 +21663,6 @@ static void emit_stmt_capture_recv(Compiler *c, int recv, const char *open, int 
 
 /* Declarative-only calls emitted as no-ops (or their runtime NameError /
    TypeError / NoMethodError / visibility-cell write). */
-/* A bare `attr`, `private`, `include` and the other class-body words in an instance method's body, where self is
-   the object, are calls of the object's methods: one of the program's own of that name runs (CRuby's), the word
-   declares nothing. So is one at the top level that main has no method for, only a class does (`def attr(x)`, `attr(1)`). */
-static int bare_word_runs_own_def(Compiler *c, int id, const char *nm) {
-  const NodeTable *nt = c->nt;
-  const int *par = nt_parents((NodeTable *)nt);
-  static const char *const no_main[] = { "attr", "attr_reader", "attr_writer", "attr_accessor", "module_function", NULL };
-  int dn = -1;
-  for (int p = par[id]; p >= 0; p = par[p]) {
-    NodeKind k = nt_kind(nt, p);
-    if (k == NK_DefNode) { dn = p; break; }
-    if (nt_is_class_or_mod_kind(k) || k == NK_SingletonClassNode) return 0;
-  }
-  if (dn < 0 && str_in(nm, no_main) && self_is_main(c, id)) return call_target(c, id, -1, nm, CT_TOP, NULL) >= 0;
-  if (dn < 0 || nt_ref(nt, dn, "receiver") >= 0) return 0;
-  for (int s = 0; s < c->nscopes; s++) {
-    const Scope *sc = &c->scopes[s];
-    if (sc->def_node != dn) continue;
-    return sc->class_id >= 0 && !sc->is_cmethod && call_target(c, id, sc->class_id, nm, 0, NULL) >= 0;
-  }
-  return 0;
-}
 /* True when statement/expression `id` ends in (or has a branch/rescue/else
    tail ending in) a guarded method-body include/prepend/extend call, so
    spliced `self_rebound` `class_eval` and parenthesized wrappers emit as
@@ -21781,7 +21747,7 @@ static int emit_call_stmt_decl_noop(Compiler *c, int id, Buf *b, int indent, con
         (is_mixin_call(nm) || visibility_of_name(nm) || is_attr_name(nm) ||
          (nt_pass_flag(nt, id, NT_PF_MIXIN_BY_RECORD) && is_send_family(nm))) &&
         /* (asked last: only a word's bare call looks up the def it is in) */
-        !(recv < 0 && bare_word_runs_own_def(c, id, nm))))
+        !(recv < 0 && cplan_bare_word_runs_own_def(c, id, nm, g_cg.self.emitting_class_id))))
     return 0;
   int fan = 0;
   const int *fav = nt_call_args(nt, id, &fan);
@@ -21892,16 +21858,13 @@ static int emit_call_stmt_nil_guard(Compiler *c, int id, Buf *b, int indent, con
 /* Direct typed-object attribute writer (`obj.x = v`) when the attr writer wins
    over any explicit method or subclass override. */
 static int emit_call_stmt_attr_writer_direct(Compiler *c, int id, int recv, TyKind rt, const char *base,
-                                             int an, const int *argv, Buf *b, int indent, const NodeTable *nt) {
+                                             int defc, int an, const int *argv, Buf *b, int indent, const NodeTable *nt) {
   Buf vb = {0};
   if (emit_buf_stmt(b, indent, NULL, &vb, emit_vis_refusal(c, id, &vb) || emit_attr_count_refusal(c, id, recv, an, argv, 1, &vb))) return 1;
   if (an < 1) return 0;
   emit_protected_self_closed_ahead(c, id, g_pre ? g_pre : b, g_pre ? g_indent : indent);
   int rc = ty_object_class(rt);
   const char *ivn = ivar_name_of(base);
-  MethodLookup wml = { .def_class = -1 };
-  call_target(c, -1, rc, base, CT_WRITER, &wml);
-  int defc = wml.kind == ML_ATTR ? wml.def_class : -1;
   int ivc = defc < 0 ? rc : defc;
   HolderRef h;
   int iv = holder_ivar_named(c, ivc, ivn, IVS_INST | IVS_CLASS, &h) ? h.idx : -1;
@@ -22238,13 +22201,12 @@ static int emit_call_stmt_attr_writer(Compiler *c, int id, Buf *b, int indent, c
   if (ty_is_object(rt)) {
     int an = 0; const int *argv = nt_call_args(nt, id, &an);
     int rc = ty_object_class(rt);
-    if (call_attr_target(c, id, rc, base, CT_WRITER, NULL) && !cplan_subclass_dispatch(c, id, rc, nm))
-      return emit_call_stmt_attr_writer_direct(c, id, recv, rt, base, an, argv, b, indent, nt);
-    int nk = comp_native_answer_class(c, rc, nm);
+    CplanWriterTarget wt = cplan_writer_target(c, id, rc, nm);
+    if (wt.kind == CW_ATTR && !cplan_subclass_dispatch(c, id, rc, nm))
+      return emit_call_stmt_attr_writer_direct(c, id, recv, rt, base, wt.def_class, an, argv, b, indent, nt);
     if (attr_writer_trailing_splats_ok(nt, an, argv) &&
         (an == 1 || !comp_name_answered(c, nm, 0)) &&
-        !cplan_has_method(c, id, rc, nm, 0) &&
-        !(nk >= 0 && comp_native_method_find(c, nk, nm, 1, 0) >= 0) &&
+        wt.kind != CW_METHOD && wt.kind != CW_NATIVE &&
         comp_name_writer_any(c, base))
       return emit_call_stmt_attr_writer_sub(c, id, recv, rt, base, nm, an, argv, b, indent, nt);
   } else if (rt == TY_POLY) {
@@ -22305,7 +22267,7 @@ static int emit_call_stmt_ie_discard(Compiler *c, int id, Buf *b, int indent, co
   if (!snm || srecv < 0 || sblk < 0) return 0;
   TyKind srt = repr_of(c, srecv).as_ty;
   if (!ty_is_object(srt)) return 0;
-  if (!is_instance_eval_family(snm) && !comp_trampoline_kind(c, call_target(c, id, ty_object_class(srt), snm, 0, NULL)))
+  if (!is_instance_eval_family(snm) && !cplan_ie_trampoline(c, id, srecv, snm, NULL))
     return 0;
   int sv = g_cg.self.ie_discard_value; g_cg.self.ie_discard_value = 1;
   emit_indent(b, indent);
@@ -22393,8 +22355,7 @@ static int emit_call_stmt_fast_path(Compiler *c, int id, Buf *b, int indent, con
       TyKind yrt = repr_of(c, yrecv).as_ty;
       if (ty_is_object(yrt)) {
         int ycid = ty_object_class(yrt);
-        int ymi = ycid >= 0 ? call_target(c, id, ycid, ycn, 0, NULL) : -1;
-        if (ymi >= 0 && c->scopes[ymi].yields && !block_call_takes_class_dispatch(c, id) && !sn_guard_pending(c, id) &&
+        if (cplan_call_targets_yielding(c, id, ycid, ycn) && !block_call_takes_class_dispatch(c, id) && !sn_guard_pending(c, id) &&
             !call_yield_target_has_pf(c, id))
           unsupported_feature(c, id,
             "a block-driving call to a method that yields could not be inlined "
@@ -23650,7 +23611,7 @@ static void emit_call_op_write_stmt(Compiler *c, int id, Buf *b, int indent, con
     return;
   if (recv >= 0 && attr && ty_is_object(rt) && !rd_at &&
       !c->classes[ty_object_class(rt)].is_native_class &&
-      call_target(c, id, ty_object_class(rt), attr, 0, NULL) < 0 &&
+      !call_answers(c, id, ty_object_class(rt), attr, 0, NULL) &&
       !cplan_has_method_missing(c, id, ty_object_class(rt), 0)) {
     emit_indent(b, indent);
     buf_puts(b, "(void)");
@@ -24171,12 +24132,7 @@ static void emit_invocation_stmt(Compiler *c, int id, Buf *b, int indent, NodeKi
         const Scope *dsc = g_cg.self.class_body_id < 0 ? comp_scope_of(c, id) : NULL;
         int dcls = g_cg.self.class_body_id >= 0 ? g_cg.self.class_body_id : (dsc ? dsc->class_id : -1);
         int is_inst = g_cg.self.class_body_id < 0 && dsc && !dsc->is_cmethod;
-        if (dcls >= 0 && call_target(c, id, dcls, "define_method", is_inst ? CT_METHODS : CT_CMETHOD, NULL) >= 0) is_dm = 0;
-        if (is_dm && dcls >= 0 && dsc && dsc->is_cmethod) {
-          int nd = 0; const int *ds = comp_descendants(c, dcls, &nd);
-          for (int i = 0; i < nd && is_dm; i++)
-            if (call_target(c, id, ds[i], "define_method", CT_CMETHOD, NULL) >= 0) is_dm = 0;
-        }
+        if (cplan_define_method_shadowed(c, id, dcls, is_inst, dsc && dsc->is_cmethod)) is_dm = 0;
       }
       if (is_dm) {
         /* (one only guesses reach, whose block's locals no run may keep: cplan_late_mixin_why) */

@@ -1,0 +1,4 @@
+raised 10
+wb 3 42
+host_attr_reader:foo
+real_bar

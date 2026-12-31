@@ -11099,6 +11099,88 @@ int cplan_target_writer_switch(Compiler *c, int tgt, int cid, const char *nm) {
     if (ds[i] != cid && comp_is_writer(&c->classes[ds[i]], base)) return 1;
   return 0;
 }
+/* See call_plan.h. */
+CplanWriterTarget cplan_writer_target(Compiler *c, int site, int cls, const char *setter_name) {
+  CplanWriterTarget r = { .kind = CW_NONE, .scope = -1, .def_class = -1, .native_idx = -1 };
+  if (cls < 0 || cls >= c->nclasses || !setter_name) return r;
+  const char *base = setter_base(setter_name);
+  MethodLookup ml = { .def_class = -1 };
+  int wmi = base ? call_target(c, site, cls, base, CT_WRITER, &ml)
+                 : call_target(c, site, cls, setter_name, 0, &ml);
+  if (wmi < 0 && ml.kind == ML_ATTR) {
+    r.kind = CW_ATTR;
+    r.def_class = ml.def_class;
+    return r;
+  }
+  if (wmi >= 0) {
+    r.kind = CW_METHOD;
+    r.scope = wmi;
+    r.def_class = ml.def_class;
+    return r;
+  }
+  int nk = comp_native_answer_class(c, cls, setter_name);
+  int nwi = nk >= 0 ? comp_native_method_find(c, nk, setter_name, 1, 0) : -1;
+  if (nwi >= 0) {
+    r.kind = CW_NATIVE;
+    r.def_class = nk;
+    r.native_idx = nwi;
+  }
+  return r;
+}
+/* See call_plan.h. */
+int cplan_native_method_unshadowed(Compiler *c, int id, int cid, const char *name, int argc) {
+  return cid >= 0 && cid < c->nclasses && name &&
+         comp_native_method_find(c, cid, name, argc, 0) >= 0 &&
+         !call_answers(c, id, cid, name, 0, NULL) &&
+         !cplan_undefined(c, cid, 0, name);
+}
+/* See call_plan.h. */
+int cplan_bare_word_runs_own_def(Compiler *c, int id, const char *nm, int self_cls) {
+  const NodeTable *nt = c->nt;
+  if (!nm || id < 0 || id >= nt->count) return 0;
+  const int *par = comp_parent_map(c);
+  static const char *const no_main[] = { "attr", "attr_reader", "attr_writer", "attr_accessor", "module_function", NULL };
+  int dn = -1;
+  for (int p = par[id]; p >= 0; p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    if (k == NK_DefNode) { dn = p; break; }
+    if (nt_is_class_or_mod_kind(k) || k == NK_SingletonClassNode) return 0;
+  }
+  const Scope *encl = dn < 0 ? comp_scope_of(c, id) : NULL;
+  if (dn < 0 && encl && encl->def_node >= 0) dn = encl->def_node;
+  if (dn < 0 && str_in(nm, no_main) && self_is_main(c, id))
+    return call_answers(c, id, -1, nm, CT_TOP | CT_INCLUDED, NULL);
+  if (dn < 0 || nt_ref(nt, dn, "receiver") >= 0) return 0;
+  int any_inst = -1;
+  for (int s = comp_def_oldest(c, dn); s >= 0; s = comp_def_newer(c, s)) {
+    const Scope *sc = &c->scopes[s];
+    if (sc->is_cmethod || sc->class_id < 0) continue;
+    if (self_cls >= 0 && sc->class_id == self_cls)
+      return call_answers(c, id, self_cls, nm, 0, NULL);
+    if (any_inst < 0) any_inst = sc->class_id;
+  }
+  if (any_inst < 0 && encl && !encl->is_cmethod && encl->class_id >= 0) any_inst = encl->class_id;
+  if (any_inst < 0) return 0;
+  return call_answers(c, id, self_cls >= 0 ? self_cls : any_inst, nm, 0, NULL);
+}
+/* See call_plan.h. */
+int cplan_call_targets_yielding(Compiler *c, int id, int cls, const char *name) {
+  if (cls < 0 || cls >= c->nclasses || !name) return 0;
+  int mi = call_target(c, id, cls, name, 0, NULL);
+  return mi >= 0 && c->scopes[mi].yields;
+}
+/* See call_plan.h. */
+int cplan_define_method_shadowed(Compiler *c, int id, int cls, int is_inst, int check_descendants) {
+  if (cls < 0 || cls >= c->nclasses) return 0;
+  if (call_target(c, id, cls, "define_method", is_inst ? CT_METHODS : CT_CMETHOD, NULL) >= 0) return 1;
+  if (check_descendants) {
+    int nd = 0;
+    const int *ds = comp_descendants(c, cls, &nd);
+    for (int i = 0; i < nd; i++)
+      if (call_target(c, id, ds[i], "define_method", CT_CMETHOD, NULL) >= 0) return 1;
+  }
+  return 0;
+}
 /* See call_plan.h. A target is the receiver and name of the call its
    store makes; an index target with no key stores nothing the program
    sees. */
