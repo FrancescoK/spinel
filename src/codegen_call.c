@@ -4,7 +4,6 @@
 #endif
 #define SP_CODEGEN_ALLOW_CALL_TARGET
 #define SP_CODEGEN_ALLOW_NODE_MUT
-#define SP_CODEGEN_ALLOW_SETTLED
 #define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "sp_strtab.h"
@@ -28079,7 +28078,7 @@ static int strbuf_narrowed_box_mutator_chain(Compiler *c, int id, int *chain, in
   const char *cn = nt_str(nt, id, "name");
   int nch = 0, r = nt_ref(nt, id, "receiver");
   while (is_shovel_name(cn) && r >= 0 && nt_kind(nt, r) == NK_CallNode && nch < 16 &&
-         nt_name_is(nt, r, SYM_LSHIFT) && comp_ntype_settled(c, r) == TY_STRING) {
+         nt_name_is(nt, r, SYM_LSHIFT) && repr_of(c, r).ty == TY_STRING) {
     if (chain) chain[nch] = r;
     nch++;
     r = nt_ref(nt, r, "receiver");

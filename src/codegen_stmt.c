@@ -1,5 +1,4 @@
 #define SP_CODEGEN_ALLOW_CALL_TARGET
-#define SP_CODEGEN_ALLOW_SETTLED
 #define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "implicit_calls.h"
@@ -12728,7 +12727,7 @@ static int poll_while_counted_step(Compiler *c, int pred, int body, int *stepn, 
   const char *op = nt_str(nt, pred, "name");
   int up = op && (sp_streq(op, "<") || sp_streq(op, "<=")), down = op && (sp_streq(op, ">") || sp_streq(op, ">="));
   int recv = nt_ref(nt, pred, "receiver");
-  if ((!up && !down) || recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || comp_ntype_settled(c, recv) != TY_INT) return 0;
+  if ((!up && !down) || recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || repr_as_ty(c, recv) != TY_INT) return 0;
   const char *v = nt_str(nt, recv, "name");
   int bn = 0; const int *bv = nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
   int step = -1;
@@ -13443,7 +13442,7 @@ static long long chunk_counted_step(Compiler *c, int pred, int body) {
   if (vp_first_jump(nt, body, VJ_NEXT) >= 0 || !poll_while_counted_step(c, pred, body, &w, 1)) return 0;
   int ac; const int *av = nt_call_args(nt, pred, &ac);
   int bd = ac == 1 ? av[0] : -1;
-  if (bd < 0 || comp_ntype_settled(c, bd) != TY_INT) return 0;
+  if (bd < 0 || repr_as_ty(c, bd) != TY_INT) return 0;
   NodeKind bk = nt_kind(nt, bd);
   if (bk == NK_IntegerNode) { if (nt_str(nt, bd, "bigval")) return 0; }
   else if (bk == NK_LocalVariableReadNode) { if (subtree_changes_local(c, body, nt_str(nt, bd, "name"))) return 0; }

@@ -4,7 +4,6 @@
    answer (CN_ANSWER: emit_nil_answer_call, emit_nil_program_call).
    Moved from codegen_call.c unchanged. */
 
-#define SP_CODEGEN_ALLOW_SETTLED
 #include "codegen_internal.h"
 #include "sp_strtab.h"
 #include "order_plan.h"
@@ -13,7 +12,6 @@
 #include "repr.h"
 #include "codegen_poly.h"
 #include "builtin_ops.h"
-#include "repr.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
 #include "value_pos.h"
@@ -386,8 +384,8 @@ static int poly_target_call(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   int r = nt_ref(nt, id, "receiver"), a = nt_ref(nt, id, "arguments");
   const char *nm = nt_str(nt, id, "name");
-  if (r < 0 || a < 0 || !nm || sn_guard_pending(c, id) || comp_ntype_settled(c, r) != TY_POLY ||
-      repr_as_ty(c, r) != TY_POLY || !nil_target_must_run(c, a) ||
+  if (r < 0 || a < 0 || !nm || sn_guard_pending(c, id) || repr_as_ty(c, r) != TY_POLY ||
+      !nil_target_must_run(c, a) || repr_of(c, r).ty != TY_POLY ||
       cplan_has_method(c, id, -1, nm, CT_TOP) || any_class_defines(c, nm) ||
       (nil_target_read_rebound(c, r, a) && nt_kind(nt, r) != NK_LocalVariableReadNode))
     return 0;
