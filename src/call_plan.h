@@ -1913,6 +1913,14 @@ int cplan_record_hook_classes(Compiler *c, int id, int recv, CplanRecordHooks *o
    the versions they name. */
 enum { CLS_LOWER_SWITCH = 1, CLS_LOWER_PROC = 2 };   /* how cplan_cls_value_arms says the call is lowered */
 int cplan_cls_value_arms(Compiler *c, int id, const char *name, int argc, int **cls, int **mi, unsigned *lower);
+/* Candidate count, wrong-arity count, and unified return kinds across all
+   class-value switch candidates for class-valued call `id` (`name`, `argc`,
+   `splat`). */
+typedef struct {
+  int ncand, nwrong, uret_set;
+  TyKind uret, wret;
+} CplanClsSwitchSummary;
+CplanClsSwitchSummary cplan_cls_value_switch_summary(Compiler *c, int id, const char *name, int argc, int splat);
 /* obj.class.m on a statically typed instance. The first arm is the
    receiver's class, followed by its reachable descendants. The caller
    frees arms. A single target can still have multiple receiving classes. */
@@ -4452,6 +4460,9 @@ int cplan_builds_own_class(Compiler *c, int id);
    class's own method, for a `new` too: one a superclass or an alias
    defines is not its own) added to its side. */
 int cplan_cmethod_target(Compiler *c, int id, int ci, const char *name, unsigned flags);
+/* Does any referenced proper descendant of program class `cls` answer `name`
+   with a class method at call `id`? */
+int cplan_descendant_has_cmethod(Compiler *c, int id, int cls, const char *name);
 /* Does the builtin class name reader answer this call in a class method? */
 int call_is_cmethod_class_name(Compiler *c, int id);
 /* The method scope call `id` reaches for `name` on class `cls` under the

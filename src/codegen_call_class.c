@@ -3,7 +3,6 @@
    a run of its arms, in their order, and answers 1 when one emitted the call
    (codegen_call_arms.h). */
 
-#define SP_CODEGEN_ALLOW_CALL_TARGET
 #define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "repr.h"
@@ -11,7 +10,6 @@
 #include "builtin_ops.h"
 #include "call_plan.h"
 #include "implicit_calls.h"
-#include "method_table_check.h"
 #include "codegen_call_arms.h"
 #include "value_pos.h"
 
@@ -287,7 +285,7 @@ static void rtr_lists_build(Compiler *c, int k, Buf *pb, Buf *vb) {
     for (int i = 0; i < ns; i++) {
       int vat = -1;
       if (sv[i].vis < 0 || sv[i].vis == SP_VIS_PUBLIC || sv[i].undef || is_object_method_name(sv[i].name)) continue;
-      if (call_target(c, -1, k, sv[i].name, CT_METHODS, NULL) < 0 &&
+      if (cplan_table_method(c, k, sv[i].name, CT_METHODS) < 0 &&
           cplan_method_vis(c, -1, k, sv[i].name, 0, &vat) != SP_VIS_PUBLIC && vat >= 0) {
         buf_puts(vb, "\""); emit_c_escaped(vb, sv[i].name); buf_puts(vb, "\", ");
       }
@@ -296,7 +294,7 @@ static void rtr_lists_build(Compiler *c, int k, Buf *pb, Buf *vb) {
   for (int u = 0; respond_universal[u]; u++) {
     int vat = -1;
     if ((c->classes[k].instantiated || c->classes[k].is_builtin_const) && !cplan_undefined(c, k, 0, respond_universal[u]) &&
-        call_target(c, -1, k, respond_universal[u], CT_METHODS, NULL) < 0 &&
+        cplan_table_method(c, k, respond_universal[u], CT_METHODS) < 0 &&
         cplan_method_vis(c, -1, k, respond_universal[u], 0, &vat) != SP_VIS_PUBLIC && vat >= 0) {
       buf_puts(vb, "\""); emit_c_escaped(vb, respond_universal[u]); buf_puts(vb, "\", ");
     }
@@ -502,7 +500,7 @@ static void emit_respond_cells(Compiler *c, int id, const char *name, int cls, v
 static void rtr_undef_universal(Compiler *c, int k, Buf *out) {
   if (!c->classes[k].instantiated) return;
   for (int u = 0; respond_universal[u]; u++)
-    if (cplan_undefined(c, k, 0, respond_universal[u]) && call_target(c, -1, k, respond_universal[u], CT_METHODS, NULL) < 0) {
+    if (cplan_undefined(c, k, 0, respond_universal[u]) && cplan_table_method(c, k, respond_universal[u], CT_METHODS) < 0) {
       buf_puts(out, "\""); emit_c_escaped(out, respond_universal[u]); buf_puts(out, "\", ");
     }
 }
@@ -942,8 +940,8 @@ static int builtin_ancestor_holders(Compiler *c, int k, const char *qm, const ch
       int a = comp_builtin_class_named(c, chain[i]);
       if (a < 0) continue;
       /* (a `private :m` in a nearer class decides there too) */
-      if (cplan_undefined(c, a, 0, qm) || call_target(c, -1, a, qm, CT_OWN, NULL) >= 0 ||
-          call_target(c, -1, a, qm, CT_METHODS, NULL) >= 0 || call_attr_target(c, -1, a, qm, CT_ATTR, NULL) ||
+      if (cplan_undefined(c, a, 0, qm) || cplan_table_method(c, a, qm, CT_OWN) >= 0 ||
+          cplan_table_method(c, a, qm, CT_METHODS) >= 0 || call_attr_target(c, -1, a, qm, CT_ATTR, NULL) ||
           (is_wr && call_attr_target(c, -1, a, wbase, CT_ATTR | CT_WRITER, NULL)) || (a != k && refl_explicit_vis(&c->classes[a], qm))) {
         if (a == k && n < 8) out[n++] = rows[r].cls;
         break;
@@ -1005,14 +1003,15 @@ static int root_method_vis(Compiler *c, int id, const char *qm) {
     /* (-1: an undef on Object hides the lower roots' method) */
     if (k >= 0 && roots[i] == CORE_OBJECT && cplan_undefined(c, k, 0, qm)) return -1;
     /* (a universal name `class Object` makes private or protected with no def of its own) */
-    if (k >= 0 && object_public_method_name(qm) && call_target(c, -1, k, qm, CT_OWN, NULL) < 0) {
+    int has_own = k >= 0 && cplan_table_method(c, k, qm, CT_OWN) >= 0;
+    if (k >= 0 && object_public_method_name(qm) && !has_own) {
       int rat = -1, rv = cplan_method_vis(c, -1, k, qm, 0, &rat);
       if (rv != SP_VIS_PUBLIC && rat >= 0) return rv;
     }
-    if (k >= 0 && (call_target(c, -1, k, qm, CT_OWN, NULL) >= 0 || call_attr_target(c, -1, k, qm, CT_ATTR, NULL) ||
+    if (k >= 0 && (has_own || call_attr_target(c, -1, k, qm, CT_ATTR, NULL) ||
                    (is_wr && call_attr_target(c, -1, k, wbase, CT_ATTR | CT_WRITER, NULL))))
       return cplan_method_vis(c, -1, k, qm, 0, NULL);
-    if (roots[i] == CORE_OBJECT && call_target(c, -1, -1, qm, CT_TOP, NULL) >= 0) {
+    if (roots[i] == CORE_OBJECT && cplan_table_method(c, -1, qm, CT_TOP) >= 0) {
       int tv = cplan_top_def_vis(c, id, qm);
       return tv >= 0 ? tv : SP_VIS_PRIVATE;
     }
@@ -1068,7 +1067,7 @@ static int flag_split_root_only(Compiler *c, const char *qm) {
   for (int k = 0; k < c->nclasses; k++) {
     if (name_list_has(c->classes[k].undefs, c->classes[k].nundefs, qm)) return 0;
     if (c->classes[k].name && is_object_root(c->classes[k].name)) continue;
-    if (call_target(c, -1, k, qm, CT_OWN, NULL) >= 0 || comp_is_reader(&c->classes[k], qm)) return 0;
+    if (cplan_table_method(c, k, qm, CT_OWN) >= 0 || comp_is_reader(&c->classes[k], qm)) return 0;
   }
   return 1;
 }
@@ -4996,7 +4995,7 @@ static int emit_poly_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
   if (!poly_new_only_for(id) && repr_of(c, id).kind == RK_BOXED) {
     int inst_new = comp_name_reader_any(c, "new");   /* (a Struct's member or an attr_reader of that name too) */
     for (int k = 0; k < c->nclasses && !inst_new; k++)
-      inst_new = call_target(c, -1, k, "new", CT_OWN, NULL) >= 0;
+      inst_new = cplan_table_method(c, k, "new", CT_OWN) >= 0;
     if (inst_new) {
       int has_nested = 0;
       for (int a = 0; a < argc && !has_nested; a++)
@@ -6339,7 +6338,7 @@ static int emit_cls_value_struct_record_cases(Compiler *c, int id, const char *n
   for (int i = 0; i < c->nclasses; i++) {
     ClassInfo *ci = &c->classes[i];
     if (!ci->is_struct || (ci->is_data && name[0] != 'm') ||
-        call_target(c, id, i, name, CT_CMETHOD, NULL) >= 0) continue;
+        cplan_cmethod_target(c, id, i, name, 0) >= 0) continue;
     int dup = 0;
     for (int s = 0; s < nskip && !dup; s++) if (skip_k[s] == i) dup = 1;
     if (dup) continue;
@@ -7107,9 +7106,7 @@ static int cmethod_self_call_class(Compiler *c, int id, int recv, int any, char 
   if (!s || !s->is_cmethod || s->def_node < 0 || s->class_id < 0 || s->class_id >= c->nclasses) return -1;
   /* (only where a class below defines the name) */
   const char *name = nt_str(nt, id, "name");
-  int below = 0;
-  for (int d = 0; name && d < c->nclasses && !below; d++)
-    below = d != s->class_id && is_descendant(c, d, s->class_id) && call_target(c, id, d, name, CT_CMETHOD, NULL) >= 0;
+  int below = cplan_descendant_has_cmethod(c, id, s->class_id, name);
   /* (or, where none does, a call in a lambda or proc the method makes,
      which runs only when it is called: the method's own run does not reach
      it, and a computed send can run the method. Unless a proc value can
@@ -7162,14 +7159,19 @@ static int class_value_reaches_ci(Compiler *c, int id, int recv, int k) {
   return id >= 0 ? poly_cls_value_reaches(c, id, k) : cls_value_reaches(c, recv, k);
 }
 /* A class value's own class method for the equality name: 1 when the class
-   answers name itself, 2 when only `==` does and the call is `!=`. Static
+   answers name itself, 2 when only `==` does and the call is `!=` (writing
+   the static receiver's `==` scope into *eq_mi_out when provided). Static
    receivers resolve through their class; a value resolved at run time asks
    the classes it may hold. */
-static int class_value_eq_own(Compiler *c, int id, int recv, const char *name, int neg) {
+static int class_value_eq_own(Compiler *c, int id, int recv, const char *name, int neg, int *eq_mi_out) {
+  if (eq_mi_out) *eq_mi_out = -1;
   int ci = class_recv_static_ci(c, recv);
   if (ci >= 0) {
-    if (call_target(c, id, ci, name, CT_CMETHOD, NULL) >= 0) return 1;
-    if (neg && call_target(c, id, ci, "==", CT_CMETHOD, NULL) >= 0) return 2;
+    if (cplan_cmethod_target(c, id, ci, name, 0) >= 0) return 1;
+    if (neg) {
+      int eq_mi = cplan_cmethod_target(c, id, ci, "==", 0);
+      if (eq_mi >= 0) { if (eq_mi_out) *eq_mi_out = eq_mi; return 2; }
+    }
     return 0;
   }
   if (!class_recv_is_dynamic(c, recv)) {
@@ -7222,19 +7224,20 @@ static int emit_class_value_equality(Compiler *c, int id, Buf *b, const char *na
      a method with a mixed receiver is specialized. */
   int identity = is_equal_name(name);
   if (identity) {
-    if (at != TY_CLASS && at != TY_POLY && !cplan_builtin_call(c, id) && class_value_eq_own(c, id, recv, name, 0) == 1) return 0;
+    if (at != TY_CLASS && at != TY_POLY && !cplan_builtin_call(c, id) && class_value_eq_own(c, id, recv, name, 0, NULL) == 1) return 0;
   }
   else {
     /* A class's own comparison takes precedence over Module's, for the
        class the receiver names now or the classes it may hold at run time.
        A class with none keeps Module's identity answer, as do the other
        classes of the program beside a class that defines one. */
-    int own = class_value_eq_own(c, id, recv, name, neg);
+    int eq_mi = -1;
+    int own = class_value_eq_own(c, id, recv, name, neg, &eq_mi);
     if (own == 1) return 0;
     if (own == 2) {
       int ci = class_recv_static_ci(c, recv);
       if (ci >= 0)
-        return emit_class_value_ne_by_eq(c, id, b, ci, call_target(c, id, ci, "==", CT_CMETHOD, NULL));
+        return emit_class_value_ne_by_eq(c, id, b, ci, eq_mi);
       /* a class held at run time: the generated class eq hook answers its
          `==`, negated as BasicObject#!= does. */
       int cl = ++g_tmp, rv = ++g_tmp, res = ++g_tmp;
@@ -7972,20 +7975,10 @@ static int emit_cls_value_cmethod_switch(Compiler *c, int id, const NodeTable *n
   if (cplan_builds_own_class(c, id)) return 0;
   /* (the builtin's own arm: the program's class methods have theirs) */
   if (g_arm.builtin_arm && cplan_class_value_falls_back(c, id, name)) return 0;
-  TyKind uret9 = TY_UNKNOWN, wret9 = TY_UNKNOWN;
-  int ncand9 = 0, uret_set9 = 0, nwrong9 = 0, splat9 = nt_argv_splat_count(nt, argv, argc);
-  for (int k = 0; k < c->nclasses; k++) {
-    if (!comp_cv_arm_class(c, k) || cplan_cls_own_sg_answers(c, id, k, name, argc)) continue;
-    int kmi = call_target(c, id, k, name, CT_CMETHOD, NULL);
-    if (kmi < 0) continue;
-    TyKind kr = (TyKind)c->scopes[kmi].ret;
-    if (!cplan_cls_arm_takes(c, id, kmi, argc, splat9)) {
-      wret9 = nwrong9++ == 0 || kr == wret9 ? kr : TY_POLY;
-      continue;
-    }
-    ncand9++;
-    cls_update_uret(&uret9, &uret_set9, kr);
-  }
+  int splat9 = nt_argv_splat_count(nt, argv, argc);
+  CplanClsSwitchSummary sum9 = cplan_cls_value_switch_summary(c, id, name, argc, splat9);
+  TyKind uret9 = sum9.uret, wret9 = sum9.wret;
+  int ncand9 = sum9.ncand, uret_set9 = sum9.uret_set, nwrong9 = sum9.nwrong;
   *ncand_out = ncand9;
   /* (a public_method capture made a public_send: no arms name the method here, and a class's own public_send is not
      what the capture reaches) */
@@ -8277,9 +8270,8 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     int own_op = 0;
     if (rty == TY_CLASS) {
       int oci = class_recv_static_ci(c, recv);
-      own_op = oci >= 0 && cplan_cmethod_target(c, id, oci, name, 0) >= 0;
-      for (int k = 0; oci < 0 && !own_op && k < c->nclasses; k++)
-        own_op = cplan_cmethod_target(c, id, k, name, 0) >= 0;
+      own_op = oci >= 0 ? cplan_cmethod_target(c, id, oci, name, 0) >= 0
+                        : cplan_any_cmethod_at(c, id, name);
     }
     /* (a boxed receiver may hold a class with the method: emit_poly_relop_arms has an arm for each) */
     else if (cmp_op < 4) own_op = !g_arm.builtin_arm && g_cg.fn.cls_tag_skip != id && cplan_boxed_cmethod(c, id, name);
@@ -10023,7 +10015,7 @@ static int refl_md_kernel_module_rows(Compiler *c, int kci, char **names, int nn
   int oc = comp_core_class(c, CORE_OBJECT), n = 0;
   for (int i = 0; i < nn && oc >= 0; i++) {
     const char *qm = names[i];
-    if (!cplan_kernel_def(c, qm) || call_target(c, -1, oc, qm, CT_OWN, NULL) < 0) continue;
+    if (!cplan_kernel_def(c, qm) || cplan_table_method(c, oc, qm, CT_OWN) < 0) continue;
     int stable = elab_kernel_def_vis_at(c, -1, qm);
     int vis = core_bit_of_vis(stable >= 0 ? stable : cplan_program_method_vis(c, -1, oc, qm, 0));
     if (vis < 0) continue;
@@ -10060,7 +10052,7 @@ enum { MD_TOP_CELLS = 8 };
    their own versions give them there (elab_kernel_def_vis_at) */
 /* (is qm one of main's methods: a top-level def, or an alias main's table holds, `alias m2 hash`) */
 static int refl_md_main_has(Compiler *c, const char *qm) {
-  if (call_target(c, -1, -1, qm, CT_TOP, NULL) >= 0) return 1;
+  if (cplan_table_method(c, -1, qm, CT_TOP) >= 0) return 1;
   CplanPresence pr;
   return c->toplevel_class >= 0 && (cplan_table_presence(c, c->toplevel_class, 0, qm, &pr), pr.table);
 }
@@ -10087,7 +10079,7 @@ static void refl_md_top_defs(Compiler *c, int kernel, ReflNames *td, char **name
     if (!kernel) v = cplan_main_def_bits(c, id, qm);
     else {
       int kv = elab_kernel_def_vis_at(c, id, qm);
-      if (kv < 0 && oc >= 0 && call_target(c, -1, oc, qm, CT_OWN, NULL) >= 0) kv = cplan_program_method_vis(c, id, oc, qm, 0);
+      if (kv < 0 && oc >= 0 && cplan_table_method(c, oc, qm, CT_OWN) >= 0) kv = cplan_program_method_vis(c, id, oc, qm, 0);
       v = kv >= 0 ? core_bit_of_vis(kv) : -1;
     }
     int i = refl_find(td, qm);
@@ -11825,14 +11817,9 @@ static int dedit_builtin_answers(Compiler *c, int k, const char *n) {
 }
 /* Does an attribute (attr_*, a Struct member) answer name n on class k? */
 static int dedit_attr_answers(Compiler *c, int k, const char *n) {
-  MethodLookup ml; memset(&ml, 0, sizeof ml);
-  if (call_target(c, -1, k, n, CT_ATTR, &ml) < 0 && ml.kind == ML_ATTR) return 1;
-  size_t l = strlen(n);
-  if (l < 2 || l >= 256 || n[l - 1] != '=') return 0;
-  char base[256];
-  memcpy(base, n, l - 1); base[l - 1] = 0;
-  memset(&ml, 0, sizeof ml);
-  return call_target(c, -1, k, base, CT_ATTR | CT_WRITER, &ml) < 0 && ml.kind == ML_ATTR;
+  if (call_attr_target(c, -1, k, n, CT_ATTR, NULL)) return 1;
+  const char *base = setter_base(n);
+  return base != NULL && call_attr_target(c, -1, k, base, CT_ATTR | CT_WRITER, NULL);
 }
 /* Would an undef of name n on class k reach sp_dedit_supported's -2 (a
    method the program's code names where it cannot read the log): what
@@ -11843,7 +11830,7 @@ static int dedit_unsupported(Compiler *c, const DeditSurvey *sv, int k, const ch
   int bad;
   if (dedit_attr_answers(c, k, n)) bad = 1;
   else {
-    int mi = call_target(c, -1, k, n, CT_METHODS, NULL);
+    int mi = cplan_table_method(c, k, n, CT_METHODS);
     bad = mi >= 0 ? !dedit_supported_scope(c, sv, &c->scopes[mi]) : dedit_builtin_answers(c, k, n);
   }
   return bad && !dedit_free_name(c, sv, n);
@@ -12391,9 +12378,7 @@ void emit_refl_im_params(Compiler *c, Buf *b) {
       seen = sp_xrealloc(seen, sizeof(char *) * (size_t)(nseen + 1));
       seen[nseen++] = qm;
       /* (the dispatcher's row for every class and name of the program: no call's question) */
-      mtab_enter(c);
-      int mi = call_target(c, -1, k, qm, CT_METHODS | CT_SHARED, NULL);
-      mtab_leave(c);
+      int mi = cplan_table_method(c, k, qm, CT_METHODS);
       if (mi < 0 || cplan_undef_stops(c, -1, k, qm)) continue;
       int tr = ++g_tmp;
       buf_puts(&rows, "    if (!strcmp(name, \"");

@@ -15103,6 +15103,18 @@ int cplan_cmethod_target(Compiler *c, int id, int ci, const char *name, unsigned
   if (!is_new_name(name)) return call_target(c, id, ci, name, CT_CMETHOD | flags, NULL);
   return (flags & CT_OWN) && call_target(c, -1, ci, name, CT_CMETHOD | CT_OWN, NULL) < 0 ? -1 : cplan_user_new(c, id, ci);
 }
+/* See call_plan.h. */
+int cplan_descendant_has_cmethod(Compiler *c, int id, int cls, const char *name) {
+  if (!name || cls < 0 || cls >= c->nclasses) return 0;
+  int nd = 0;
+  const int *ds = comp_descendants(c, cls, &nd);
+  for (int i = 0; i < nd; i++) {
+    int d = ds[i];
+    if (c->classes[d].unreferenced) continue;
+    if (call_target(c, id, d, name, CT_CMETHOD, NULL) >= 0) return 1;
+  }
+  return 0;
+}
 /* `name`, or self.name / self.to_s / self.inspect, in a class method body
    with no class method of that name: codegen answers the class's name as
    bytes (sp_class_name_or_nil, or a literal), never a String handle, even
@@ -26535,6 +26547,25 @@ int cplan_cls_value_arms(Compiler *c, int id, const char *name, int argc, int **
   if (!veto) low |= CLS_LOWER_SWITCH;
   if (lower) *lower = low;
   return n;
+}
+/* See call_plan.h. */
+CplanClsSwitchSummary cplan_cls_value_switch_summary(Compiler *c, int id, const char *name, int argc, int splat) {
+  CplanClsSwitchSummary r = { .uret = TY_UNKNOWN, .wret = TY_UNKNOWN };
+  if (!name) return r;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (!comp_cv_arm_class(c, k) || cplan_cls_own_sg_answers(c, id, k, name, argc)) continue;
+    int kmi = call_target(c, id, k, name, CT_CMETHOD, NULL);
+    if (kmi < 0) continue;
+    TyKind kr = (TyKind)c->scopes[kmi].ret;
+    if (!cplan_cls_arm_takes(c, id, kmi, argc, splat)) {
+      r.wret = r.nwrong++ == 0 || kr == r.wret ? kr : TY_POLY;
+      continue;
+    }
+    r.ncand++;
+    if (!r.uret_set) { r.uret = kr; r.uret_set = 1; }
+    else if (kr != r.uret) r.uret = TY_POLY;
+  }
+  return r;
 }
 /* Does method mi take pos_argc positional arguments and the keyword hash
    kwh (-1 for none): the judgement of its dispatch arm and of a call's
