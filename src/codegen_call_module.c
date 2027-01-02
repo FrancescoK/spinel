@@ -3,7 +3,6 @@
    a run of its arms, in their order, and answers 1 when one emitted the call
    (codegen_call_arms.h). */
 
-#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "repr.h"
 #include "codegen_poly.h"
@@ -1523,8 +1522,8 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         break;
       case TOP_CIVIL:
         if (emit_time_civil_ctor(c, id, arm->flag == 1, arm->flag == 2, b)) return 1;
-        unsupported(c, id, "Time constructor argument form");
-        return 1;
+        refuse_from_plan(c, id, CRF_CALL_SHAPE, "refuse-call-shape");
+        return 0;
       default: break;
       }
     }

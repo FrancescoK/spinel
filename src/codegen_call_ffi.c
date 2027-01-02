@@ -1,6 +1,6 @@
 /* codegen_call_ffi.c -- callback arguments and their C trampolines. */
-#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
+#include "call_plan.h"
 #include "codegen_call_arms.h"
 
 /* Emit a compile-time trampoline that lets a compiled Ruby method be passed as
@@ -130,7 +130,7 @@ static const char *emit_ffi_cb_trampoline(Compiler *c, int cbidx, int mi) {
 
 /* Emit a callback-typed ffi argument. It must be a statically resolvable
    method(:name); anything else is rejected loudly (never a silent NULL). */
-void emit_ffi_callback_arg(Compiler *c, int cbidx, int argnode, Buf *out) {
+void emit_ffi_callback_arg(Compiler *c, int call_id, int cbidx, int argnode, Buf *out) {
   if (is_method_obj_call(c, argnode)) {
     int mi = method_obj_target_mi(c, argnode);
     if (mi >= 0) {
@@ -139,6 +139,6 @@ void emit_ffi_callback_arg(Compiler *c, int cbidx, int argnode, Buf *out) {
       return;
     }
   }
-  unsupported(c, argnode, "ffi callback argument (need a statically resolvable method(:name))");
-  buf_puts(out, "NULL");
+  refuse_from_plan(c, call_id, CRF_CALL_SHAPE, "refuse-call-shape");
+  unsupported_feature(c, call_id, "ffi callback argument (need a statically resolvable method(:name))");
 }

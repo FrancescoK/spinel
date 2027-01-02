@@ -437,25 +437,11 @@ void emit_time_in_zone(Compiler *c, int ts, int zone, Buf *b) {
 static int emit_time_civil_fields(Compiler *c, const int *argv, int argc, int is_utc, int is_new,
                                   int ts, Buf *b);
 static int emit_time_civil_argv(Compiler *c, const int *argv, int argc, int is_utc, int is_new, Buf *b);
-/* Is `kh` a keyword hash of Time.new's own keywords, `in:` and `precision:`
-   alone, each a Symbol key? */
-static int time_new_keywords(Compiler *c, int kh) {
-  const NodeTable *nt = c->nt;
-  int en = 0;
-  if (kh < 0 || nt_kind(nt, kh) != NK_KeywordHashNode) return 0;
-  const int *el = nt_arr(nt, kh, "elements", &en);
-  for (int i = 0; i < en; i++) {
-    int key = nt_kind(nt, el[i]) == NK_AssocNode ? nt_ref(nt, el[i], "key") : -1;
-    const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
-    if (!kn || (!sp_streq(kn, "in") && !sp_streq(kn, "precision"))) return 0;
-  }
-  return en > 0;
-}
 int emit_time_civil_ctor(Compiler *c, int id, int is_utc, int is_new, Buf *b) {
   const NodeTable *nt = c->nt;
   int argc;
   const int *argv = call_args(nt, id, &argc);
-  int kh = is_new && argc >= 1 && time_new_keywords(c, argv[argc - 1]) ? argv[argc - 1] : -1;
+  int kh = is_new && argc >= 1 && cplan_time_new_keywords(c, argv[argc - 1]) ? argv[argc - 1] : -1;
   int prec = kh >= 0 ? struct_kwarg_value(c, kh, "precision") : -1;
   int inv = kh >= 0 ? struct_kwarg_value(c, kh, "in") : -1;
   /* Time.new(in: zone) with no fields: the current instant in that zone, as
@@ -518,7 +504,7 @@ static int emit_time_civil_argv(Compiler *c, const int *argv, int argc, int is_u
   if (is_new && argc == 2 && repr_as_ty(c, argv[0]) == TY_STRING && nt_argv_kwh(nt, argv, argc) >= 0) {
     int inv = struct_kwarg_value(c, argv[1], "in");
     /* `precision:`, or a keyword it does not take: the boxed form reads the keywords */
-    if (struct_kwarg_value(c, argv[1], "precision") >= 0 || !time_new_keywords(c, argv[1])) {
+    if (struct_kwarg_value(c, argv[1], "precision") >= 0 || !cplan_time_new_keywords(c, argv[1])) {
       int ts = ++g_tmp, tk = ++g_tmp;
       buf_printf(b, "({ sp_RbVal _t%d = ", ts); emit_boxed(c, argv[0], b);
       buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ts, tk); emit_boxed(c, argv[1], b);
@@ -6871,8 +6857,8 @@ static int emit_new_call_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
     if (cn && sp_streq(cn, "Time")) {
       if (argc == 0) { buf_puts(b, "sp_time_now()"); { *out = 1; return 1; } }
       if (emit_time_civil_ctor(c, id, 0, 1, b)) { *out = 1; return 1; }
-      unsupported(c, id, "Time.new argument form");
-      { *out = 1; return 1; }
+      refuse_from_plan(c, id, CRF_CALL_SHAPE, "refuse-call-shape");
+      { *out = 0; return 1; }
     }
     /* File.new is File.open: handled by the File class-method block in the
        later dispatch (#2779). Dir.new likewise (#2821). */

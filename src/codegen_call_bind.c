@@ -1,7 +1,6 @@
 /* codegen_call_bind.c -- Method/UnboundMethod trampolines, direct-send
  * entries, bound-method calls, and UnboundMethod#bind_call codegen,
  * split out of codegen_call.c. */
-#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "codegen_call_arms.h"
 #include "call_plan.h"
@@ -1471,8 +1470,7 @@ static void emit_bind_call_arm(Compiler *c, int id, int target, const int *argv,
     const char *own = bind_runtime_check_owner(c, target, argv[0], repr_as_ty(c, argv[0]));
     if (own) {
       buf_puts(b, "if (!(");
-      if (!emit_poly_isa_test(c, own, comp_builtin_class_named(c, own), obj, 0, b))
-        unsupported(c, id, "checking the owner of a held builtin method");
+      emit_poly_isa_test(c, own, comp_builtin_class_named(c, own), obj, 0, b);
       buf_printf(b, ")) sp_raise_cls(\"TypeError\", \"bind argument must be an instance of %s\"); ", cn);
     }
     else if (bind_owner_mismatch(c, target, argv[0], repr_as_ty(c, argv[0]))) {
@@ -1483,8 +1481,7 @@ static void emit_bind_call_arm(Compiler *c, int id, int target, const int *argv,
   else if (builtin_class_method(c, target)) {
     char obj[32]; snprintf(obj, sizeof obj, "_t%d", to);
     buf_puts(b, "if (!(");
-    if (!emit_poly_isa_test(c, c->classes[cid].name, cid, obj, 0, b))
-      unsupported(c, id, "checking the owner of a held builtin method");
+    emit_poly_isa_test(c, c->classes[cid].name, cid, obj, 0, b);
     buf_printf(b, ")) sp_raise_cls(\"TypeError\", \"bind argument must be an instance of %s\"); ", cn);
     /* (an Integer method's self is a machine integer, which a Bignum is not) */
     if (tm_abi.self_kind == SA_SELF_INT)

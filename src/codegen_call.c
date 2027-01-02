@@ -8885,21 +8885,6 @@ static int emit_complex_rational_call(Compiler *c, int id, Buf *b) {
   return emit_scalar_complex_rat_call(c, id, recv, crt, name, argc, argv, b);
 }
 
-/* Does a receiver of this type answer `<=>` as Object#<=> does, having no
-   `<=>` of its own, and compare by identity here: the builtin classes below,
-   held as a pointer. A Range is held by value, so it has no identity to
-   compare; an IO or Dir is left to the `<=>` the runtime gives it. */
-int obj_cmp_by_identity(TyKind t) {
-  switch (t) {
-    case TY_REGEX: case TY_MATCHDATA: case TY_EXCEPTION: case TY_PROC:
-    case TY_FIBER: case TY_THREAD: case TY_QUEUE: case TY_MUTEX: case TY_CONDVAR:
-    case TY_RANDOM: case TY_ADDRINFO: case TY_METHOD: case TY_ENUMERATOR:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
 /* Can a jump of `kind` (VJ_NEXT or VJ_BREAK) that leaves this block body
    (vp_each_jump: not one of a nested block, lambda, def or loop) hand the
    slot a nil: a bare one, one of nil, or a value that can be nil? A `next`

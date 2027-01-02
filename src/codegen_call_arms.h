@@ -183,7 +183,6 @@ int emit_int_float_cmp(Compiler *c, int recv, int arg, const char *op, Buf *b);
 int int_flt_lit_exact(Compiler *c, int id);
 int emit_int_operand_fail(Compiler *c, int id, int recv, int arg, int is_shift, Buf *b);
 int exc_subclass_defines_cmp(Compiler *c);
-int obj_cmp_by_identity(TyKind t);
 int object_defines_cmp(Compiler *c);
 int any_class_responds(Compiler *c, const char *qm);
 /* class_struct_kind is declared in compiler.h. */
@@ -328,7 +327,7 @@ int emit_refl_im_params_call(Compiler *c, int id, Buf *b);
 void emit_refl_im_params(Compiler *c, Buf *b);
 void emit_refl_method_defined(Compiler *c, Buf *b);
 void emit_call_body(Compiler *c, int id, Buf *b);
-void emit_ffi_callback_arg(Compiler *c, int cbidx, int argnode, Buf *out);
+void emit_ffi_callback_arg(Compiler *c, int call_id, int cbidx, int argnode, Buf *out);
 void emit_ffi_num_arg(Compiler *c, int arg, TyKind at, const char *spec, int dbl, Buf *b);
 int emit_or_take_back(Compiler *c, int id, Buf *b, int (*fn)(Compiler *, int, Buf *));
 void emit_sg_reader_arity(Compiler *c, const int *argv, int argc, Buf *b);

@@ -2090,6 +2090,19 @@ typedef enum {
   CHR_ENC_UNSUP
 } ChrEncKind;
 ChrEncKind cplan_chr_enc_kind(const NodeTable *nt, int enc);
+/* Does a receiver of this type answer `<=>` as Object#<=> does, having no
+   `<=>` of its own, and compare by identity? */
+int obj_cmp_by_identity(TyKind t);
+/* Does a concrete builtin receiver of type `rt` lack relational operator
+   `name` (`<`, `<=`, `>`, `>=`) in this program, so calling it raises
+   NoMethodError? */
+int cplan_builtin_recv_lacks_cmp(Compiler *c, TyKind rt, const char *name);
+/* Is `kh` a keyword hash of Time.new's own keywords (`in:` / `precision:`),
+   each a Symbol key? */
+int cplan_time_new_keywords(Compiler *c, int kh);
+/* Does emit_time_civil_ctor lower call `id` (`is_new` 1 for Time.new, 0 for
+   Time.utc/gm/local/mktime)? */
+int cplan_time_civil_supported(Compiler *c, int id, int is_new);
 /* Hash#compare_by_identity target hash kind for `Hash.new(...).compare_by_identity`
    when the call writes into a holder of another hash variant; sets *fresh_out = 1
    and returns the holder's hash TyKind in that case, else sets *fresh_out = 0

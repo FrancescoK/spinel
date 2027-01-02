@@ -29340,8 +29340,87 @@ enum {
   CRCS_BARE_FREEZE,
   CRCS_FIBER_BLOCKING,
   CRCS_THREAD_HANDLE_INTERRUPT,
-  CRCS_POLY_EACH_REST
+  CRCS_POLY_EACH_REST,
+  CRCS_TIME_CIVIL,
+  CRCS_REL_CMP
 };
+
+/* Does a receiver of this type answer `<=>` as Object#<=> does, having no
+   `<=>` of its own, and compare by identity here: the builtin classes below,
+   held as a pointer. A Range is held by value, so it has no identity to
+   compare; an IO or Dir is left to the `<=>` the runtime gives it. */
+int obj_cmp_by_identity(TyKind t) {
+  switch (t) {
+    case TY_REGEX: case TY_MATCHDATA: case TY_EXCEPTION: case TY_PROC:
+    case TY_FIBER: case TY_THREAD: case TY_QUEUE: case TY_MUTEX: case TY_CONDVAR:
+    case TY_RANDOM: case TY_ADDRINFO: case TY_METHOD: case TY_ENUMERATOR:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* Does a receiver of type rt lack `<`, `<=`, `>` or `>=` in this program:
+   the classes with no `<=>` of their own (obj_cmp_by_identity: Regexp,
+   Proc, Exception, ...) and true/false, when no class or module of the
+   program defines the operator (an_name_binder_free), no reopened builtin
+   class or module or exception class brings Comparable in, and no top-level
+   include or prepend brings Comparable into Object. */
+int cplan_builtin_recv_lacks_cmp(Compiler *c, TyKind rt, const char *name) {
+  if (rt != TY_BOOL && !obj_cmp_by_identity(rt)) return 0;
+  if (!an_name_binder_free(c, name)) return 0;
+  for (int k = 0; k < c->nclasses; k++)
+    if (comp_comparable_reaches(c, k) &&
+        (class_is_exc_subclass(c, k) || is_native_class_name(c->classes[k].name))) return 0;
+  int nmx = 0;
+  const LrMixin *mx = elab_class_mixins(c, -1, &nmx);
+  for (int i = 0; i < nmx; i++)
+    if (mx[i].kind != LR_EXTEND && (mx[i].mod < 0 || comp_comparable_reaches(c, mx[i].mod))) return 0;
+  return 1;
+}
+
+static int cplan_kwarg_value(const NodeTable *nt, int kwh, const char *name) {
+  int n = 0;
+  const int *els = nt_arr(nt, kwh, "elements", &n);
+  for (int i = 0; i < n; i++) {
+    if (nt_kind(nt, els[i]) != NK_AssocNode) continue;
+    int key = nt_ref(nt, els[i], "key");
+    if (key >= 0 && nt_kind(nt, key) == NK_SymbolNode && nt_str_is(nt, key, "value", name))
+      return nt_ref(nt, els[i], "value");
+  }
+  return -1;
+}
+
+/* See call_plan.h. */
+int cplan_time_new_keywords(Compiler *c, int kh) {
+  const NodeTable *nt = c->nt;
+  int en = 0;
+  if (kh < 0 || nt_kind(nt, kh) != NK_KeywordHashNode) return 0;
+  const int *el = nt_arr(nt, kh, "elements", &en);
+  for (int i = 0; i < en; i++) {
+    int key = nt_kind(nt, el[i]) == NK_AssocNode ? nt_ref(nt, el[i], "key") : -1;
+    const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
+    if (!kn || (!sp_streq(kn, "in") && !sp_streq(kn, "precision"))) return 0;
+  }
+  return en > 0;
+}
+
+/* See call_plan.h. Mirrors emit_time_civil_ctor / emit_time_civil_argv
+   exactly (emit_time_civil_fields always lowers any 1..7 argument form). */
+int cplan_time_civil_supported(Compiler *c, int id, int is_new) {
+  const NodeTable *nt = c->nt;
+  int argc = 0;
+  const int *argv = call_args(nt, id, &argc);
+  if (argc >= 1 && argc <= 7) return 1;
+  int kh = is_new && argc >= 1 && cplan_time_new_keywords(c, argv[argc - 1]) ? argv[argc - 1] : -1;
+  int prec = kh >= 0 ? cplan_kwarg_value(nt, kh, "precision") : -1;
+  int inv = kh >= 0 ? cplan_kwarg_value(nt, kh, "in") : -1;
+  int nfld = kh >= 0 ? argc - 1 : argc;
+  if (nfld >= (is_new && prec < 0 ? 2 : 1) && repr_as_ty(c, argv[0]) == TY_NIL) return 1;
+  if (prec >= 0 && inv < 0 && argc == 8) return 1;
+  if (!is_new && nt_argv_has_splat(nt, argv, argc) && !nt_argv_has_keywords(nt, argv, argc)) return 1;
+  return !is_new && argc == 10;
+}
 
 static int cplan_call_shape_op(const char *name) {
   static const struct { const char *name; int op; } rows[] = {
@@ -29372,6 +29451,15 @@ static int cplan_call_shape_op(const char *name) {
     { "handle_interrupt",      CRCS_THREAD_HANDLE_INTERRUPT },
     { "each_entry",            CRCS_POLY_EACH_REST },
     { "reverse_each",          CRCS_POLY_EACH_REST },
+    { "local",                 CRCS_TIME_CIVIL },
+    { "mktime",                CRCS_TIME_CIVIL },
+    { "utc",                   CRCS_TIME_CIVIL },
+    { "gm",                    CRCS_TIME_CIVIL },
+    { "new",                   CRCS_TIME_CIVIL },
+    { "<",                     CRCS_REL_CMP },
+    { "<=",                    CRCS_REL_CMP },
+    { ">",                     CRCS_REL_CMP },
+    { ">=",                    CRCS_REL_CMP },
   };
   for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
     if (sp_streq(name, rows[i].name)) return rows[i].op;
@@ -29507,17 +29595,62 @@ int cplan_kernel_fn_reaches(Compiler *c, int id, int recv, const char *name, int
          is_kernel_conversion_name(name) && cplan_kernel_conv_reaches(c, id, repr_as_ty(c, recv), name);
 }
 
+/* An FFI function call passing a non-statically-resolvable callback argument
+   (emit_ffi_callback_arg). Zero cost when the program declares no ffi_func. */
+static const char *cplan_ffi_callback_why(Compiler *c, int id, int recv, const char *name,
+                                          int argc, const int *argv) {
+  const NodeTable *nt = c->nt;
+  if (!nt_is_const_ref_kind(nt_kind(nt, recv))) return NULL;
+  if (const_recv_is_value(c, recv) || const_read_raises(c, recv)) return NULL;
+  if (const_node_class_index(c, recv) < 0) return NULL;
+  if (is_new_name(name) && const_recv_core_class(c, recv) >= 0) return NULL;
+  if (cplan_const_user(c, id, recv, 0).mi >= 0) return NULL;
+  const char *rcmod = key_name(c, recv);
+  if (!rcmod) return NULL;
+  int nvi = comp_native_find(c, rcmod, name);
+  if (nvi >= 0 && !nt_argv_has_splat(nt, argv, argc)) {
+    const NativeFunc *nf = &c->native_funcs[nvi];
+    if (!nf->feat || !nf->feat[0] || sp_feature_enabled(nf->feat)) return NULL;
+  }
+  int fi = -1;
+  for (int i = 0; i < c->n_ffi_funcs; i++)
+    if (sp_streq(c->ffi_funcs[i].mod, rcmod) && sp_streq(c->ffi_funcs[i].name, name)) { fi = i; break; }
+  if (fi < 0) return NULL;
+  int call_argc = c->ffi_funcs[fi].nargs;
+  int is_vararg = call_argc > 0 && sp_streq(c->ffi_funcs[fi].args[call_argc - 1], "varargs");
+  /* Mirror earlier refusals in emit_ffi_func_call so cplan never preempts them. */
+  if (is_vararg && c->ffi_funcs[fi].offload) return NULL;
+  int fixed_argc = is_vararg ? call_argc - 1 : call_argc;
+  int iob_cls = ffi_iobuffer_class(c);
+  for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
+    const FfiSpecInfo *psi = ffi_spec_lookup(c->ffi_funcs[fi].args[ai]);
+    if (!psi || !sp_streq(psi->c_type, "void *")) continue;
+    if (c->ffi_funcs[fi].arg_struct && c->ffi_funcs[fi].arg_struct[ai]) continue;
+    Repr par = repr_of(c, argv[ai]);
+    if (par.kind == RK_BOXED && iob_cls >= 0) continue;
+    if (!ty_is_object(par.as_ty)) continue;
+    int cid = ty_object_class(par.as_ty);
+    if (cid != iob_cls && !c->classes[cid].is_native_class) return NULL;
+  }
+  for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
+    if (ffi_find_callback(c, rcmod, c->ffi_funcs[fi].args[ai]) < 0) continue;
+    if (!is_method_obj_call(c, argv[ai]) || method_obj_target_mi(c, argv[ai]) < 0)
+      return "ffi callback argument (need a statically resolvable method(:name))";
+  }
+  return NULL;
+}
+
 /* Builtin / reflection call-shape refusals decided purely from the CallNode,
    settled types and class/scope tables (CRF_CALL_SHAPE). Returns the `what`
    string for unsup_message, or NULL when no refusal applies. */
-static const char *cplan_call_shape_why(Compiler *c, int id, char *buf, size_t cap) {
+static const char *cplan_call_shape_why(Compiler *c, int id, char *buf, size_t cap, int *direct_feature) {
   const NodeTable *nt = c->nt;
   if (nt_kind(nt, id) != NK_CallNode) return NULL;
-  const char *name = nt_str(nt, id, "name");
+  const char *name = view_call_name(c, id);
   int recv = nt_ref(nt, id, "receiver");
   if (!name) return NULL;
   int op = cplan_call_shape_op(name);
-  if (!op) return NULL;
+  if (!op && !c->n_ffi_funcs) return NULL;
   if (recv < 0 && op != CRCS_KERNEL_HASH && op != CRCS_BARE_FREEZE) return NULL;
 
   int block = nt_ref(nt, id, "block");
@@ -29703,6 +29836,54 @@ static const char *cplan_call_shape_why(Compiler *c, int id, char *buf, size_t c
       }
     }
     break;
+
+  case CRCS_TIME_CIVIL:
+    if (const_recv_core_class(c, recv) == CORE_TIME &&
+        !const_recv_is_value(c, recv) && !const_read_raises(c, recv) &&
+        cplan_const_user(c, id, recv, 0).mi < 0) {
+      int is_new = is_new_name(name);
+      if (argc >= 1 && !cplan_time_civil_supported(c, id, is_new))
+        why = is_new ? "Time.new argument form" : "Time constructor argument form";
+    }
+    break;
+
+  case CRCS_REL_CMP:
+    if (argc == 1) {
+      Repr rr = repr_of(c, recv);
+      Repr a0r = repr_of(c, argv[0]);
+      TyKind rt = rr.as_ty;
+      TyKind a0 = a0r.as_ty;
+      if (comp_safe_nav(c, id) && rt == TY_NIL) break;
+      if (ty_is_unknown_or_void(rt) || rt == TY_POLY || rt == TY_CLASS ||
+          ty_is_numeric(rt) || rt == TY_STRING || rt == TY_TIME ||
+          ty_is_object(rt) || ty_is_hash(rt)) break;
+      if (a0 == TY_POLY && rt != TY_STR_RANGE) break;
+      if (rt == TY_RATIONAL) {
+        const BuiltinOp *rrow = cplan_builtin_op_row(c, id, TY_RATIONAL, name, 0, NULL);
+        if ((rrow && rrow->emit != BOPE_NONE) ||
+            (a0r.kind != RK_BOXED && !ty_is_unknown_or_void(a0))) break;
+      }
+      if (rt == TY_COMPLEX && a0r.kind != RK_BOXED && !ty_is_unknown_or_void(a0)) break;
+      if (rt == TY_SYMBOL) {
+        const BuiltinOp *srow = cplan_builtin_op_row(c, id, TY_SYMBOL, name, 0, NULL);
+        if (srow && srow->emit != BOPE_NONE) break;
+      }
+      if (cplan_reopen_arm(c, id).kind != REOPEN_NONE) break;
+      CallPlan up = cplan_user(c, id);
+      if (up.mi >= 0 || up.dispatch == CP_SWITCH) break;
+      if (cplan_builtin_recv_lacks_cmp(c, rt, name)) break;
+      if (rt == TY_NIL) {
+        char own[128];
+        if (cplan_unrouted(c, id, own, sizeof own, NULL) == CU_RAISES) break;
+      }
+      why = "comparison";
+    }
+    break;
+  }
+
+  if (!why && c->n_ffi_funcs && recv >= 0) {
+    why = cplan_ffi_callback_why(c, id, recv, name, argc, argv);
+    if (why && direct_feature) *direct_feature = 1;
   }
 
   if (!why) return NULL;
@@ -29732,6 +29913,7 @@ static const char *cplan_call_shape_why(Compiler *c, int id, char *buf, size_t c
       scope_proc_form_of(c, rp.mi) >= 0) {
     TyKind rrt = repr_as_ty(c, recv);
     if (ty_is_hash(rrt) || ty_is_array(rrt) || rrt == TY_STRING || rrt == TY_INT || rrt == TY_IO ||
+        rrt == TY_PROC || rrt == TY_CURRY ||
         (rrt == TY_BIGINT && rp.owner_ci == comp_core_class(c, CORE_NUMERIC)))
       return NULL;
   }
@@ -31959,8 +32141,11 @@ static void cplan_refuse_resolve(Compiler *c, int id, CallPlan *p, char *buf, si
   }
   if (!what && (what = cplan_eval_what(c, id))) from = CRF_EVAL;
   char shape_buf[320];
-  if (!what && (what = cplan_call_shape_why(c, id, shape_buf, sizeof shape_buf)))
+  int shape_direct = 0;
+  if (!what && (what = cplan_call_shape_why(c, id, shape_buf, sizeof shape_buf, &shape_direct))) {
+    if (shape_direct) { cplan_refuse_set(p, CRF_CALL_SHAPE, CR_FEATURE, what, buf, cap); return; }
     from = CRF_CALL_SHAPE;
+  }
   if (!what && cplan_io_reopen_gap(c, id)) { what = "call"; from = CRF_IO_REOPEN; }
   if (!what && cplan_bind_call_gap(c, id)) { what = "call"; from = CRF_BIND_CALL; }
   int psg = !what ? cplan_poly_splat_gap(c, id) : 0;

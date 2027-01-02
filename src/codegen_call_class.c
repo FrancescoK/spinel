@@ -3969,14 +3969,14 @@ typedef struct {
 
 /* Convert and emit one fixed FFI argument into `B->call` (and temp/IO::Buffer
    preludes into `B->pre`/`B->base`/`B->hold`/`B->rel`). */
-static void emit_ffi_fixed_arg(Compiler *c, int fi, const char *rcmod, int ai, int fixed_argc,
+static void emit_ffi_fixed_arg(Compiler *c, int call_id, int fi, const char *rcmod, int ai, int fixed_argc,
                                const int *argv, int iob_cls, int is_vararg, int use_temps,
                                int root_strs, int hold_strs, int tb, FfiCallBufs *B) {
   const char *spec = c->ffi_funcs[fi].args[ai];
   Repr ar = repr_of(c, argv[ai]);
   TyKind at = ar.as_ty;
   int cbidx = ffi_find_callback(c, rcmod, spec);
-  if (cbidx >= 0) { emit_ffi_callback_arg(c, cbidx, argv[ai], &B->call); return; }
+  if (cbidx >= 0) { emit_ffi_callback_arg(c, call_id, cbidx, argv[ai], &B->call); return; }
   size_t arg_at = B->call.len;
   const FfiSpecInfo *asi = ffi_spec_lookup(spec);
   int as = c->ffi_funcs[fi].arg_struct ? c->ffi_funcs[fi].arg_struct[ai] : 0;
@@ -4146,7 +4146,7 @@ static int emit_ffi_func_call(Compiler *c, int id, const char *rcmod, const char
   buf_puts(&B.call, "(");
   for (int ai = 0; ai < fixed_argc && ai < argc; ai++) {
     if (ai) buf_puts(&B.call, ", ");
-    emit_ffi_fixed_arg(c, fi, rcmod, ai, fixed_argc, argv, iob_cls, is_vararg, use_temps, root_strs, hold_strs, tb, &B);
+    emit_ffi_fixed_arg(c, id, fi, rcmod, ai, fixed_argc, argv, iob_cls, is_vararg, use_temps, root_strs, hold_strs, tb, &B);
   }
   if (is_vararg) {
     for (int ai = fixed_argc; ai < argc; ai++) {
